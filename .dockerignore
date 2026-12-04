@@ -1,0 +1,12 @@
+node_modules
+dist
+data
+release-assets
+android/.gradle
+android/build
+android/app/build
+android/app/src/main/assets
+android/app/src/main/res/mipmap-*
+.git
+.env
+*.apk

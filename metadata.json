@@ -1,0 +1,6 @@
+{
+  "name": "ReShoes Banjarbaru",
+  "description": "Sistem manajemen produksi sepatu, antrean FIFO, inventory per pasang, mitra B2B, payroll teknisi, laba rugi komprehensif, dan laporan PDF untuk ReShoes Banjarbaru. Created by Rio Pratama.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1675 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalendarRange,
+  CheckCircle2,
+  Cloud,
+  Copy,
+  Database,
+  Download,
+  Eye,
+  EyeOff,
+  History,
+  LogOut,
+  Monitor,
+  Moon,
+  Plus,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  Trash2,
+  Upload,
+  UserPlus,
+} from 'lucide-react';
+import {
+  FilterChipRow,
+  ModalDialog,
+  NumericInput,
+  ReShoesCard,
+  ResponsiveDataView,
+  SectionHeader,
+  StatusBadge,
+  TableColumn,
+} from '../components/SharedComponents';
+import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
+import {
+  downloadBackupFromGoogleDrive,
+  DriveBackupFileEntry,
+  listDriveBackups,
+  uploadBackupToGoogleDrive,
+} from '../services/googleWorkspace';
+import {
+  DatabasePersistenceInfo,
+  SupabaseBackupStatusInfo,
+  SupabaseBackupSummary,
+  useReShoes,
+} from '../store/ReShoesContext';
+import { APP_ROLE_LABELS, AppRole, AppearanceMode, AuditLog, WAGE_POLICY_METHOD_LABELS, WagePolicyMethod, WorkshopMember } from '../types/models';
+import { formatDateTime } from '../utils/formatters';
+
+export const AuditAndProfileScreen: React.FC = () => {
+  const {
+    state,
+    activeMember,
+    isOwner,
+    isOwnerSession,
+    isManager,
+    setAppearanceMode,
+    logout,
+    switchToMember,
+    setMemberPin,
+    createEmailInvite,
+    revokeEmailInvite,
+    toggleMemberActive,
+    deleteMember,
+    updateSystemSettings,
+    getDatabasePersistenceInfo,
+    createDatabaseBackupCheckpoint,
+    exportDatabaseBackup,
+    restoreDatabaseBackup,
+    getSupabaseBackupStatus,
+    pushSupabaseBackup,
+    restoreFromSupabaseBackup,
+    loadDemoWorkshopData,
+    loadFullMonthSimulationData,
+    clearAllOperationalData,
+    isStandaloneApp,
+    serverUrl,
+    setServerUrl,
+    testServerConnection,
+    connectionStatus,
+    showToast,
+  } = useReShoes();
+
+  const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connTestResult, setConnTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteName, setInviteName] = useState('');
+  const [inviteRole, setInviteRole] = useState<AppRole>('TECHNICIAN');
+  const [inviteSlot, setInviteSlot] = useState('TEK-05');
+  const [inviteActivateNow, setInviteActivateNow] = useState(false);
+  const [inviteTechId, setInviteTechId] = useState('');
+
+  const [pinTarget, setPinTarget] = useState<WorkshopMember | null>(null);
+  const [newPinValue, setNewPinValue] = useState('');
+  const [confirmNewPinValue, setConfirmNewPinValue] = useState('');
+  const [showModalPin, setShowModalPin] = useState(false);
+  const [savingPin, setSavingPin] = useState(false);
+
+  const [dbInfo, setDbInfo] = useState<DatabasePersistenceInfo | null>(null);
+  const [loadingDbInfo, setLoadingDbInfo] = useState(false);
+  const [supabaseStatus, setSupabaseStatus] = useState<SupabaseBackupStatusInfo | null>(null);
+  const [loadingSupabase, setLoadingSupabase] = useState(false);
+  const [pushingSupabase, setPushingSupabase] = useState(false);
+  const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
+  const [supabaseSqlModalOpen, setSupabaseSqlModalOpen] = useState(false);
+  const [pendingSupabaseRestore, setPendingSupabaseRestore] = useState<SupabaseBackupSummary | null>(null);
+  const [restoringSupabase, setRestoringSupabase] = useState(false);
+
+  const [pendingRestorePayload, setPendingRestorePayload] = useState<{
+    fileName: string;
+    ordersCount: number;
+    shoesCount: number;
+    raw: unknown;
+  } | null>(null);
+  const [restoringDb, setRestoringDb] = useState(false);
+  const [driveBackingUp, setDriveBackingUp] = useState(false);
+  const [driveBackupModalOpen, setDriveBackupModalOpen] = useState(false);
+  const [driveBackups, setDriveBackups] = useState<DriveBackupFileEntry[]>([]);
+  const [loadingDriveBackups, setLoadingDriveBackups] = useState(false);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [settingsDraft, setSettingsDraft] = useState<{
+    shopName?: string;
+    maxTasks?: number;
+    driveWebAppUrl?: string;
+    driveRootFolderId?: string;
+    googleSheetId?: string;
+    slaIncludeHoldTime?: boolean;
+    autoBackupSupabase?: boolean;
+    deadlineWarningDays?: number;
+    deadlineCriticalDays?: number;
+    wagePolicyMethod?: WagePolicyMethod;
+  }>({});
+  const shopName = settingsDraft.shopName ?? state.settings.shopName;
+  const maxTasks = settingsDraft.maxTasks ?? state.settings.maxActiveTasksPerTech;
+  const driveWebAppUrl = settingsDraft.driveWebAppUrl ?? state.settings.driveWebAppUrl ?? '';
+  const driveRootFolderId = settingsDraft.driveRootFolderId ?? state.settings.driveRootFolderId ?? '';
+  const googleSheetId = settingsDraft.googleSheetId ?? state.settings.googleSheetId ?? '';
+  const slaIncludeHoldTime = settingsDraft.slaIncludeHoldTime ?? state.settings.slaIncludeHoldTime ?? false;
+  const autoBackupSupabase = settingsDraft.autoBackupSupabase ?? state.settings.autoBackupSupabase ?? true;
+  const deadlineWarningDays =
+    settingsDraft.deadlineWarningDays ??
+    Math.max(0.5, Math.round(((state.settings.deadlineWarningHours ?? 24) / 24) * 10) / 10);
+  const deadlineCriticalDays =
+    settingsDraft.deadlineCriticalDays ??
+    Math.max(0.25, Math.round(((state.settings.deadlineCriticalHours ?? 6) / 24) * 10) / 10);
+  const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'STAGE_BASED';
+
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [demoConfirmMode, setDemoConfirmMode] = useState<'quick' | 'month' | null>(null);
+  const [simulatingMonth, setSimulatingMonth] = useState(false);
+  const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
+  const [auditQuery, setAuditQuery] = useState('');
+
+  const activeAccountCount = state.members.filter((m) => m.active).length;
+
+  useEffect(() => {
+    if (!isManager) return;
+    let active = true;
+    const load = async () => {
+      setLoadingDbInfo(true);
+      const res = await getDatabasePersistenceInfo();
+      if (active && res.ok && res.info) {
+        setDbInfo(res.info);
+      }
+      if (active) setLoadingDbInfo(false);
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [getDatabasePersistenceInfo, isManager, state.orders.length, state.shoes.length]);
+
+  useEffect(() => {
+    if (!isOwner) return;
+    let active = true;
+    const loadSupa = async () => {
+      setLoadingSupabase(true);
+      const res = await getSupabaseBackupStatus();
+      if (active && res.ok && res.status) {
+        setSupabaseStatus(res.status);
+      }
+      if (active) setLoadingSupabase(false);
+    };
+    void loadSupa();
+    return () => {
+      active = false;
+    };
+  }, [getSupabaseBackupStatus, isOwner]);
+
+  const handleRefreshDbInfo = async () => {
+    setLoadingDbInfo(true);
+    const res = await getDatabasePersistenceInfo();
+    setLoadingDbInfo(false);
+    if (res.ok && res.info) {
+      setDbInfo(res.info);
+      showToast('Status ketahanan database diperbarui.', 'success');
+    } else if (res.error) {
+      showToast(res.error, 'error');
+    }
+    if (isOwner) {
+      setLoadingSupabase(true);
+      const supaRes = await getSupabaseBackupStatus();
+      setLoadingSupabase(false);
+      if (supaRes.ok && supaRes.status) {
+        setSupabaseStatus(supaRes.status);
+      }
+    }
+  };
+
+  const handlePushSupabaseBackup = async () => {
+    setPushingSupabase(true);
+    const res = await pushSupabaseBackup('pre_update');
+    setPushingSupabase(false);
+    if (res.ok && res.status) {
+      setSupabaseStatus(res.status);
+    } else {
+      const statusRes = await getSupabaseBackupStatus();
+      if (statusRes.ok && statusRes.status) {
+        setSupabaseStatus(statusRes.status);
+        if (statusRes.status.needsTableSetup) {
+          setSupabaseSqlModalOpen(true);
+        }
+      }
+    }
+  };
+
+  const handleOpenSupabaseRestoreModal = async () => {
+    setSupabaseModalOpen(true);
+    setLoadingSupabase(true);
+    const res = await getSupabaseBackupStatus();
+    setLoadingSupabase(false);
+    if (res.ok && res.status) {
+      setSupabaseStatus(res.status);
+    }
+  };
+
+  const handleCopySupabaseSql = async () => {
+    const sql = supabaseStatus?.setupSql;
+    if (!sql) return;
+    try {
+      await navigator.clipboard.writeText(sql);
+      showToast('SQL tabel backup Supabase berhasil disalin.', 'success');
+    } catch {
+      setSupabaseSqlModalOpen(true);
+    }
+  };
+
+  const handleDownloadBackup = async () => {
+    const res = await exportDatabaseBackup();
+    if (!res.ok || !res.backup) return;
+    const jsonText = JSON.stringify(res.backup, null, 2);
+    const blob = new Blob([jsonText], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `reshoes-database-backup-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    void handleRefreshDbInfo();
+  };
+
+  const handleCreateCheckpoint = async () => {
+    const res = await createDatabaseBackupCheckpoint();
+    if (res.ok && res.info) {
+      setDbInfo(res.info);
+    }
+  };
+
+  const handleUploadBackupToDrive = async () => {
+    setDriveBackingUp(true);
+    try {
+      const res = await exportDatabaseBackup();
+      if (!res.ok || !res.backup) return;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+      const uploaded = await uploadBackupToGoogleDrive(res.backup, `reshoes-database-backup-${stamp}.json`);
+      showToast(`Backup tersimpan di Google Drive: ${uploaded.name}`, 'success');
+      void handleRefreshDbInfo();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mencadangkan ke Google Drive.', 'error');
+    } finally {
+      setDriveBackingUp(false);
+    }
+  };
+
+  const handleOpenDriveRestoreModal = async () => {
+    setDriveBackupModalOpen(true);
+    setLoadingDriveBackups(true);
+    try {
+      const files = await listDriveBackups();
+      setDriveBackups(files);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal memuat daftar backup Google Drive.', 'error');
+    } finally {
+      setLoadingDriveBackups(false);
+    }
+  };
+
+  const handlePickDriveBackup = async (entry: DriveBackupFileEntry) => {
+    setLoadingDriveBackups(true);
+    try {
+      const parsed = (await downloadBackupFromGoogleDrive(entry.id)) as {
+        snapshot?: { orders?: unknown[]; shoes?: unknown[] };
+      };
+      if (!parsed?.snapshot || !Array.isArray(parsed.snapshot.orders) || !Array.isArray(parsed.snapshot.shoes)) {
+        showToast('File backup Google Drive tidak valid.', 'error');
+        return;
+      }
+      setDriveBackupModalOpen(false);
+      setPendingRestorePayload({
+        fileName: entry.name,
+        ordersCount: parsed.snapshot.orders.length,
+        shoesCount: parsed.snapshot.shoes.length,
+        raw: parsed,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengunduh backup dari Google Drive.', 'error');
+    } finally {
+      setLoadingDriveBackups(false);
+    }
+  };
+
+  const handleSelectRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as {
+        snapshot?: { orders?: unknown[]; shoes?: unknown[] };
+      };
+      if (!parsed?.snapshot || !Array.isArray(parsed.snapshot.orders) || !Array.isArray(parsed.snapshot.shoes)) {
+        showToast('File JSON bukan backup ReShoes yang valid.', 'error');
+        return;
+      }
+      setPendingRestorePayload({
+        fileName: file.name,
+        ordersCount: parsed.snapshot.orders.length,
+        shoesCount: parsed.snapshot.shoes.length,
+        raw: parsed,
+      });
+    } catch {
+      showToast('Gagal membaca file JSON backup.', 'error');
+    }
+  };
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = auditQuery.trim().toLowerCase();
+    return state.auditLogs.filter((log) => {
+      if (auditFilter === 'ORDER' && log.entityType !== 'Order' && log.entityType !== 'Shoe') return false;
+      if (auditFilter === 'PRODUCTION' && log.entityType !== 'WorkAssignment' && log.entityType !== 'QcInspection') return false;
+      if (
+        auditFilter === 'FINANCE' &&
+        !['Payroll', 'OperatingExpense', 'OwnerFinancialTarget', 'OtherFinancialEntry', 'FinancialPeriodSnapshot'].includes(
+          log.entityType
+        )
+      ) {
+        return false;
+      }
+      if (auditFilter === 'SYSTEM' && !['WorkshopMember', 'SystemSettings', 'ArchiveBatch', 'System'].includes(log.entityType)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        log.actorName.toLowerCase().includes(q) ||
+        log.action.toLowerCase().includes(q) ||
+        log.details.toLowerCase().includes(q) ||
+        log.entityType.toLowerCase().includes(q)
+      );
+    });
+  }, [state.auditLogs, auditFilter, auditQuery]);
+
+  const handleSaveSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    updateSystemSettings({
+      shopName: shopName.trim() || 'ReShoes Banjarbaru',
+      maxActiveTasksPerTech: Math.max(1, Math.min(10, Math.round(maxTasks) || 2)),
+      driveWebAppUrl: driveWebAppUrl.trim() || null,
+      driveRootFolderId: driveRootFolderId.trim() || null,
+      googleSheetId: googleSheetId.trim() || null,
+      slaIncludeHoldTime,
+      autoBackupSupabase,
+      deadlineWarningHours: Math.max(6, Math.round((deadlineWarningDays || 1) * 24)),
+      deadlineCriticalHours: Math.max(3, Math.round((deadlineCriticalDays || 0.5) * 24)),
+      wagePolicyMethod,
+    });
+    setSettingsDraft({});
+  };
+
+  const handleCreateMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inviteName.trim() || !inviteEmail.trim()) {
+      showToast('Nama tampilan dan email wajib diisi.', 'warning');
+      return;
+    }
+    const res = await createEmailInvite({
+      email: inviteEmail.trim(),
+      displayName: inviteName.trim(),
+      role: inviteRole,
+      slotCode: inviteSlot || (inviteRole === 'ADMIN' ? 'ADM-01' : 'TEK-05'),
+      linkedTechnicianId: inviteTechId || null,
+      activateImmediately: inviteActivateNow,
+    });
+    if (!res.ok) return;
+    setInviteOpen(false);
+    setInviteEmail('');
+    setInviteName('');
+    setInviteActivateNow(false);
+  };
+
+  const handleSaveMemberPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pinTarget) return;
+    const cleaned = newPinValue.trim();
+    if (!/^\d{4,8}$/.test(cleaned)) {
+      showToast('PIN wajib terdiri dari 4–8 digit angka.', 'warning');
+      return;
+    }
+    if (cleaned !== confirmNewPinValue.trim()) {
+      showToast('Konfirmasi PIN tidak cocok.', 'warning');
+      return;
+    }
+    setSavingPin(true);
+    const res = await setMemberPin(pinTarget.id, cleaned);
+    setSavingPin(false);
+    if (res.ok) {
+      setPinTarget(null);
+      setNewPinValue('');
+      setConfirmNewPinValue('');
+      setShowModalPin(false);
+    }
+  };
+
+  const auditColumns: TableColumn<AuditLog>[] = [
+    {
+      key: 'time',
+      header: 'Waktu',
+      render: (r) => <span className="font-mono-num whitespace-nowrap text-[11px] text-[var(--text-muted)]">{formatDateTime(r.createdAt)}</span>,
+    },
+    {
+      key: 'actor',
+      header: 'Aktor & Role',
+      render: (r) => (
+        <div>
+          <div className="font-bold">{r.actorName}</div>
+          <div className="text-[11px] text-[var(--text-muted)]">{APP_ROLE_LABELS[r.actorRole]}</div>
+        </div>
+      ),
+    },
+    {
+      key: 'action',
+      header: 'Aksi',
+      render: (r) => <StatusBadge label={r.action} tone="info" />,
+    },
+    {
+      key: 'entity',
+      header: 'Entitas',
+      render: (r) => <span className="font-mono-num text-[11px] font-semibold">{r.entityType}</span>,
+    },
+    {
+      key: 'details',
+      header: 'Detail Aktivitas',
+      render: (r) => <span className="text-xs text-[var(--text-secondary)]">{r.details}</span>,
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <SectionHeader
+        title="Akun, Tampilan & Jejak Audit"
+        subtitle="Kelola profil sesi aktif, tema ReShoes Banjarbaru, slot akun workshop (maks. 6), kebijakan SLA, & jejak audit permanen."
+      />
+
+      {/* Profile + Appearance */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ReShoesCard className="flex flex-col justify-between gap-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--primary)] text-lg font-extrabold text-[var(--text-inverted)]">
+                {activeMember?.displayName.slice(0, 2).toUpperCase() ?? 'RS'}
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-extrabold">{activeMember?.displayName}</h3>
+                  {activeMember && <StatusBadge label={APP_ROLE_LABELS[activeMember.role]} tone="gold" />}
+                </div>
+                <p className="text-xs text-[var(--text-secondary)]">{activeMember?.email}</p>
+                <p className="font-mono-num text-[11px] text-[var(--text-muted)]">
+                  Slot: {activeMember?.slotCode} • Login Email Undangan
+                </p>
+              </div>
+            </div>
+            <ShieldCheck className="h-5 w-5 text-[var(--brand-gold)]" />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-3">
+            <span className="text-xs text-[var(--text-muted)]">Sesi aktif terverifikasi server (memori aman)</span>
+            <button
+              type="button"
+              onClick={logout}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] px-3.5 py-2 text-xs font-bold text-[var(--error)]"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Ganti Akun / Logout
+            </button>
+          </div>
+        </ReShoesCard>
+
+        <ReShoesCard className="space-y-3">
+          <h3 className="text-sm font-extrabold">Preferensi Tema ReShoes Banjarbaru</h3>
+          <p className="text-xs text-[var(--text-secondary)]">
+            Pilih mode tampilan Light Workshop, Dark Bento Glass, atau ikuti preferensi sistem perangkat Anda.
+          </p>
+          <div className="grid grid-cols-3 gap-2 pt-1">
+            {(
+              [
+                { mode: 'light' as AppearanceMode, label: 'Terang', sub: 'Workshop Bright', icon: <Sun className="h-4 w-4" /> },
+                { mode: 'dark' as AppearanceMode, label: 'Gelap', sub: 'Dark Bento', icon: <Moon className="h-4 w-4" /> },
+                { mode: 'system' as AppearanceMode, label: 'Sistem', sub: 'Otomatis OS', icon: <Monitor className="h-4 w-4" /> },
+              ]
+            ).map((opt) => {
+              const active = state.appearanceMode === opt.mode;
+              return (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  onClick={() => setAppearanceMode(opt.mode)}
+                  className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                    active
+                      ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
+                      : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                  }`}
+                >
+                  {opt.icon}
+                  <div className="text-xs font-extrabold">{opt.label}</div>
+                  <div className={`text-[10px] ${active ? 'opacity-80' : 'text-[var(--text-muted)]'}`}>{opt.sub}</div>
+                </button>
+              );
+            })}
+          </div>
+        </ReShoesCard>
+      </div>
+
+      {/* Owner 6-Slot Workshop Members + Settings */}
+      {isManager && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <ReShoesCard className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold">
+                  Akun &amp; Undangan Email ({activeAccountCount}/{WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS} Aktif)
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Login via email tanpa PIN. Owner dapat mengundang user via email &amp; masuk langsung ke semua akun.
+                </p>
+              </div>
+              {(isOwner || isOwnerSession) && (
+                <button
+                  type="button"
+                  disabled={activeAccountCount >= WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS}
+                  onClick={() => setInviteOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)] disabled:opacity-40"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  Undang via Email
+                </button>
+              )}
+            </div>
+
+            {/* Pending Email Invites */}
+            {state.invites.filter((inv) => inv.active && !inv.claimedByUid).length > 0 && (
+              <div className="space-y-1.5 rounded-xl border border-[var(--brand-gold)]/30 bg-[var(--primary-tint)]/20 p-2.5 text-xs">
+                <div className="text-[11px] font-extrabold text-[var(--brand-gold)]">
+                  Undangan Email Menunggu Login Pertama
+                </div>
+                {state.invites
+                  .filter((inv) => inv.active && !inv.claimedByUid)
+                  .map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--surface-primary)] px-2.5 py-1.5"
+                    >
+                      <div>
+                        <span className="font-bold">{inv.displayName}</span>{' '}
+                        <span className="text-[11px] text-[var(--text-muted)]">({inv.email})</span>
+                        <div className="mt-0.5 flex items-center gap-1.5">
+                          <StatusBadge label={APP_ROLE_LABELS[inv.role]} tone="info" />
+                          <StatusBadge label={inv.slotCode} tone="neutral" />
+                          <StatusBadge label="Diundang" tone="warning" />
+                        </div>
+                      </div>
+                      {(isOwner || isOwnerSession) && (
+                        <button
+                          type="button"
+                          onClick={() => void revokeEmailInvite(inv.id)}
+                          className="rounded-lg border border-[var(--error)]/30 bg-[var(--error-bg)] px-2 py-1 text-[11px] font-bold text-[var(--error)]"
+                        >
+                          Batalkan
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {state.members.map((m) => (
+                <div
+                  key={m.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold">{m.displayName}</span>
+                      <StatusBadge label={m.slotCode} tone="neutral" />
+                      <StatusBadge label={APP_ROLE_LABELS[m.role]} tone={m.role === 'OWNER' ? 'gold' : 'info'} />
+                      {m.active ? (
+                        <StatusBadge label="Email Aktif" tone="success" />
+                      ) : (
+                        <StatusBadge label="Nonaktif" tone="error" />
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{m.email}</div>
+                  </div>
+                  {(isOwner || isOwnerSession) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {m.id !== activeMember?.id && (
+                        <button
+                          type="button"
+                          onClick={() => void switchToMember(m.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#E5B339] px-2.5 py-1 text-[11px] font-extrabold text-[#101C28] hover:opacity-90"
+                        >
+                          Masuk Akun Ini
+                        </button>
+                      )}
+                      {m.id !== activeMember?.id && m.role !== 'OWNER' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void toggleMemberActive(m.id)}
+                            className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold"
+                          >
+                            {m.active ? 'Nonaktifkan' : 'Aktifkan'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteMember(m.id)}
+                            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:text-[var(--error)]"
+                            title="Hapus akun"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </ReShoesCard>
+
+          <ReShoesCard>
+            <form onSubmit={handleSaveSettings} className="space-y-3 text-xs">
+              <div className="flex items-center gap-2">
+                <Settings className="h-4 w-4 text-[var(--brand-gold)]" />
+                <h3 className="text-sm font-extrabold">Konfigurasi Workshop & Penyimpanan</h3>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">Nama Workshop</label>
+                <input
+                  type="text"
+                  value={shopName}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, shopName: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">Batas Maks. Tugas Aktif per Teknisi</label>
+                <NumericInput
+                  min={1}
+                  max={10}
+                  emptyFallback={2}
+                  value={maxTasks}
+                  onChange={(val) => setSettingsDraft((prev) => ({ ...prev, maxTasks: val }))}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">URL Apps Script / Google Drive Foto (Opsional)</label>
+                <input
+                  type="url"
+                  value={driveWebAppUrl}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, driveWebAppUrl: e.target.value }))}
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">Folder ID Root Google Drive (Opsional)</label>
+                <input
+                  type="text"
+                  value={driveRootFolderId}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, driveRootFolderId: e.target.value }))}
+                  placeholder="1AbCdEf..."
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">Google Spreadsheet ID Sinkronisasi Customer</label>
+                <input
+                  type="text"
+                  value={googleSheetId}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, googleSheetId: e.target.value }))}
+                  placeholder="Otomatis terisi saat buat Sheet baru atau tempel Sheet ID..."
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block font-semibold">Ambang Warning (Hari)</label>
+                  <NumericInput
+                    allowDecimal
+                    min={0.5}
+                    emptyFallback={1}
+                    value={deadlineWarningDays}
+                    onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineWarningDays: val }))}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold">Ambang Critical (Hari)</label>
+                  <NumericInput
+                    allowDecimal
+                    min={0.25}
+                    emptyFallback={0.5}
+                    value={deadlineCriticalDays}
+                    onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineCriticalDays: val }))}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold">Kebijakan Upah Teknisi</label>
+                  <select
+                    value={wagePolicyMethod}
+                    onChange={(e) =>
+                      setSettingsDraft((prev) => ({ ...prev, wagePolicyMethod: e.target.value as WagePolicyMethod }))
+                    }
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  >
+                    {(Object.keys(WAGE_POLICY_METHOD_LABELS) as WagePolicyMethod[]).map((wm) => (
+                      <option key={wm} value={wm}>
+                        {WAGE_POLICY_METHOD_LABELS[wm]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={slaIncludeHoldTime}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, slaIncludeHoldTime: e.target.checked }))}
+                />
+                <span>Hitung waktu Hold ke durasi SLA (jika tidak dicentang, waktu Hold dikecualikan dari SLA)</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={autoBackupSupabase}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, autoBackupSupabase: e.target.checked }))}
+                />
+                <span>Auto-backup data order &amp; PIN ke Supabase secara berkala dan sebelum update aplikasi</span>
+              </label>
+              <div className="flex justify-end pt-1">
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  Simpan Pengaturan
+                </button>
+              </div>
+            </form>
+          </ReShoesCard>
+        </div>
+      )}
+
+      {/* About App Card */}
+      <ReShoesCard className="flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div>
+          <div className="text-sm font-extrabold">Tentang Aplikasi — ReShoes Banjarbaru</div>
+          <p className="text-[var(--text-secondary)]">
+            Sistem Manajemen Produksi, Antrean FIFO, Quality Control, HPP Persediaan, Mitra B2B, &amp; Keuangan Eksekutif.
+          </p>
+        </div>
+        <div className="text-right">
+          <div className="font-mono-num font-bold text-[var(--brand-gold)]">Versi 1.0.0</div>
+          <div className="text-[11px] text-[var(--text-muted)]">Created by Rio Pratama</div>
+        </div>
+      </ReShoesCard>
+
+      {isStandaloneApp && (
+        <ReShoesCard className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-extrabold">Koneksi Server Workshop (Android APK)</h3>
+              <p className="text-[var(--text-secondary)]">
+                Atur alamat server backend ReShoes (Cloud publik atau IP lokal workshop) untuk sinkronisasi antrean real-time.
+              </p>
+            </div>
+            <StatusBadge
+              label={
+                connectionStatus === 'online'
+                  ? 'Terhubung'
+                  : !serverUrl
+                    ? 'Belum Diatur'
+                    : connectionStatus === 'offline'
+                      ? 'Offline'
+                      : 'Menghubungkan'
+              }
+              tone={connectionStatus === 'online' ? 'success' : 'warning'}
+            />
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const saved = setServerUrl(serverUrlDraft);
+              setServerUrlDraft(saved);
+              setConnTestResult(null);
+            }}
+            className="flex flex-wrap gap-2"
+          >
+            <input
+              type="text"
+              inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={serverUrlDraft}
+              onChange={(e) => setServerUrlDraft(e.target.value)}
+              placeholder="http://192.168.1.10:3000 atau https://server-anda.com"
+              className="min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+            />
+            <button
+              type="button"
+              disabled={testingConn}
+              onClick={async () => {
+                setTestingConn(true);
+                const res = await testServerConnection(serverUrlDraft);
+                setTestingConn(false);
+                if (res.normalizedUrl) {
+                  setServerUrlDraft(res.normalizedUrl);
+                }
+                setConnTestResult(
+                  res.ok
+                    ? { ok: true, text: `Terhubung ke ${res.normalizedUrl || 'server'} (${res.latencyMs ?? 0} ms)` }
+                    : { ok: false, text: res.error ?? 'Gagal terhubung ke server.' }
+                );
+              }}
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2 font-semibold disabled:opacity-50"
+            >
+              {testingConn ? 'Menguji...' : 'Uji Koneksi'}
+            </button>
+            <button
+              type="submit"
+              className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
+            >
+              Simpan Server
+            </button>
+          </form>
+          {connTestResult && (
+            <div
+              className={`text-[11px] font-semibold ${
+                connTestResult.ok ? 'text-[var(--success)]' : 'text-[var(--error)]'
+              }`}
+            >
+              {connTestResult.text}
+            </div>
+          )}
+        </ReShoesCard>
+      )}
+
+      {/* Database Persistence, Backup & Restore + Simulator */}
+      {isManager && (
+        <div className="space-y-4">
+          <ReShoesCard className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--success-bg)] text-[var(--success)]">
+                  <Database className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-extrabold">Ketahanan Database &amp; Backup Update</h3>
+                    <StatusBadge
+                      label={dbInfo ? `Skema v${dbInfo.schemaVersion}` : 'SQLite WAL'}
+                      tone="success"
+                    />
+                  </div>
+                  <p className="mt-0.5 text-[var(--text-secondary)]">
+                    Pembaruan aplikasi berjalan secara aditif (non-destruktif) sehingga order, sepatu, customer, upah teknisi, dan PIN tetap utuh.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRefreshDbInfo()}
+                disabled={loadingDbInfo}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 font-semibold"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingDbInfo ? 'animate-spin' : ''}`} />
+                Periksa DB
+              </button>
+            </div>
+
+            {dbInfo && (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Order Tersimpan</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.counts.orders}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Sepatu</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.counts.shoes}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Tahapan WO</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.counts.assignments}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Customer &amp; Upah</div>
+                  <div className="font-mono-num text-sm font-extrabold">
+                    {dbInfo.counts.customers} / {dbInfo.counts.earnings}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Backup Pengaman</div>
+                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.backupsCount} file</div>
+                </div>
+              </div>
+            )}
+
+            {isOwner && (
+              <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
+                {/* Supabase Pre-Update Cloud Backup Block */}
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-extrabold text-[var(--text-primary)]">Backup Cloud Supabase (Pra-Update)</span>
+                        <StatusBadge
+                          label={
+                            !supabaseStatus?.configured
+                              ? 'Belum Disetel'
+                              : supabaseStatus.needsTableSetup
+                                ? 'Perlu Tabel SQL'
+                                : supabaseStatus.reachable
+                                  ? 'Terhubung'
+                                  : 'Cek Koneksi'
+                          }
+                          tone={
+                            supabaseStatus?.configured && supabaseStatus.reachable && !supabaseStatus.needsTableSetup
+                              ? 'success'
+                              : 'warning'
+                          }
+                        />
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        {supabaseStatus?.configured ? (
+                          supabaseStatus.reachable ? (
+                            <>
+                              Host <span className="font-mono-num font-semibold">{supabaseStatus.maskedUrl}</span> ·{' '}
+                              <span className="font-mono-num font-bold">{supabaseStatus.backups.length}</span> snapshot tersimpan
+                              {supabaseStatus.backups[0]
+                                ? ` · Terakhir ${formatDateTime(Date.parse(supabaseStatus.backups[0].createdAt) || 0)} (${supabaseStatus.backups[0].ordersCount} order)`
+                                : ''}
+                              .
+                            </>
+                          ) : (
+                            supabaseStatus.error || 'Menghubungkan ke Supabase...'
+                          )
+                        ) : (
+                          'Atur SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di menu Secrets server agar order & PIN otomatis dicadangkan sebelum update aplikasi.'
+                        )}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {supabaseStatus?.configured && !supabaseStatus.needsTableSetup && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={pushingSupabase}
+                            onClick={() => void handlePushSupabaseBackup()}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--success)] px-3 py-2 font-bold text-white disabled:opacity-60"
+                          >
+                            <Cloud className="h-3.5 w-3.5" />
+                            {pushingSupabase ? 'Mencadangkan...' : 'Backup ke Supabase'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loadingSupabase}
+                            onClick={() => void handleOpenSupabaseRestoreModal()}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold"
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            Pulihkan Supabase
+                          </button>
+                        </>
+                      )}
+                      {(!supabaseStatus?.configured || supabaseStatus?.needsTableSetup) && (
+                        <button
+                          type="button"
+                          onClick={() => setSupabaseSqlModalOpen(true)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          Panduan &amp; SQL Supabase
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    Opsi cadangan lokal &amp; Google Drive: checkpoint server, unduh `.json`, atau simpan ke Drive.
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      ref={restoreInputRef}
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={(e) => void handleSelectRestoreFile(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCreateCheckpoint()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-bold"
+                    >
+                      <Database className="h-3.5 w-3.5 text-[var(--success)]" />
+                      Checkpoint (.db)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={driveBackingUp}
+                      onClick={() => void handleUploadBackupToDrive()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--info)]/40 bg-[var(--info-bg)] px-3 py-2 font-bold text-[var(--info)] disabled:opacity-60"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      {driveBackingUp ? 'Mengunggah...' : 'Simpan ke Drive'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenDriveRestoreModal()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      Pulihkan Drive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadBackup()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 font-bold text-[var(--text-inverted)]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Unduh Backup (.json)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => restoreInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-secondary)] px-3.5 py-2 font-bold"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Pulihkan File (.json)
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </ReShoesCard>
+
+          <ReShoesCard className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--primary-tint)] text-[var(--warning)]">
+                <Sparkles className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold">Simulator Data Workshop &amp; Reset Lokal</h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Muat data dummy 1 bulan penuh (30 hari order, antrean FIFO, QC, upah, payroll &amp; OPEX) atau demo cepat 3 order untuk uji alur workshop.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={simulatingMonth}
+                onClick={() => {
+                  if (state.orders.length > 0) {
+                    setDemoConfirmMode('month');
+                  } else {
+                    setSimulatingMonth(true);
+                    void loadFullMonthSimulationData(false).finally(() => setSimulatingMonth(false));
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#E5B339] px-3.5 py-2 text-xs font-extrabold text-[#101C28] disabled:opacity-60"
+              >
+                <CalendarRange className="h-4 w-4" />
+                {simulatingMonth ? 'Memuat Simulasi...' : 'Simulasi 1 Bulan (30 Hari)'}
+              </button>
+              <button
+                type="button"
+                disabled={simulatingMonth}
+                onClick={() => {
+                  if (state.orders.length > 0) {
+                    setDemoConfirmMode('quick');
+                  } else {
+                    void loadDemoWorkshopData(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] disabled:opacity-60"
+              >
+                <Sparkles className="h-4 w-4 text-[var(--brand-gold)]" />
+                Demo Cepat (3 Order)
+              </button>
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => setClearConfirmOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-4 py-2 text-xs font-bold text-[var(--error)]"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Reset Semua Transaksi
+                </button>
+              )}
+            </div>
+          </ReShoesCard>
+        </div>
+      )}
+
+      {/* Audit Log Feed */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <History className="h-4 w-4 text-[var(--text-muted)]" />
+            <h3 className="text-sm font-extrabold">Jejak Audit Sistem ({filteredAuditLogs.length})</h3>
+          </div>
+          <input
+            type="text"
+            value={auditQuery}
+            onChange={(e) => setAuditQuery(e.target.value)}
+            placeholder="Cari aktor, aksi, detail..."
+            className="w-64 max-w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
+          />
+        </div>
+
+        <FilterChipRow
+          options={[
+            { value: 'ALL', label: 'Semua', count: state.auditLogs.length },
+            { value: 'ORDER', label: 'Order & POS' },
+            { value: 'PRODUCTION', label: 'Produksi & QC' },
+            { value: 'FINANCE', label: 'Keuangan & Owner' },
+            { value: 'SYSTEM', label: 'Akun & Arsip' },
+          ]}
+          selected={auditFilter}
+          onSelect={setAuditFilter}
+        />
+
+        <ResponsiveDataView
+          data={filteredAuditLogs.slice(0, 120)}
+          columns={auditColumns}
+          emptyState={
+            <ReShoesCard>
+              <p className="text-center text-xs text-[var(--text-muted)]">Belum ada aktivitas audit yang tercatat.</p>
+            </ReShoesCard>
+          }
+          renderMobileCard={(r) => (
+            <ReShoesCard className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <StatusBadge label={r.action} tone="info" />
+                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">{formatDateTime(r.createdAt)}</span>
+              </div>
+              <div className="font-bold">
+                {r.actorName} ({APP_ROLE_LABELS[r.actorRole]})
+              </div>
+              <p className="text-[var(--text-secondary)]">{r.details}</p>
+            </ReShoesCard>
+          )}
+        />
+      </div>
+
+      {/* Invite Member via Email Modal */}
+      <ModalDialog
+        open={inviteOpen}
+        onClose={() => setInviteOpen(false)}
+        title="Undang Pengguna Baru via Email"
+        subtitle="Pengguna dapat langsung login menggunakan email ini tanpa perlu PIN."
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={(e) => void handleCreateMember(e)} className="space-y-3 text-xs">
+          <div>
+            <label className="mb-1 block font-semibold">Nama Tampilan</label>
+            <input
+              type="text"
+              required
+              value={inviteName}
+              onChange={(e) => setInviteName(e.target.value)}
+              placeholder="Misal: Teknisi Hendra"
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block font-semibold">Email Undangan</label>
+            <input
+              type="email"
+              required
+              value={inviteEmail}
+              onChange={(e) => setInviteEmail(e.target.value)}
+              placeholder="hendra@gmail.com"
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block font-semibold">Peran (Role)</label>
+              <select
+                value={inviteRole}
+                onChange={(e) => setInviteRole(e.target.value as AppRole)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              >
+                <option value="TECHNICIAN">Teknisi</option>
+                <option value="ADMIN">Admin / Kasir</option>
+                <option value="QC_INSPECTOR">QC Inspector</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">Kode Slot</label>
+              <input
+                type="text"
+                value={inviteSlot}
+                onChange={(e) => setInviteSlot(e.target.value)}
+                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="mb-1 block font-semibold">Tautkan Profil Teknisi (Opsional)</label>
+            <select
+              value={inviteTechId}
+              onChange={(e) => setInviteTechId(e.target.value)}
+              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+            >
+              <option value="">Tidak ditautkan</option>
+              {state.technicians.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
+            <input
+              type="checkbox"
+              checked={inviteActivateNow}
+              onChange={(e) => setInviteActivateNow(e.target.checked)}
+            />
+            <span>Langsung aktifkan ke daftar akun (jika tidak dicentang, aktif otomatis saat user pertama kali login dengan email)</span>
+          </label>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setInviteOpen(false)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
+            >
+              <Plus className="h-4 w-4" />
+              Kirim Undangan Email
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Owner Set/Change Member PIN Modal */}
+      <ModalDialog
+        open={Boolean(pinTarget)}
+        onClose={() => setPinTarget(null)}
+        title={`Atur PIN — ${pinTarget?.displayName ?? ''}`}
+        maxWidthClass="max-w-sm"
+      >
+        {pinTarget && (
+          <form onSubmit={(e) => void handleSaveMemberPin(e)} className="space-y-3 text-xs">
+            <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+              <div className="font-bold">{pinTarget.displayName}</div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                {pinTarget.slotCode} · {APP_ROLE_LABELS[pinTarget.role]}
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">PIN Baru (4–8 digit angka)</label>
+              <div className="relative">
+                <input
+                  type={showModalPin ? 'text' : 'password'}
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={8}
+                  value={newPinValue}
+                  onChange={(e) => setNewPinValue(e.target.value.replace(/\D/g, ''))}
+                  placeholder="••••••"
+                  autoFocus
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 pr-9 tracking-widest"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowModalPin((p) => !p)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+                >
+                  {showModalPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">Konfirmasi PIN Baru</label>
+              <input
+                type={showModalPin ? 'text' : 'password'}
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={8}
+                value={confirmNewPinValue}
+                onChange={(e) => setConfirmNewPinValue(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••••"
+                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 tracking-widest"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPinTarget(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={savingPin}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+              >
+                {savingPin ? 'Menyimpan...' : 'Simpan PIN'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Restore Backup Confirmation Modal */}
+      <ModalDialog
+        open={Boolean(pendingRestorePayload)}
+        onClose={() => setPendingRestorePayload(null)}
+        title="Konfirmasi Pulihkan Backup Database"
+        maxWidthClass="max-w-sm"
+      >
+        {pendingRestorePayload && (
+          <div className="space-y-3 text-xs">
+            <p className="text-[var(--text-secondary)]">
+              File <span className="font-bold text-[var(--text-primary)]">{pendingRestorePayload.fileName}</span> berisi{' '}
+              <span className="font-mono-num font-bold">{pendingRestorePayload.ordersCount} order</span> dan{' '}
+              <span className="font-mono-num font-bold">{pendingRestorePayload.shoesCount} sepatu</span>. Server akan membuat backup pengaman otomatis sebelum memulihkan data ini.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingRestorePayload(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={restoringDb}
+                onClick={async () => {
+                  setRestoringDb(true);
+                  const res = await restoreDatabaseBackup(pendingRestorePayload.raw);
+                  setRestoringDb(false);
+                  if (res.ok) {
+                    setPendingRestorePayload(null);
+                    void handleRefreshDbInfo();
+                  }
+                }}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+              >
+                {restoringDb ? 'Memulihkan...' : 'Pulihkan Sekarang'}
+              </button>
+            </div>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Google Drive Backup Picker Modal */}
+      <ModalDialog
+        open={driveBackupModalOpen}
+        onClose={() => setDriveBackupModalOpen(false)}
+        title="Pulihkan Backup dari Google Drive"
+        subtitle="Pilih file backup ReShoes yang tersimpan di akun Google Drive Anda."
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-3 text-xs">
+          {loadingDriveBackups ? (
+            <div className="py-6 text-center text-[var(--text-muted)]">Memuat daftar backup Google Drive...</div>
+          ) : driveBackups.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-6 text-center text-[var(--text-muted)]">
+              Belum ada file backup ReShoes di Google Drive. Gunakan tombol "Simpan ke Drive" untuk mencadangkan data terlebih dahulu.
+            </div>
+          ) : (
+            <div className="max-h-64 divide-y divide-[var(--divider-subtle)] overflow-y-auto rounded-xl border border-[var(--border-default)]">
+              {driveBackups.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => void handlePickDriveBackup(item)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-[var(--surface-secondary)]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-bold text-[var(--text-primary)]">{item.name}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {formatDateTime(Date.parse(item.modifiedTime) || 0)}
+                    </div>
+                  </div>
+                  <span className="shrink-0 rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-inverted)]">
+                    Pilih
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              onClick={() => setDriveBackupModalOpen(false)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Supabase Cloud Backup Picker Modal */}
+      <ModalDialog
+        open={supabaseModalOpen}
+        onClose={() => {
+          setSupabaseModalOpen(false);
+          setPendingSupabaseRestore(null);
+        }}
+        title="Pulihkan Backup dari Supabase"
+        subtitle="Pilih snapshot backup ReShoes yang tersimpan di database Supabase Anda."
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-3 text-xs">
+          {pendingSupabaseRestore ? (
+            <div className="space-y-3">
+              <p className="text-[var(--text-secondary)]">
+                Pulihkan backup <span className="font-bold text-[var(--text-primary)]">{pendingSupabaseRestore.backupLabel}</span>{' '}
+                ({formatDateTime(Date.parse(pendingSupabaseRestore.createdAt) || 0)}) berisi{' '}
+                <span className="font-mono-num font-bold">{pendingSupabaseRestore.ordersCount} order</span> dan{' '}
+                <span className="font-mono-num font-bold">{pendingSupabaseRestore.shoesCount} sepatu</span>? Server akan membuat checkpoint lokal otomatis sebelum pemulihan.
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingSupabaseRestore(null)}
+                  className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+                >
+                  Kembali
+                </button>
+                <button
+                  type="button"
+                  disabled={restoringSupabase}
+                  onClick={async () => {
+                    setRestoringSupabase(true);
+                    const res = await restoreFromSupabaseBackup(pendingSupabaseRestore.id);
+                    setRestoringSupabase(false);
+                    if (res.ok) {
+                      setPendingSupabaseRestore(null);
+                      setSupabaseModalOpen(false);
+                      void handleRefreshDbInfo();
+                    }
+                  }}
+                  className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+                >
+                  {restoringSupabase ? 'Memulihkan...' : 'Pulihkan Sekarang'}
+                </button>
+              </div>
+            </div>
+          ) : loadingSupabase ? (
+            <div className="py-6 text-center text-[var(--text-muted)]">Memuat daftar backup dari Supabase...</div>
+          ) : !supabaseStatus?.backups.length ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-6 text-center text-[var(--text-muted)]">
+              Belum ada backup tersimpan di Supabase. Klik "Backup ke Supabase" untuk membuat snapshot pertama.
+            </div>
+          ) : (
+            <div className="max-h-64 divide-y divide-[var(--divider-subtle)] overflow-y-auto rounded-xl border border-[var(--border-default)]">
+              {supabaseStatus.backups.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setPendingSupabaseRestore(item)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-[var(--surface-secondary)]"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
+                      <span className="uppercase">{item.backupLabel}</span>
+                      <span className="font-mono-num text-[11px] font-semibold text-[var(--brand-gold)]">
+                        · {item.ordersCount} order / {item.shoesCount} sepatu
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {formatDateTime(Date.parse(item.createdAt) || 0)} · {item.createdBy}
+                    </div>
+                  </div>
+                  <span className="shrink-0 rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-inverted)]">
+                    Pilih
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          {!pendingSupabaseRestore && (
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setSupabaseModalOpen(false)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
+        </div>
+      </ModalDialog>
+
+      {/* Supabase Setup Guide & SQL Modal */}
+      <ModalDialog
+        open={supabaseSqlModalOpen}
+        onClose={() => setSupabaseSqlModalOpen(false)}
+        title="Setup Backup Supabase"
+        subtitle="Simpan kredensial di panel Secrets server dan jalankan SQL tabel backup satu kali di Supabase."
+        maxWidthClass="max-w-lg"
+      >
+        <div className="space-y-3 text-xs">
+          <ol className="list-decimal space-y-1 pl-4 text-[var(--text-secondary)]">
+            <li>
+              Buka SQL Editor di proyek Supabase Anda, lalu jalankan SQL di bawah untuk membuat tabel{' '}
+              <code>reshoes_cloud_backups</code>.
+            </li>
+            <li>
+              Tambahkan <code>SUPABASE_URL</code> dan <code>SUPABASE_SERVICE_ROLE_KEY</code> pada Environment / Secrets server.
+            </li>
+            <li>
+              Setelah aktif, aplikasi otomatis mencadangkan order sebelum update dan memulihkannya saat server fresh boot.
+            </li>
+          </ol>
+          {supabaseStatus?.setupSql && (
+            <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 font-mono text-[11px] leading-relaxed">
+              {supabaseStatus.setupSql}
+            </pre>
+          )}
+          <div className="flex justify-end gap-2 pt-1">
+            {supabaseStatus?.setupSql && (
+              <button
+                type="button"
+                onClick={() => void handleCopySupabaseSql()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 font-bold text-[var(--text-inverted)]"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                Salin SQL
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSupabaseSqlModalOpen(false)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Demo Overwrite Confirmation Modal */}
+      <ModalDialog
+        open={demoConfirmMode !== null}
+        onClose={() => setDemoConfirmMode(null)}
+        title={demoConfirmMode === 'month' ? 'Muat Simulasi 1 Bulan (30 Hari)?' : 'Muat Demo Cepat (3 Order)?'}
+        maxWidthClass="max-w-sm"
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-[var(--text-secondary)]">
+            Saat ini sudah ada <span className="font-mono-num font-bold">{state.orders.length} order</span> di database. Jika dilanjutkan oleh Owner, sistem otomatis membuat backup pengaman <code>.db</code> terlebih dahulu lalu mengisi {demoConfirmMode === 'month' ? 'data simulasi 30 hari penuh (order harian, mitra B2B, QC, payroll & OPEX)' : 'skenario demo cepat 3 order'}. Akun &amp; PIN tetap aman.
+          </p>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setDemoConfirmMode(null)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={simulatingMonth}
+              onClick={() => {
+                const mode = demoConfirmMode;
+                setDemoConfirmMode(null);
+                if (mode === 'month') {
+                  setSimulatingMonth(true);
+                  void loadFullMonthSimulationData(true).finally(() => setSimulatingMonth(false));
+                } else {
+                  void loadDemoWorkshopData(true);
+                }
+              }}
+              className="rounded-xl bg-[#E5B339] px-4 py-2 font-extrabold text-[#101C28] disabled:opacity-60"
+            >
+              {demoConfirmMode === 'month' ? 'Backup & Muat 30 Hari' : 'Backup & Muat Demo'}
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Clear Confirmation Modal */}
+      <ModalDialog
+        open={clearConfirmOpen}
+        onClose={() => setClearConfirmOpen(false)}
+        title="Reset Semua Data Transaksi"
+        maxWidthClass="max-w-sm"
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-[var(--text-secondary)]">
+            Semua order, sepatu, tahap kerja, QC, upah, payroll, OPEX, log WhatsApp, dan snapshot periode akan dikosongkan. Master layanan, katalog, stok, dan akun tim tetap dipertahankan (backup pengaman dibuat otomatis sebelum reset).
+          </p>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setClearConfirmOpen(false)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void clearAllOperationalData();
+                setClearConfirmOpen(false);
+              }}
+              className="rounded-xl bg-[var(--error)] px-4 py-2 font-bold text-white"
+            >
+              Ya, Kosongkan Transaksi
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+    </div>
+  );
+};
