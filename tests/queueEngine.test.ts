@@ -3,7 +3,8 @@ import http from 'node:http';
 import test from 'node:test';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
-import { ProductionQueueEngine, QueueEngineError } from '../server/queueEngine.ts';
+import { MAX_OPEN_QUEUE_PAIRS, ProductionQueueEngine, QueueEngineError } from '../server/queueEngine.ts';
+import { DEFAULT_TECHNICIAN_LEVEL_RATES_RP } from '../src/data/masterData.ts';
 import type { NewShoeInput, PosOrderBillingInput } from '../src/types/models.ts';
 
 const SAMPLE_PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -75,44 +76,42 @@ function completeWithRequiredPhotos(
   return engine.completeStageTask({ actorId, assignmentId, workNotes });
 }
 
-test('TEST 1, 2, 3, 5: FIFO ordering, FIFO lock rejection, progression to Bonding & next shoe unlock, and sequential stage lock', () => {
+test('TEST 1, 2, 3, 5: 5-pair open queue window, queue violation beyond 5th pair, progression to Bonding & next shoe unlock, and sequential stage lock', () => {
   const engine = new ProductionQueueEngine(':memory:');
   try {
+    assert.equal(MAX_OPEN_QUEUE_PAIRS, 5);
     const baseTime = Date.UTC(2026, 5, 1, 8, 0, 0);
-    // TEST 1: RS-001 enters 08:00, RS-002 enters 08:15
-    const o1 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Customer Satu',
-      deadlineHours: 24,
-      createdAtOverride: baseTime,
-      shoes: [makeShoe('REGLUE', 'Nike')],
-      billing: makeBilling(),
-    });
-    const o2 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Customer Dua',
-      deadlineHours: 24,
-      createdAtOverride: baseTime + 15 * 60_000,
-      shoes: [makeShoe('REGLUE', 'Vans')],
-      billing: makeBilling(),
-    });
+    const orders = Array.from({ length: 6 }, (_, idx) =>
+      engine.createOrderWithShoes('acc_admin', {
+        customerName: `Customer ${idx + 1}`,
+        deadlineHours: 24,
+        createdAtOverride: baseTime + idx * 10 * 60_000,
+        shoes: [makeShoe('REGLUE', `Brand-${idx + 1}`)],
+        billing: makeBilling(),
+      })
+    );
 
     const snap = engine.getFullSnapshot();
-    const s1 = snap.shoes.find((s) => s.orderId === o1.order.id)!;
-    const s2 = snap.shoes.find((s) => s.orderId === o2.order.id)!;
-    assert.ok((s1.globalQueueSeq ?? 0) < (s2.globalQueueSeq ?? 0), 'RS-001 wajib memiliki globalQueueSeq lebih kecil dari RS-002');
+    const shoes = orders.map((o) => snap.shoes.find((s) => s.orderId === o.order.id)!);
+    for (let i = 0; i < shoes.length - 1; i++) {
+      assert.ok((shoes[i].globalQueueSeq ?? 0) < (shoes[i + 1].globalQueueSeq ?? 0));
+    }
 
-    const buffing1 = snap.assignments.find((a) => a.shoeId === s1.id && a.stageCode === 'BUFFING')!;
-    const bonding1 = snap.assignments.find((a) => a.shoeId === s1.id && a.stageCode === 'BONDING')!;
-    const buffing2 = snap.assignments.find((a) => a.shoeId === s2.id && a.stageCode === 'BUFFING')!;
+    const buffings = shoes.map((s) => snap.assignments.find((a) => a.shoeId === s.id && a.stageCode === 'BUFFING')!);
+    const bonding1 = snap.assignments.find((a) => a.shoeId === shoes[0].id && a.stageCode === 'BONDING')!;
 
-    assert.equal(buffing1.queueNumber, 1);
-    assert.equal(buffing1.status, 'READY', 'Head-of-line RS-001 Buffing harus READY');
-    assert.equal(buffing2.queueNumber, 2);
-    assert.equal(buffing2.status, 'WAITING', 'RS-002 Buffing wajib WAITING karena terkunci di belakang RS-001');
+    // First 5 pairs are READY simultaneously; 6th pair waits behind the 5-pair limit
+    for (let i = 0; i < 5; i++) {
+      assert.equal(buffings[i].queueNumber, i + 1);
+      assert.equal(buffings[i].status, 'READY', `Pasang #${i + 1} dalam batas 5 antrean wajib READY`);
+    }
+    assert.equal(buffings[5].queueNumber, 6);
+    assert.equal(buffings[5].status, 'WAITING', 'Pasang ke-6 wajib WAITING karena batas terbuka 5 pasang terisi');
     assert.equal(bonding1.status, 'LOCKED', 'RS-001 Bonding wajib LOCKED sebelum Buffing selesai');
 
-    // TEST 2: Teknisi mencoba mengambil RS-002 ketika RS-001 masih READY
+    // TEST 2: Teknisi mencoba mengambil pasang ke-6 ketika 5 pasang terbuka belum diklaim
     assert.throws(
-      () => engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing2.id }),
+      () => engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffings[5].id }),
       (err: unknown) => err instanceof QueueEngineError && err.code === 'FIFO_VIOLATION'
     );
 
@@ -122,18 +121,18 @@ test('TEST 1, 2, 3, 5: FIFO ordering, FIFO lock rejection, progression to Bondin
       (err: unknown) => err instanceof QueueEngineError && err.code === 'PREVIOUS_STAGE_INCOMPLETE'
     );
 
-    // TEST 3: RS-001 klaim Buffing -> RS-002 menjadi head-of-line READY di Buffing;
-    // lalu RS-001 selesai Buffing + QC Approved -> Bonding RS-001 terbuka READY
-    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing1.id });
+    // TEST 3: Claim Buffing #1 opens slot for 6th pair -> #6 becomes READY;
+    // completing Buffing #1 + QC Approved unlocks Bonding #1 to READY
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffings[0].id });
     const afterClaimSnap = engine.getFullSnapshot();
-    const buffing2AfterClaim = afterClaimSnap.assignments.find((a) => a.id === buffing2.id)!;
-    assert.equal(buffing2AfterClaim.status, 'READY', 'RS-002 Buffing terbuka READY sesuai antrean setelah RS-001 diklaim');
+    const buffing6AfterClaim = afterClaimSnap.assignments.find((a) => a.id === buffings[5].id)!;
+    assert.equal(buffing6AfterClaim.status, 'READY', 'Pasang ke-6 Buffing terbuka READY setelah salah satu dari 5 antrean terbuka diambil');
 
-    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffing1.id });
-    completeWithRequiredPhotos(engine, 'acc_tek_01', buffing1.id, 'Buffing bersih merata.');
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffings[0].id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', buffings[0].id, 'Buffing bersih merata.');
     const afterQcSnap = engine.qcDecision({
       actorId: 'acc_admin',
-      assignmentId: buffing1.id,
+      assignmentId: buffings[0].id,
       approved: true,
       notes: 'QC Buffing OK',
     });
@@ -332,67 +331,62 @@ test('TEST 6: Mandatory SOP notes & photos validation blocks completion', () => 
   }
 });
 
-test('TEST 7 & Exception HOLD: Supervisor override logs reason/actor/history, and HOLD skips blocked order without deadlocking FIFO', () => {
+test('TEST 7 & Exception HOLD: Supervisor override logs reason/actor/history, and HOLD skips blocked order without deadlocking 5-pair queue', () => {
   const engine = new ProductionQueueEngine(':memory:');
   try {
     const t0 = Date.UTC(2026, 5, 1, 9, 0, 0);
-    const o1 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Order A',
-      deadlineHours: 24,
-      createdAtOverride: t0,
-      shoes: [makeShoe('REGLUE', 'Reebok')],
-      billing: makeBilling(),
-    });
-    const o2 = engine.createOrderWithShoes('acc_admin', {
-      customerName: 'Order B',
-      deadlineHours: 24,
-      createdAtOverride: t0 + 60_000,
-      shoes: [makeShoe('REGLUE', 'Converse')],
-      billing: makeBilling(),
-    });
+    const createdOrders = Array.from({ length: 6 }, (_, idx) =>
+      engine.createOrderWithShoes('acc_admin', {
+        customerName: `Order ${idx + 1}`,
+        deadlineHours: 24,
+        createdAtOverride: t0 + idx * 60_000,
+        shoes: [makeShoe('REGLUE', `Brand-${idx + 1}`)],
+        billing: makeBilling(),
+      })
+    );
 
     const snap0 = engine.getFullSnapshot();
-    const shoe1 = snap0.shoes.find((s) => s.orderId === o1.order.id)!;
-    const buff1 = snap0.assignments.find((a) => a.orderId === o1.order.id && a.stageCode === 'BUFFING')!;
-    const buff2 = snap0.assignments.find((a) => a.orderId === o2.order.id && a.stageCode === 'BUFFING')!;
+    const buff5 = snap0.assignments.find((a) => a.orderId === createdOrders[4].order.id && a.stageCode === 'BUFFING')!;
+    const buff6 = snap0.assignments.find((a) => a.orderId === createdOrders[5].order.id && a.stageCode === 'BUFFING')!;
+    assert.equal(buff5.status, 'READY');
+    assert.equal(buff6.status, 'WAITING');
 
     // Override requires reason
     assert.throws(
-      () => engine.supervisorOverrideQueue({ actorId: 'acc_owner', assignmentId: buff2.id, newQueueNumber: 1, reason: '' }),
+      () => engine.supervisorOverrideQueue({ actorId: 'acc_owner', assignmentId: buff6.id, newQueueNumber: 1, reason: '' }),
       (err: unknown) => err instanceof QueueEngineError && err.code === 'REASON_REQUIRED'
     );
 
     // Technician cannot override
     assert.throws(
-      () => engine.supervisorOverrideQueue({ actorId: 'acc_tek_01', assignmentId: buff2.id, newQueueNumber: 1, reason: 'Urgent' }),
+      () => engine.supervisorOverrideQueue({ actorId: 'acc_tek_01', assignmentId: buff6.id, newQueueNumber: 1, reason: 'Urgent' }),
       (err: unknown) => err instanceof QueueEngineError && err.code === 'FORBIDDEN_SUPERVISOR_ONLY'
     );
 
-    // Owner promotes Order B (#2 -> #1) with reason
+    // Owner promotes 6th order (#6 -> #1) with reason; #5 drops outside 5-pair READY window
     const afterOverride = engine.supervisorOverrideQueue({
       actorId: 'acc_owner',
-      assignmentId: buff2.id,
+      assignmentId: buff6.id,
       newQueueNumber: 1,
       reason: 'Customer VIP butuh selesai sore ini',
     });
-    assert.equal(afterOverride.assignments.find((a) => a.id === buff2.id)!.status, 'READY');
-    assert.equal(afterOverride.assignments.find((a) => a.id === buff1.id)!.status, 'WAITING');
+    assert.equal(afterOverride.assignments.find((a) => a.id === buff6.id)!.status, 'READY');
+    assert.equal(afterOverride.assignments.find((a) => a.id === buff5.id)!.status, 'WAITING');
     assert.equal(afterOverride.queueOverrides.length, 1);
     assert.equal(afterOverride.queueOverrides[0].supervisorId, 'acc_owner');
-    assert.equal(afterOverride.queueOverrides[0].oldQueueNumber, 2);
+    assert.equal(afterOverride.queueOverrides[0].oldQueueNumber, 6);
     assert.equal(afterOverride.queueOverrides[0].newQueueNumber, 1);
 
-    // Put Order B on HOLD -> Order A automatically becomes READY so workshop doesn't deadlock
-    const shoe2 = afterOverride.shoes.find((s) => s.orderId === o2.order.id)!;
+    // Put Order 6 on HOLD -> Order 5 automatically re-enters 5-pair READY window so queue doesn't deadlock
+    const shoe6 = afterOverride.shoes.find((s) => s.orderId === createdOrders[5].order.id)!;
     const afterHold = engine.supervisorHoldRelease({
       actorId: 'acc_admin',
-      shoeId: shoe2.id,
+      shoeId: shoe6.id,
       queueStatus: 'HOLD',
       reason: 'Menunggu konfirmasi customer terkait kerusakan insole',
     });
-    assert.equal(afterHold.shoes.find((s) => s.id === shoe2.id)!.queueStatus, 'HOLD');
-    assert.equal(afterHold.assignments.find((a) => a.id === buff1.id)!.status, 'READY');
-    assert.equal(afterHold.shoes.find((s) => s.id === shoe1.id)!.queueStatus, 'ACTIVE');
+    assert.equal(afterHold.shoes.find((s) => s.id === shoe6.id)!.queueStatus, 'HOLD');
+    assert.equal(afterHold.assignments.find((a) => a.id === buff5.id)!.status, 'READY');
   } finally {
     engine.close();
   }
@@ -491,6 +485,175 @@ test('TEST 12 & Notifications/Reminders: Isolated stage queues across all 5 serv
     const scan2 = engine.scanOverdueAndReminders();
     assert.ok(scan1.createdCount >= 1, 'Scan pertama harus memicu notifikasi OVERDUE');
     assert.equal(scan2.createdCount, 0, 'Scan kedua dalam jam yang sama tidak boleh menduplikasi notifikasi');
+  } finally {
+    engine.close();
+  }
+});
+
+test('Flat Rp20.000 standard wage rate across all technician levels', () => {
+  assert.equal(DEFAULT_TECHNICIAN_LEVEL_RATES_RP.JUNIOR, 20_000);
+  assert.equal(DEFAULT_TECHNICIAN_LEVEL_RATES_RP.INTERMEDIATE, 20_000);
+  assert.equal(DEFAULT_TECHNICIAN_LEVEL_RATES_RP.SENIOR, 20_000);
+  assert.equal(DEFAULT_TECHNICIAN_LEVEL_RATES_RP.SPECIALIST, 20_000);
+
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const snap = engine.getFullSnapshot();
+    assert.equal(snap.settings.levelRatesRp?.JUNIOR, 20_000);
+    assert.equal(snap.settings.levelRatesRp?.INTERMEDIATE, 20_000);
+    assert.equal(snap.settings.levelRatesRp?.SENIOR, 20_000);
+    assert.equal(snap.settings.levelRatesRp?.SPECIALIST, 20_000);
+    for (const tech of snap.technicians) {
+      assert.equal(tech.baseWageRateRp, 20_000, `Tarif standar teknisi ${tech.name} wajib Rp20.000`);
+    }
+
+    // Verify TECHNICIAN_BASED wage policy issues Rp20.000 upon QC approval
+    engine.syncNonQueueCollections('acc_owner', {
+      settings: { ...snap.settings, wagePolicyMethod: 'TECHNICIAN_BASED' },
+    });
+    const orderRes = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Flat Wage Test',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Asics')],
+      billing: makeBilling(),
+    });
+    const buffing = orderRes.snapshot.assignments.find(
+      (a) => a.orderId === orderRes.order.id && a.stageCode === 'BUFFING'
+    )!;
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', buffing.id, 'Selesai buffing');
+    const qcRes = engine.qcDecision({
+      actorId: 'acc_admin',
+      assignmentId: buffing.id,
+      approved: true,
+      notes: 'Approved',
+    });
+    const earning = qcRes.earnings.find((e) => e.assignmentId === buffing.id)!;
+    assert.equal(earning.amountRp, 20_000);
+  } finally {
+    engine.close();
+  }
+});
+
+test('Email invite login without PIN & unrestricted Owner account switching', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const ownerAuth = engine.authenticateWithEmail('shoesre7@gmail.com');
+    assert.equal(ownerAuth.member.role, 'OWNER');
+    assert.equal(ownerAuth.isOwnerSession, true);
+
+    assert.throws(
+      () => engine.authenticateWithEmail('stranger@example.com'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'EMAIL_NOT_INVITED'
+    );
+
+    const invitedSnap = engine.createEmailInvite('acc_owner', {
+      email: 'bintang@reshoes.id',
+      displayName: 'Bintang',
+      role: 'TECHNICIAN',
+      slotCode: 'TEK-05',
+      linkedTechnicianId: 'tech_01',
+    });
+    assert.ok(invitedSnap.invites.some((inv) => inv.email === 'bintang@reshoes.id' && inv.active));
+
+    const invitedLogin = engine.authenticateWithEmail('bintang@reshoes.id');
+    assert.equal(invitedLogin.member.email, 'bintang@reshoes.id');
+    assert.equal(invitedLogin.member.role, 'TECHNICIAN');
+    assert.equal(invitedLogin.isOwnerSession, false);
+    assert.ok(
+      invitedLogin.snapshot.members.some((m) => m.email === 'bintang@reshoes.id' && m.active),
+      'Akun undangan harus otomatis aktif saat login email pertama kali'
+    );
+
+    // Owner can switch freely into any account (even deactivated ones)
+    engine.upsertWorkshopMember('acc_owner', {
+      id: 'acc_tek_02',
+      email: 'budi@reshoes.id',
+      displayName: 'Budi',
+      role: 'TECHNICIAN',
+      slotCode: 'TEK-02',
+      linkedTechnicianId: 'tech_02',
+      active: false,
+    });
+    const switched = engine.switchMemberAsOwner('acc_owner', 'acc_tek_02');
+    assert.equal(switched.member.id, 'acc_tek_02');
+    assert.equal(switched.member.active, true);
+    assert.equal(switched.ownerMember.id, 'acc_owner');
+
+    // Non-owner cannot switch accounts
+    assert.throws(
+      () => engine.switchMemberAsOwner('acc_tek_01', 'acc_admin'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'FORBIDDEN_OWNER_ONLY'
+    );
+  } finally {
+    engine.close();
+  }
+});
+
+test('Editable and resettable technician payroll & period reset', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Payroll Test',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'New Balance')],
+      billing: makeBilling(),
+    });
+    const buffing = created.snapshot.assignments.find(
+      (a) => a.orderId === created.order.id && a.stageCode === 'BUFFING'
+    )!;
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: buffing.id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', buffing.id, 'Buffing ok');
+    const afterQc = engine.qcDecision({
+      actorId: 'acc_admin',
+      assignmentId: buffing.id,
+      approved: true,
+      notes: 'QC OK',
+    });
+
+    const earning = afterQc.earnings.find((e) => e.assignmentId === buffing.id)!;
+    const genRes = engine.generateMonthlyPayroll('acc_owner', earning.periodMonth);
+    assert.equal(genRes.generatedCount, 1);
+    const payroll = genRes.snapshot.payrolls.find((p) => p.periodMonth === earning.periodMonth)!;
+
+    // Edit stage earning amount -> payroll gross recalculates automatically
+    const afterEditEarning = engine.updateTechnicianEarning('acc_owner', earning.id, 25_000, 'Bonus kerumitan');
+    const updatedPayroll1 = afterEditEarning.payrolls.find((p) => p.id === payroll.id)!;
+    assert.equal(updatedPayroll1.grossEarningsRp, 25_000);
+    assert.equal(updatedPayroll1.outstandingRp, 25_000);
+
+    // Edit payroll fields directly & mark PAID
+    const afterEditPayroll = engine.updatePayroll('acc_owner', payroll.id, {
+      adjustmentTotalRp: 5_000,
+      totalPaidRp: 30_000,
+      status: 'PAID',
+      reason: 'Koreksi slip',
+    });
+    const updatedPayroll2 = afterEditPayroll.payrolls.find((p) => p.id === payroll.id)!;
+    assert.equal(updatedPayroll2.outstandingRp, 0);
+    assert.equal(updatedPayroll2.status, 'PAID');
+    assert.equal(afterEditPayroll.earnings.find((e) => e.id === earning.id)!.paidStatus, 'PAID');
+
+    // Reset single payroll (RECALCULATE) -> reverts status to DRAFT & earnings to UNPAID
+    const afterResetSingle = engine.resetPayroll('acc_owner', payroll.id, 'RECALCULATE');
+    const resetDoc = afterResetSingle.payrolls.find((p) => p.id === payroll.id)!;
+    assert.equal(resetDoc.status, 'DRAFT');
+    assert.equal(resetDoc.adjustmentTotalRp, 0);
+    assert.equal(resetDoc.totalPaidRp, 0);
+    assert.equal(resetDoc.grossEarningsRp, 25_000);
+    assert.equal(afterResetSingle.earnings.find((e) => e.id === earning.id)!.paidStatus, 'UNPAID');
+
+    // Reset entire period -> removes payroll doc and clears payrollId
+    const afterResetPeriod = engine.resetPeriodPayroll('acc_owner', earning.periodMonth);
+    assert.equal(
+      afterResetPeriod.payrolls.filter((p) => p.periodMonth === earning.periodMonth).length,
+      0
+    );
+    const resetEarning = afterResetPeriod.earnings.find((e) => e.id === earning.id)!;
+    assert.equal(resetEarning.paidStatus, 'UNPAID');
+    assert.equal(resetEarning.payrollId, null);
   } finally {
     engine.close();
   }

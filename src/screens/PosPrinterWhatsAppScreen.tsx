@@ -185,7 +185,12 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                   setPrinterBusy(true);
                   try {
                     const res = await connectThermalBluetooth();
-                    showToast(res.message, res.ok ? 'success' : 'error');
+                    showToast(
+                      res.ok
+                        ? `Terhubung ke ${res.deviceName ?? 'Printer Bluetooth Thermal'}`
+                        : res.error || 'Gagal menghubungkan printer Bluetooth.',
+                      res.ok ? 'success' : 'error'
+                    );
                   } finally {
                     setPrinterBusy(false);
                   }
@@ -203,7 +208,12 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                   setPrinterBusy(true);
                   try {
                     const res = await connectThermalSerial();
-                    showToast(res.message, res.ok ? 'success' : 'error');
+                    showToast(
+                      res.ok
+                        ? `Terhubung ke ${res.deviceName ?? 'Printer Thermal USB/Serial'}`
+                        : res.error || 'Gagal menghubungkan port serial printer.',
+                      res.ok ? 'success' : 'error'
+                    );
                   } finally {
                     setPrinterBusy(false);
                   }
@@ -221,7 +231,12 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                   setPrinterBusy(true);
                   try {
                     const res = await connectThermalUsb();
-                    showToast(res.message, res.ok ? 'success' : 'error');
+                    showToast(
+                      res.ok
+                        ? `Terhubung ke ${res.deviceName ?? 'Printer Thermal WebUSB'}`
+                        : res.error || 'Gagal menghubungkan printer WebUSB.',
+                      res.ok ? 'success' : 'error'
+                    );
                   } finally {
                     setPrinterBusy(false);
                   }

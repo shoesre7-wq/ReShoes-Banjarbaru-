@@ -597,13 +597,15 @@ export const PrintableDocumentModal: React.FC<{
   const printerStatus = useThermalPrinterStatus();
   const [printMessage, setPrintMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) setPrintMessage(null);
-  }, [open]);
-
   if (!open) return null;
 
+  const handleClose = () => {
+    setPrintMessage(null);
+    onClose();
+  };
+
   const handleDirectThermalPrint = async () => {
+    setPrintMessage(null);
     const rawText = (thermalText?.trim() || contentRef.current?.innerText?.trim() || title).trim();
     const res = await printDirectToThermal(rawText, printerSettings, {
       allowBrowserFallback: true,
@@ -648,7 +650,7 @@ export const PrintableDocumentModal: React.FC<{
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
               className="rounded-xl p-1.5 text-slate-500 hover:bg-slate-200"
               aria-label="Tutup"
             >

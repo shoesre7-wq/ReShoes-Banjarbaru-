@@ -136,15 +136,68 @@ export interface LiveCountdownInfo {
   diffMillis: number;
 }
 
+export interface DeadlineCardTheme {
+  cardClass: string;
+  accentBarClass: string;
+  badgeText: string;
+}
+
+export function getDeadlineCardTheme(
+  urgency: DeadlineUrgency,
+  isCompleted = false
+): DeadlineCardTheme {
+  if (isCompleted) {
+    return {
+      cardClass: 'border-emerald-500/40 bg-emerald-500/[0.06] dark:bg-emerald-950/25',
+      accentBarClass: 'bg-emerald-500',
+      badgeText: 'Selesai',
+    };
+  }
+  switch (urgency) {
+    case 'OVERDUE':
+      return {
+        cardClass: 'border-red-600/80 bg-red-500/15 dark:bg-red-950/55',
+        accentBarClass: 'bg-red-600',
+        badgeText: 'Overdue',
+      };
+    case 'CRITICAL':
+      return {
+        cardClass: 'border-rose-500/75 bg-rose-500/12 dark:bg-rose-950/45',
+        accentBarClass: 'bg-rose-500',
+        badgeText: 'Kritis',
+      };
+    case 'WARNING':
+      return {
+        cardClass: 'border-amber-500/70 bg-amber-500/12 dark:bg-amber-950/35',
+        accentBarClass: 'bg-amber-500',
+        badgeText: 'Mendekati Deadline',
+      };
+    case 'ON_HOLD':
+      return {
+        cardClass: 'border-sky-500/65 bg-sky-500/10 dark:bg-sky-950/35',
+        accentBarClass: 'bg-sky-500',
+        badgeText: 'On Hold',
+      };
+    case 'NORMAL':
+    default:
+      return {
+        cardClass: 'border-emerald-500/35 bg-emerald-500/[0.05] dark:bg-emerald-950/20',
+        accentBarClass: 'bg-emerald-500',
+        badgeText: 'Aman',
+      };
+  }
+}
+
 export function formatLiveCountdown(
   deadlineMillis: number,
   nowMillis = Date.now(),
   queueStatus?: ShoeQueueStatus | string,
   warningHours = 24,
   criticalHours = 6,
-  isCompleted = false
+  isCompleted = false,
+  slaIncludeHoldTime = false
 ): LiveCountdownInfo {
-  if (queueStatus === 'HOLD' || queueStatus === 'BLOCKED') {
+  if ((queueStatus === 'HOLD' || queueStatus === 'BLOCKED') && !slaIncludeHoldTime) {
     const diff = deadlineMillis - nowMillis;
     return {
       label: queueStatus === 'HOLD' ? 'On Hold (Menunggu)' : 'Blocked',

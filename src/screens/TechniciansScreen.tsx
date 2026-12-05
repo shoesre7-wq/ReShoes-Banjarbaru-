@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Edit3, Plus, RefreshCw, Settings2, Users } from 'lucide-react';
 import {
   ModalDialog,
@@ -25,19 +25,13 @@ export const TechniciansScreen: React.FC = () => {
   const [editingTech, setEditingTech] = useState<Technician | null>(null);
   const [syncRatesOnTechSave, setSyncRatesOnTechSave] = useState(true);
   const [syncingPolicy, setSyncingPolicy] = useState(false);
-  const [policyMethod, setPolicyMethod] = useState<WagePolicyMethod>(state.settings.wagePolicyMethod ?? 'STAGE_BASED');
-  const [hybridPct, setHybridPct] = useState<number>(state.settings.hybridStageSharePct ?? 50);
-  const [levelRates, setLevelRates] = useState<Record<TechnicianLevelCode, number>>(
-    state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP
-  );
+  const [policyMethodDraft, setPolicyMethodDraft] = useState<WagePolicyMethod | null>(null);
+  const [hybridPctDraft, setHybridPctDraft] = useState<number | null>(null);
+  const [levelRatesDraft, setLevelRatesDraft] = useState<Record<TechnicianLevelCode, number> | null>(null);
 
-  useEffect(() => {
-    setPolicyMethod(state.settings.wagePolicyMethod ?? 'STAGE_BASED');
-    setHybridPct(state.settings.hybridStageSharePct ?? 50);
-    if (state.settings.levelRatesRp) {
-      setLevelRates(state.settings.levelRatesRp);
-    }
-  }, [state.settings.wagePolicyMethod, state.settings.hybridStageSharePct, state.settings.levelRatesRp]);
+  const policyMethod = policyMethodDraft ?? state.settings.wagePolicyMethod ?? 'STAGE_BASED';
+  const hybridPct = hybridPctDraft ?? state.settings.hybridStageSharePct ?? 50;
+  const levelRates = levelRatesDraft ?? state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
 
   const canConfigureWagePolicy = isOwner || isAdmin;
 
@@ -109,7 +103,7 @@ export const TechniciansScreen: React.FC = () => {
                 <label className="mb-1 block text-[11px] font-bold">Metode Perhitungan Upah</label>
                 <select
                   value={policyMethod}
-                  onChange={(e) => setPolicyMethod(e.target.value as WagePolicyMethod)}
+                  onChange={(e) => setPolicyMethodDraft(e.target.value as WagePolicyMethod)}
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
                 >
                   {(Object.keys(WAGE_POLICY_METHOD_LABELS) as WagePolicyMethod[]).map((m) => (
@@ -126,7 +120,7 @@ export const TechniciansScreen: React.FC = () => {
                     min={0}
                     max={100}
                     value={hybridPct}
-                    onChange={(val) => setHybridPct(Math.max(0, Math.min(100, val)))}
+                    onChange={(val) => setHybridPctDraft(Math.max(0, Math.min(100, val)))}
                     className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
                   />
                   <div className="mt-1 text-[10px] text-[var(--text-muted)]">
@@ -146,7 +140,10 @@ export const TechniciansScreen: React.FC = () => {
                     min={0}
                     value={levelRates[lvl] ?? 0}
                     onChange={(val) =>
-                      setLevelRates((prev) => ({ ...prev, [lvl]: Math.max(0, val) }))
+                      setLevelRatesDraft((prev) => ({
+                        ...(prev ?? levelRates),
+                        [lvl]: Math.max(0, val),
+                      }))
                     }
                     className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
                   />
@@ -159,7 +156,7 @@ export const TechniciansScreen: React.FC = () => {
                 type="button"
                 disabled={syncingPolicy}
                 onClick={() =>
-                  setLevelRates({
+                  setLevelRatesDraft({
                     JUNIOR: 20_000,
                     INTERMEDIATE: 20_000,
                     SENIOR: 20_000,
@@ -182,6 +179,9 @@ export const TechniciansScreen: React.FC = () => {
                         hybridStageSharePct: hybridPct,
                         levelRatesRp: levelRates,
                       });
+                      setPolicyMethodDraft(null);
+                      setHybridPctDraft(null);
+                      setLevelRatesDraft(null);
                     } finally {
                       setSyncingPolicy(false);
                     }
@@ -202,6 +202,9 @@ export const TechniciansScreen: React.FC = () => {
                         levelRatesRp: levelRates,
                       });
                       await syncActiveRates(`Sinkronisasi kebijakan upah (${policyMethod})`);
+                      setPolicyMethodDraft(null);
+                      setHybridPctDraft(null);
+                      setLevelRatesDraft(null);
                     } finally {
                       setSyncingPolicy(false);
                     }

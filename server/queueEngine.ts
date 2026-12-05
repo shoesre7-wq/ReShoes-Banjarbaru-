@@ -46,6 +46,7 @@ import {
   PaymentTransaction,
   Payroll,
   PayrollPayment,
+  PayrollStatus,
   PhotoType,
   PosOrderBillingInput,
   PrinterReceiptSettings,
@@ -137,8 +138,10 @@ export class QueueEngineError extends Error {
 
 const MANAGER_ROLES = new Set(['OWNER', 'ADMIN', 'QC_INSPECTOR']);
 
-const CURRENT_APP_SCHEMA_VERSION = 3;
-const CURRENT_APP_BUILD_TAG = '2026.12.03-r1';
+export const MAX_OPEN_QUEUE_PAIRS = 5;
+
+const CURRENT_APP_SCHEMA_VERSION = 4;
+const CURRENT_APP_BUILD_TAG = '2026.12.04-r1';
 
 export class ProductionQueueEngine {
   private db: DatabaseSync;
@@ -661,6 +664,46 @@ export class ProductionQueueEngine {
       this.mergeObjectDefaults('settings', createDefaultSystemSettings(now), now);
       this.mergeObjectDefaults('ownerTarget', createDefaultOwnerTarget(now), now);
       this.mergeObjectDefaults('printerSettings', createDefaultPrinterSettings(now), now);
+
+      // One-time idempotent migration for flat Rp20.000 standard wages & 5-pair open queue window
+      if (!this.getKv<boolean>('migrated_flat_20k_and_5pair_v1', false)) {
+        const currentSettings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+        this.setKv(
+          'settings',
+          {
+            ...currentSettings,
+            levelRatesRp: { ...DEFAULT_TECHNICIAN_LEVEL_RATES_RP },
+            updatedAt: now,
+          },
+          now
+        );
+
+        const legacyRates = new Set([0, 12_000, 18_000, 25_000, 35_000]);
+        const currentTechs = this.getKv<Technician[]>('technicians', []);
+        if (currentTechs.length > 0) {
+          const migratedTechs = currentTechs.map((t) => ({
+            ...t,
+            baseWageRateRp:
+              t.baseWageRateRp == null || legacyRates.has(t.baseWageRateRp)
+                ? 20_000
+                : t.baseWageRateRp,
+            updatedAt: now,
+          }));
+          this.setKv('technicians', migratedTechs, now);
+        }
+
+        const currentPrinter = this.getKv<PrinterReceiptSettings>('printerSettings', createDefaultPrinterSettings(now));
+        if (currentPrinter.connectionType === 'BROWSER_PRINT') {
+          this.setKv(
+            'printerSettings',
+            { ...currentPrinter, connectionType: 'THERMAL_BRIDGE', updatedAt: now },
+            now
+          );
+        }
+
+        this.recomputeAllStageQueues();
+        this.setKv('migrated_flat_20k_and_5pair_v1', true, now);
+      }
     });
   }
 
@@ -928,8 +971,8 @@ export class ProductionQueueEngine {
    * For each independent Stage Queue (serviceCode:stageCode):
    * - Orders all unassigned tasks whose prior stage is APPROVED (status WAITING or READY)
    *   and whose parent Shoe is ACTIVE (not HOLD or BLOCKED) by (queueNumber ASC, createdAt ASC, shoeCode ASC).
-   * - Strictly marks ONLY the head-of-line unassigned eligible item as READY ("AMBIL ANTREAN")
-   *   and every subsequent unassigned eligible item behind it as WAITING ("Menunggu Giliran").
+   * - Opens up to MAX_OPEN_QUEUE_PAIRS (5) distinct shoe pairs as READY ("AMBIL ANTREAN")
+   *   and marks subsequent eligible items behind the 5-pair window as WAITING ("Menunggu Giliran").
    * - Sends an idempotent TECHNICIAN_TURN notification when a task newly becomes READY.
    */
   private recomputeAllStageQueues(targetStageQueueKey?: string): void {
@@ -989,8 +1032,13 @@ export class ProductionQueueEngine {
         return a.shoeCode.localeCompare(b.shoeCode);
       });
 
-      eligibleUnassigned.forEach((task, idx) => {
-        const desiredStatus: AssignmentStatus = idx === 0 ? 'READY' : 'WAITING';
+      const openShoeIds = new Set<string>();
+      eligibleUnassigned.forEach((task) => {
+        let desiredStatus: AssignmentStatus = 'WAITING';
+        if (openShoeIds.has(task.shoeId) || openShoeIds.size < MAX_OPEN_QUEUE_PAIRS) {
+          openShoeIds.add(task.shoeId);
+          desiredStatus = 'READY';
+        }
         if (task.status !== desiredStatus) {
           const updated: WorkAssignment = { ...task, status: desiredStatus, updatedAt: now };
           this.saveAssignment(updated);
@@ -1080,13 +1128,353 @@ export class ProductionQueueEngine {
     };
   }
 
-  getPublicAccounts(): { accounts: WorkshopMember[]; ownerInitialized: boolean } {
+  getPublicAccounts(): {
+    accounts: WorkshopMember[];
+    ownerInitialized: boolean;
+    invitesCount: number;
+    ownerEmail: string;
+  } {
     const members = this.sanitizeMembers(this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers()));
+    const invites = this.getKv<WorkshopInvite[]>('invites', []);
     const owner = members.find((m) => m.role === 'OWNER' && m.active) ?? members.find((m) => m.role === 'OWNER');
     return {
       accounts: members,
       ownerInitialized: Boolean(owner?.hasPin),
+      invitesCount: invites.filter((inv) => inv.active && !inv.claimedByUid).length,
+      ownerEmail: owner?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL,
     };
+  }
+
+  authenticateWithEmail(rawEmail: string): {
+    member: WorkshopMember;
+    isOwnerSession: boolean;
+    ownerMemberId: string | null;
+    snapshot: ServerStateSnapshot;
+  } {
+    const cleanedEmail = (rawEmail ?? '').trim().toLowerCase();
+    if (!cleanedEmail || !cleanedEmail.includes('@')) {
+      throw new QueueEngineError(400, 'INVALID_EMAIL', 'Alamat email yang valid wajib diisi untuk masuk.');
+    }
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const members = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
+      const existingMember = members.find((m) => m.email.trim().toLowerCase() === cleanedEmail);
+
+      if (existingMember) {
+        if (!existingMember.active && existingMember.role !== 'OWNER') {
+          throw new QueueEngineError(
+            403,
+            'ACCOUNT_INACTIVE',
+            'Akun email ini sedang dinonaktifkan. Hubungi Owner untuk mengaktifkan kembali.'
+          );
+        }
+        if (!existingMember.active && existingMember.role === 'OWNER') {
+          const reactivated = members.map((m) =>
+            m.id === existingMember.id ? { ...m, active: true, updatedAt: now } : m
+          );
+          this.setKv('members', reactivated, now);
+        }
+        const snapshot = this.getFullSnapshot();
+        const sanitized = snapshot.members.find((m) => m.id === existingMember.id)!;
+        const isOwner = sanitized.role === 'OWNER';
+        this.insertAuditLog(
+          sanitized,
+          'LOGIN_EMAIL',
+          'WorkshopMember',
+          sanitized.id,
+          `${sanitized.displayName} (${sanitized.email}) masuk via email`
+        );
+        return {
+          member: sanitized,
+          isOwnerSession: isOwner,
+          ownerMemberId: isOwner ? sanitized.id : null,
+          snapshot: this.getFullSnapshot(),
+        };
+      }
+
+      const invites = this.getKv<WorkshopInvite[]>('invites', []);
+      const invite = invites.find(
+        (inv) => inv.active && !inv.claimedByUid && inv.email.trim().toLowerCase() === cleanedEmail
+      );
+
+      if (!invite) {
+        throw new QueueEngineError(
+          403,
+          'EMAIL_NOT_INVITED',
+          'Email belum terdaftar atau belum diundang oleh Owner. Minta Owner mengundang email Anda terlebih dahulu.'
+        );
+      }
+
+      const activePool = members.filter((m) => m.active);
+      if (activePool.length >= WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS) {
+        throw new QueueEngineError(
+          400,
+          'MAX_ACCOUNTS_REACHED',
+          `Maksimum ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS} akun workshop aktif tercapai.`
+        );
+      }
+
+      const newMemberId = generateId('acc');
+      const newMember: WorkshopMember = {
+        id: newMemberId,
+        uid: newMemberId,
+        email: cleanedEmail,
+        displayName: invite.displayName,
+        role: invite.role,
+        slotCode: invite.slotCode,
+        linkedTechnicianId: invite.linkedTechnicianId ?? null,
+        hasPin: false,
+        pinUpdatedAt: null,
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const nextMembers = [...members, newMember];
+      const nextInvites = invites.map((inv) =>
+        inv.id === invite.id ? { ...inv, active: false, claimedByUid: newMemberId } : inv
+      );
+
+      this.setKv('members', nextMembers, now);
+      this.setKv('invites', nextInvites, now);
+      this.insertAuditLog(
+        newMember,
+        'CLAIM_EMAIL_INVITE',
+        'WorkshopInvite',
+        invite.id,
+        `${newMember.displayName} (${cleanedEmail}) menerima undangan & masuk sebagai ${APP_ROLE_LABELS[newMember.role]}`
+      );
+
+      const snapshot = this.getFullSnapshot();
+      const sanitized = snapshot.members.find((m) => m.id === newMemberId)!;
+      const isOwner = sanitized.role === 'OWNER';
+      return {
+        member: sanitized,
+        isOwnerSession: isOwner,
+        ownerMemberId: isOwner ? sanitized.id : null,
+        snapshot,
+      };
+    });
+  }
+
+  switchMemberAsOwner(
+    ownerMemberId: string | undefined,
+    targetMemberId: string
+  ): {
+    member: WorkshopMember;
+    ownerMember: WorkshopMember;
+    snapshot: ServerStateSnapshot;
+  } {
+    const owner = this.requireActor(ownerMemberId);
+    if (owner.role !== 'OWNER') {
+      throw new QueueEngineError(
+        403,
+        'FORBIDDEN_OWNER_ONLY',
+        'Hanya Owner yang dapat berpindah masuk ke semua akun tanpa hambatan.'
+      );
+    }
+    const cleanedTargetId = (targetMemberId ?? '').trim();
+    if (!cleanedTargetId) {
+      throw new QueueEngineError(400, 'TARGET_MEMBER_REQUIRED', 'ID akun tujuan wajib dipilih.');
+    }
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const members = this.getKv<WorkshopMember[]>('members', []);
+      const target = members.find((m) => m.id === cleanedTargetId);
+      if (!target) {
+        throw new QueueEngineError(404, 'MEMBER_NOT_FOUND', 'Akun workshop tujuan tidak ditemukan.');
+      }
+
+      if (!target.active) {
+        const reactivated = members.map((m) =>
+          m.id === target.id ? { ...m, active: true, updatedAt: now } : m
+        );
+        this.setKv('members', reactivated, now);
+      }
+
+      this.insertAuditLog(
+        owner,
+        'OWNER_SWITCH_ACCOUNT',
+        'WorkshopMember',
+        target.id,
+        `Owner (${owner.displayName}) masuk ke akun ${target.displayName} (${APP_ROLE_LABELS[target.role]})`
+      );
+
+      const snapshot = this.getFullSnapshot();
+      const sanitizedTarget = snapshot.members.find((m) => m.id === target.id)!;
+      const sanitizedOwner = snapshot.members.find((m) => m.id === owner.id)!;
+      return {
+        member: sanitizedTarget,
+        ownerMember: sanitizedOwner,
+        snapshot,
+      };
+    });
+  }
+
+  createEmailInvite(
+    actorId: string | undefined,
+    input: {
+      email: string;
+      displayName: string;
+      role: AppRole;
+      slotCode?: string;
+      linkedTechnicianId?: string | null;
+      activateImmediately?: boolean;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat mengundang akun via email.');
+    }
+
+    const email = (input.email ?? '').trim().toLowerCase();
+    const displayName = (input.displayName ?? '').trim();
+    if (!email || !email.includes('@') || !displayName) {
+      throw new QueueEngineError(400, 'INVALID_INVITE', 'Nama lengkap dan alamat email yang valid wajib diisi.');
+    }
+
+    const role = input.role;
+    const slotCode =
+      (input.slotCode ?? '').trim().toUpperCase() ||
+      (role === 'ADMIN' ? 'ADMIN' : role === 'QC_INSPECTOR' ? 'QC' : role === 'OWNER' ? 'OWNER' : 'TEK');
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const members = this.getKv<WorkshopMember[]>('members', []);
+      const invites = this.getKv<WorkshopInvite[]>('invites', []);
+      const existingMember = members.find((m) => m.email.trim().toLowerCase() === email);
+
+      if (input.activateImmediately) {
+        const activePool = members.filter((m) => m.active && m.id !== existingMember?.id);
+        if (activePool.length >= WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS) {
+          throw new QueueEngineError(
+            400,
+            'MAX_ACCOUNTS_REACHED',
+            `Maksimum ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS} akun workshop aktif tercapai.`
+          );
+        }
+        if (
+          role === 'ADMIN' &&
+          activePool.filter((m) => m.role === 'ADMIN').length >= WORKSHOP_CLOUD_CONSTANTS.MAX_ADMIN_ACCOUNTS
+        ) {
+          throw new QueueEngineError(
+            400,
+            'MAX_ADMIN_REACHED',
+            `Maksimal ${WORKSHOP_CLOUD_CONSTANTS.MAX_ADMIN_ACCOUNTS} akun Admin Workshop aktif.`
+          );
+        }
+        if (
+          role === 'TECHNICIAN' &&
+          activePool.filter((m) => m.role === 'TECHNICIAN').length >= WORKSHOP_CLOUD_CONSTANTS.MAX_TECHNICIAN_ACCOUNTS
+        ) {
+          throw new QueueEngineError(
+            400,
+            'MAX_TECH_REACHED',
+            `Maksimal ${WORKSHOP_CLOUD_CONSTANTS.MAX_TECHNICIAN_ACCOUNTS} akun Teknisi aktif.`
+          );
+        }
+
+        const memberId = existingMember?.id ?? generateId('acc');
+        const nextMember: WorkshopMember = {
+          id: memberId,
+          uid: existingMember?.uid ?? memberId,
+          email,
+          displayName,
+          role,
+          slotCode,
+          linkedTechnicianId: input.linkedTechnicianId ?? null,
+          hasPin: existingMember?.hasPin ?? false,
+          pinUpdatedAt: existingMember?.pinUpdatedAt ?? null,
+          active: true,
+          createdAt: existingMember?.createdAt ?? now,
+          updatedAt: now,
+        };
+        const nextMembers = existingMember
+          ? members.map((m) => (m.id === memberId ? nextMember : m))
+          : [...members, nextMember];
+        const nextInvites = invites.map((inv) =>
+          inv.email.trim().toLowerCase() === email && inv.active && !inv.claimedByUid
+            ? { ...inv, active: false, claimedByUid: memberId }
+            : inv
+        );
+        this.setKv('members', nextMembers, now);
+        this.setKv('invites', nextInvites, now);
+        this.insertAuditLog(
+          actor,
+          existingMember ? 'UPDATE_WORKSHOP_MEMBER' : 'ADD_WORKSHOP_MEMBER',
+          'WorkshopMember',
+          memberId,
+          `Owner mengaktifkan langsung akun ${displayName} (${email}) sebagai ${APP_ROLE_LABELS[role]}`
+        );
+        return this.getFullSnapshot();
+      }
+
+      if (existingMember && existingMember.active) {
+        throw new QueueEngineError(
+          409,
+          'EMAIL_ALREADY_REGISTERED',
+          `Email ${email} sudah terdaftar atas nama ${existingMember.displayName}.`
+        );
+      }
+
+      const existingInvite = invites.find(
+        (inv) => inv.active && !inv.claimedByUid && inv.email.trim().toLowerCase() === email
+      );
+      const inviteId = existingInvite?.id ?? generateId('inv');
+      const inviteRecord: WorkshopInvite = {
+        id: inviteId,
+        email,
+        displayName,
+        role,
+        slotCode,
+        linkedTechnicianId: input.linkedTechnicianId ?? null,
+        active: true,
+        claimedByUid: null,
+        createdByUid: actor.id,
+        createdAt: existingInvite?.createdAt ?? now,
+      };
+
+      const nextInvites = existingInvite
+        ? invites.map((inv) => (inv.id === inviteId ? inviteRecord : inv))
+        : [inviteRecord, ...invites];
+
+      this.setKv('invites', nextInvites, now);
+      this.insertAuditLog(
+        actor,
+        'CREATE_EMAIL_INVITE',
+        'WorkshopInvite',
+        inviteId,
+        `Owner mengundang ${displayName} (${email}) sebagai ${APP_ROLE_LABELS[role]}`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  revokeEmailInvite(actorId: string | undefined, inviteId: string): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat membatalkan undangan email.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const invites = this.getKv<WorkshopInvite[]>('invites', []);
+      const target = invites.find((inv) => inv.id === inviteId);
+      if (!target) {
+        throw new QueueEngineError(404, 'INVITE_NOT_FOUND', 'Undangan email tidak ditemukan.');
+      }
+      const nextInvites = invites.filter((inv) => inv.id !== inviteId);
+      this.setKv('invites', nextInvites, now);
+      this.insertAuditLog(
+        actor,
+        'REVOKE_EMAIL_INVITE',
+        'WorkshopInvite',
+        inviteId,
+        `Owner membatalkan undangan email ${target.displayName} (${target.email})`
+      );
+      return this.getFullSnapshot();
+    });
   }
 
   setupInitialOwnerPin(pin: string): { member: WorkshopMember; snapshot: ServerStateSnapshot } {
@@ -1219,11 +1607,8 @@ export class ProductionQueueEngine {
       throw new QueueEngineError(400, 'INVALID_MEMBER', 'Nama tampilan dan email akun wajib diisi.');
     }
     const cleanedPin = (input.pin ?? '').trim();
-    if (!input.id && !/^\d{4,8}$/.test(cleanedPin)) {
-      throw new QueueEngineError(400, 'INVALID_PIN_FORMAT', 'Akun baru wajib diberi PIN 4–8 digit angka.');
-    }
     if (cleanedPin && !/^\d{4,8}$/.test(cleanedPin)) {
-      throw new QueueEngineError(400, 'INVALID_PIN_FORMAT', 'PIN wajib terdiri dari 4 sampai 8 digit angka.');
+      throw new QueueEngineError(400, 'INVALID_PIN_FORMAT', 'PIN opsional wajib terdiri dari 4 sampai 8 digit angka.');
     }
 
     return this.runTx(() => {
@@ -1238,10 +1623,10 @@ export class ProductionQueueEngine {
           throw new QueueEngineError(400, 'MAX_ACCOUNTS_REACHED', `Maksimum ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS} akun workshop aktif tercapai.`);
         }
         if (input.role === 'ADMIN' && activePool.filter((m) => m.role === 'ADMIN').length >= WORKSHOP_CLOUD_CONSTANTS.MAX_ADMIN_ACCOUNTS) {
-          throw new QueueEngineError(400, 'MAX_ADMIN_REACHED', 'Maksimal 1 akun Admin Workshop aktif.');
+          throw new QueueEngineError(400, 'MAX_ADMIN_REACHED', `Maksimal ${WORKSHOP_CLOUD_CONSTANTS.MAX_ADMIN_ACCOUNTS} akun Admin Workshop aktif.`);
         }
         if (input.role === 'TECHNICIAN' && activePool.filter((m) => m.role === 'TECHNICIAN').length >= WORKSHOP_CLOUD_CONSTANTS.MAX_TECHNICIAN_ACCOUNTS) {
-          throw new QueueEngineError(400, 'MAX_TECH_REACHED', 'Maksimal 4 akun Teknisi aktif.');
+          throw new QueueEngineError(400, 'MAX_TECH_REACHED', `Maksimal ${WORKSHOP_CLOUD_CONSTANTS.MAX_TECHNICIAN_ACCOUNTS} akun Teknisi aktif.`);
         }
       }
 
@@ -1950,8 +2335,8 @@ export class ProductionQueueEngine {
           409,
           'FIFO_VIOLATION',
           head
-            ? `Antrean terkunci (FIFO): ${head.shoeCode} (Urutan #${head.queueNumber ?? 1}) lebih dulu antre di tahap ${target.stageName}.`
-            : `Tahapan ${target.stageName} belum mendapatkan giliran antrean.`
+            ? `Batas ${MAX_OPEN_QUEUE_PAIRS} pasang antrean terbuka pada tahap ${target.stageName} sedang penuh (dimulai dari ${head.shoeCode} #${head.queueNumber ?? 1}).`
+            : `Tahapan ${target.stageName} belum masuk batas ${MAX_OPEN_QUEUE_PAIRS} pasang antrean terbuka.`
         );
       }
 
@@ -5736,6 +6121,306 @@ export class ProductionQueueEngine {
         'Payroll',
         payroll.id,
         `Bayar ${payroll.technicianName} Rp${amount.toLocaleString('id-ID')} (${pay.method})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  updatePayroll(
+    actorId: string | undefined,
+    payrollId: string,
+    patch: {
+      grossEarningsRp?: number;
+      adjustmentTotalRp?: number;
+      stageCount?: number;
+      totalPaidRp?: number;
+      status?: PayrollStatus;
+      reason?: string;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const payrolls = this.getKv<Payroll[]>('payrolls', []);
+      const existing = payrolls.find((p) => p.id === payrollId);
+      if (!existing) {
+        throw new QueueEngineError(404, 'PAYROLL_NOT_FOUND', 'Data payroll tidak ditemukan.');
+      }
+
+      const nextGross =
+        patch.grossEarningsRp !== undefined
+          ? Math.max(0, Math.round(Number(patch.grossEarningsRp) || 0))
+          : existing.grossEarningsRp;
+      const nextAdj =
+        patch.adjustmentTotalRp !== undefined
+          ? Math.round(Number(patch.adjustmentTotalRp) || 0)
+          : existing.adjustmentTotalRp;
+      const nextStageCount =
+        patch.stageCount !== undefined
+          ? Math.max(0, Math.round(Number(patch.stageCount) || 0))
+          : existing.stageCount;
+      const nextPaid =
+        patch.totalPaidRp !== undefined
+          ? Math.max(0, Math.round(Number(patch.totalPaidRp) || 0))
+          : existing.totalPaidRp;
+
+      const net = Math.max(0, nextGross + nextAdj);
+      const nextOutstanding = Math.max(0, net - nextPaid);
+      const nextStatus: PayrollStatus =
+        patch.status ??
+        (nextOutstanding <= 0 && net > 0
+          ? 'PAID'
+          : nextPaid > 0
+            ? 'PARTIALLY_PAID'
+            : existing.status === 'PAID' || existing.status === 'PARTIALLY_PAID'
+              ? 'DRAFT'
+              : existing.status);
+
+      const nextPayrolls = payrolls.map((p) =>
+        p.id === payrollId
+          ? {
+              ...p,
+              grossEarningsRp: nextGross,
+              adjustmentTotalRp: nextAdj,
+              stageCount: nextStageCount,
+              totalPaidRp: nextPaid,
+              outstandingRp: nextOutstanding,
+              status: nextStatus,
+              approvedById:
+                nextStatus === 'APPROVED' || nextStatus === 'PAID'
+                  ? (p.approvedById ?? actor.id)
+                  : p.approvedById,
+              updatedAt: now,
+            }
+          : p
+      );
+      this.setKv('payrolls', nextPayrolls, now);
+
+      const earningPaidStatus =
+        nextStatus === 'PAID' || (nextOutstanding <= 0 && net > 0)
+          ? 'PAID'
+          : nextPaid > 0
+            ? 'PARTIALLY_PAID'
+            : 'UNPAID';
+      const earningRows = this.db
+        .prepare('SELECT id, data_json FROM technician_earnings WHERE technician_id = ? AND period_month = ?')
+        .all(existing.technicianId, existing.periodMonth) as Array<{ id: string; data_json: string }>;
+      const updateStmt = this.db.prepare('UPDATE technician_earnings SET data_json = ? WHERE id = ?');
+      earningRows.forEach((r) => {
+        const e = JSON.parse(r.data_json) as TechnicianEarning;
+        updateStmt.run(JSON.stringify({ ...e, paidStatus: earningPaidStatus }), r.id);
+      });
+
+      this.insertAuditLog(
+        actor,
+        'EDIT_PAYROLL',
+        'Payroll',
+        payrollId,
+        `Edit payroll ${existing.technicianName} (${existing.periodMonth}): Gross Rp${nextGross.toLocaleString('id-ID')}, Adj Rp${nextAdj.toLocaleString('id-ID')}, Dibayar Rp${nextPaid.toLocaleString('id-ID')}, Status ${nextStatus}${patch.reason ? ` — ${patch.reason.trim()}` : ''}`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateTechnicianEarning(
+    actorId: string | undefined,
+    earningId: string,
+    amountRp: number,
+    reason?: string
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    const nextAmount = Math.max(0, Math.round(Number(amountRp) || 0));
+    return this.runTx(() => {
+      const now = Date.now();
+      const row = this.db
+        .prepare('SELECT id, data_json FROM technician_earnings WHERE id = ?')
+        .get(earningId) as { id: string; data_json: string } | undefined;
+      if (!row) {
+        throw new QueueEngineError(404, 'EARNING_NOT_FOUND', 'Data upah tahapan tidak ditemukan.');
+      }
+      const earning = JSON.parse(row.data_json) as TechnicianEarning;
+      const oldAmount = earning.amountRp;
+      const updatedEarning: TechnicianEarning = {
+        ...earning,
+        amountRp: nextAmount,
+        wageRateSnapshotRp: nextAmount,
+      };
+      this.db
+        .prepare('UPDATE technician_earnings SET data_json = ? WHERE id = ?')
+        .run(JSON.stringify(updatedEarning), earningId);
+
+      // Recalculate matching payroll summary if it exists
+      const payrolls = this.getKv<Payroll[]>('payrolls', []);
+      const matchingPayroll = payrolls.find(
+        (p) => p.id === earning.payrollId || (p.technicianId === earning.technicianId && p.periodMonth === earning.periodMonth)
+      );
+      if (matchingPayroll) {
+        const periodRows = this.db
+          .prepare('SELECT data_json FROM technician_earnings WHERE technician_id = ? AND period_month = ?')
+          .all(earning.technicianId, earning.periodMonth) as Array<{ data_json: string }>;
+        const periodList = periodRows.map((r) => JSON.parse(r.data_json) as TechnicianEarning);
+        const nextGross = periodList.reduce((sum, item) => sum + item.amountRp, 0);
+        const net = Math.max(0, nextGross + matchingPayroll.adjustmentTotalRp);
+        const nextOutstanding = Math.max(0, net - matchingPayroll.totalPaidRp);
+        const nextStatus: PayrollStatus =
+          nextOutstanding <= 0 && net > 0
+            ? 'PAID'
+            : matchingPayroll.totalPaidRp > 0
+              ? 'PARTIALLY_PAID'
+              : matchingPayroll.status === 'PAID' || matchingPayroll.status === 'PARTIALLY_PAID'
+                ? 'DRAFT'
+                : matchingPayroll.status;
+
+        const nextPayrolls = payrolls.map((p) =>
+          p.id === matchingPayroll.id
+            ? {
+                ...p,
+                stageCount: periodList.length,
+                grossEarningsRp: nextGross,
+                outstandingRp: nextOutstanding,
+                status: nextStatus,
+                updatedAt: now,
+              }
+            : p
+        );
+        this.setKv('payrolls', nextPayrolls, now);
+      }
+
+      this.insertAuditLog(
+        actor,
+        'EDIT_TECHNICIAN_EARNING',
+        'TechnicianEarning',
+        earningId,
+        `Edit upah ${earning.technicianName} (${earning.shoeCode} · ${earning.stageName}): Rp${oldAmount.toLocaleString('id-ID')} -> Rp${nextAmount.toLocaleString('id-ID')}${reason?.trim() ? ` (${reason.trim()})` : ''}`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  resetPayroll(
+    actorId: string | undefined,
+    payrollId: string,
+    mode: 'RECALCULATE' | 'DELETE' = 'RECALCULATE'
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const payrolls = this.getKv<Payroll[]>('payrolls', []);
+      const target = payrolls.find((p) => p.id === payrollId);
+      if (!target) {
+        throw new QueueEngineError(404, 'PAYROLL_NOT_FOUND', 'Data payroll tidak ditemukan.');
+      }
+
+      const payments = this.getKv<PayrollPayment[]>('payrollPayments', []);
+      const adjustments = this.getKv<FinancialAdjustment[]>('adjustments', []);
+      this.setKv(
+        'payrollPayments',
+        payments.filter((pp) => pp.payrollId !== payrollId),
+        now
+      );
+      this.setKv(
+        'adjustments',
+        adjustments.filter((adj) => adj.payrollId !== payrollId),
+        now
+      );
+
+      const earningRows = this.db
+        .prepare('SELECT id, data_json FROM technician_earnings WHERE technician_id = ? AND period_month = ?')
+        .all(target.technicianId, target.periodMonth) as Array<{ id: string; data_json: string }>;
+      const updateStmt = this.db.prepare('UPDATE technician_earnings SET data_json = ? WHERE id = ?');
+      const earningsList = earningRows.map((r) => JSON.parse(r.data_json) as TechnicianEarning);
+
+      earningsList.forEach((e) => {
+        updateStmt.run(
+          JSON.stringify({
+            ...e,
+            paidStatus: 'UNPAID',
+            payrollId: mode === 'RECALCULATE' ? target.id : null,
+          }),
+          e.id
+        );
+      });
+
+      if (mode === 'DELETE') {
+        this.setKv(
+          'payrolls',
+          payrolls.filter((p) => p.id !== payrollId),
+          now
+        );
+      } else {
+        const gross = earningsList.reduce((sum, item) => sum + item.amountRp, 0);
+        const nextPayrolls = payrolls.map((p) =>
+          p.id === payrollId
+            ? {
+                ...p,
+                stageCount: earningsList.length,
+                grossEarningsRp: gross,
+                adjustmentTotalRp: 0,
+                totalPaidRp: 0,
+                outstandingRp: gross,
+                status: 'DRAFT' as const,
+                approvedById: null,
+                updatedAt: now,
+              }
+            : p
+        );
+        this.setKv('payrolls', nextPayrolls, now);
+      }
+
+      this.insertAuditLog(
+        actor,
+        mode === 'DELETE' ? 'DELETE_PAYROLL' : 'RESET_PAYROLL',
+        'Payroll',
+        payrollId,
+        `${mode === 'DELETE' ? 'Hapus' : 'Reset'} payroll ${target.technicianName} (${target.periodMonth})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  resetPeriodPayroll(actorId: string | undefined, periodMonth: string): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    const cleanedPeriod = (periodMonth ?? '').trim();
+    if (!cleanedPeriod) {
+      throw new QueueEngineError(400, 'INVALID_PERIOD', 'Periode bulan payroll wajib diisi.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const payrolls = this.getKv<Payroll[]>('payrolls', []);
+      const removedPayrollIds = new Set(
+        payrolls.filter((p) => p.periodMonth === cleanedPeriod).map((p) => p.id)
+      );
+      const nextPayrolls = payrolls.filter((p) => p.periodMonth !== cleanedPeriod);
+
+      const payments = this.getKv<PayrollPayment[]>('payrollPayments', []);
+      const adjustments = this.getKv<FinancialAdjustment[]>('adjustments', []);
+      this.setKv(
+        'payrollPayments',
+        payments.filter((pp) => pp.periodMonth !== cleanedPeriod && !removedPayrollIds.has(pp.payrollId)),
+        now
+      );
+      this.setKv(
+        'adjustments',
+        adjustments.filter((adj) => adj.periodMonth !== cleanedPeriod && !removedPayrollIds.has(adj.payrollId)),
+        now
+      );
+      this.setKv('payrolls', nextPayrolls, now);
+
+      const earningRows = this.db
+        .prepare('SELECT id, data_json FROM technician_earnings WHERE period_month = ?')
+        .all(cleanedPeriod) as Array<{ id: string; data_json: string }>;
+      const updateStmt = this.db.prepare('UPDATE technician_earnings SET data_json = ? WHERE id = ?');
+      earningRows.forEach((r) => {
+        const e = JSON.parse(r.data_json) as TechnicianEarning;
+        updateStmt.run(JSON.stringify({ ...e, paidStatus: 'UNPAID', payrollId: null }), r.id);
+      });
+
+      this.insertAuditLog(
+        actor,
+        'RESET_PERIOD_PAYROLL',
+        'Payroll',
+        cleanedPeriod,
+        `Reset seluruh payroll periode ${cleanedPeriod} (${removedPayrollIds.size} dokumen dibersihkan)`
       );
       return this.getFullSnapshot();
     });
