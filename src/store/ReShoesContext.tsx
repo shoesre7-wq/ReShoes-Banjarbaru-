@@ -138,9 +138,34 @@ export interface PersistedState {
 
 const STORAGE_KEY = 'reshoes_web_state_v2';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
-const DEFAULT_APK_SERVER_URL = (
+const FALLBACK_SHARED_APP_URL = 'https://ais-pre-m2xegghi5nketrtw2oka5z-149422170415.asia-northeast1.run.app';
+const RETIRED_APK_SERVER_URLS = new Set([
+  'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app',
+]);
+
+function getBridgeDefaultServerUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const win = window as unknown as {
+      __RESHOES_DEFAULT_SERVER_URL__?: string;
+      __RESHOES_NET_BRIDGE__?: { getDefaultServerUrl?: () => string };
+    };
+    const fromBridge = win.__RESHOES_NET_BRIDGE__?.getDefaultServerUrl?.() || '';
+    const fromGlobal = win.__RESHOES_DEFAULT_SERVER_URL__ || '';
+    return (fromBridge || fromGlobal).trim();
+  } catch {
+    return '';
+  }
+}
+
+export function getDefaultApkServerUrl(): string {
+  const configured = (import.meta.env.VITE_SERVER_URL || getBridgeDefaultServerUrl() || FALLBACK_SHARED_APP_URL).trim();
+  return normalizeServerBaseUrl(configured) || FALLBACK_SHARED_APP_URL;
+}
+
+export const DEFAULT_APK_SERVER_URL = (
   import.meta.env.VITE_SERVER_URL ||
-  'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app'
+  FALLBACK_SHARED_APP_URL
 ).trim();
 
 function detectStandaloneShell(): boolean {
@@ -167,27 +192,44 @@ export function normalizeServerBaseUrl(raw: string): string {
   try {
     const parsed = new URL(withScheme);
     let pathname = parsed.pathname.replace(/\/+$/, '');
+    pathname = pathname.replace(/\/index\.html$/i, '');
     if (/\/api(\/.*)?$/i.test(pathname)) {
       pathname = pathname.replace(/\/api(\/.*)?$/i, '');
     }
     return `${parsed.origin}${pathname}`;
   } catch {
-    return withScheme.replace(/\/+$/, '');
+    return withScheme.split(/[?#]/)[0].replace(/\/index\.html$/i, '').replace(/\/+$/, '');
   }
 }
 
+function buildHealth404Error(targetBase: string, responseSnippet = ''): string {
+  const isAiStudioSharedHost = /^https:\/\/ais-pre-[^/]+\.run\.app$/i.test(targetBase);
+  if (isAiStudioSharedHost || /page not found/i.test(responseSnippet)) {
+    return 'Server merespons HTTP 404 pada /api/health. URL Shared App ReShoes belum dipublikasikan/diaktifkan (klik Share / Publish di AI Studio), atau arahkan APK ke server Cloud Run / IP lokal workshop (mis. http://192.168.1.10:3000).';
+  }
+  return 'Server merespons HTTP 404 pada /api/health. Pastikan URL mengarah ke server Node/Express ReShoes yang aktif dan bukan halaman statis.';
+}
+
 function loadInitialServerUrl(): string {
+  const defaultUrl = getDefaultApkServerUrl();
   try {
     const saved = localStorage.getItem(SERVER_URL_STORAGE_KEY);
     if (saved !== null && saved.trim() !== '') {
-      return normalizeServerBaseUrl(saved);
+      const normalized = normalizeServerBaseUrl(saved);
+      if (RETIRED_APK_SERVER_URLS.has(normalized)) {
+        if (detectStandaloneShell() && defaultUrl) {
+          localStorage.setItem(SERVER_URL_STORAGE_KEY, defaultUrl);
+          return defaultUrl;
+        }
+        localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+        return '';
+      }
+      return normalized;
     }
   } catch {
     // Ignore storage read errors
   }
-  return detectStandaloneShell() && DEFAULT_APK_SERVER_URL
-    ? normalizeServerBaseUrl(DEFAULT_APK_SERVER_URL)
-    : '';
+  return detectStandaloneShell() && defaultUrl ? defaultUrl : '';
 }
 
 function createInitialPersistedState(): PersistedState {
@@ -341,12 +383,14 @@ interface ReShoesContextValue {
   connectionStatus: RealtimeConnectionStatus;
   lastSyncedAt: number | null;
   serverUrl: string;
+  defaultApkServerUrl: string;
   isStandaloneApp: boolean;
   ownerInitialized: boolean;
   isOwnerSession: boolean;
   ownerMemberId: string | null;
   isSyncing: boolean;
   setServerUrl: (url: string) => string;
+  resetServerUrlToDefault: () => string;
   testServerConnection: (candidateUrl?: string) => Promise<{ ok: boolean; latencyMs?: number; normalizedUrl?: string; error?: string }>;
   refreshFromServer: (manual?: boolean) => Promise<void>;
   toasts: ToastItem[];
@@ -966,6 +1010,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [isStandaloneApp, refreshFromServer, showToast]
   );
 
+  const defaultApkServerUrl = useMemo(() => getDefaultApkServerUrl(), []);
+
+  const resetServerUrlToDefault = useCallback(
+    () => setServerUrl(defaultApkServerUrl),
+    [defaultApkServerUrl, setServerUrl]
+  );
+
   const testServerConnection = useCallback(
     async (
       candidateUrl?: string
@@ -984,6 +1035,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       try {
         const res = await fetch(endpoint, { method: 'GET', signal: controller.signal });
         if (!res.ok) {
+          if (res.status === 404) {
+            const snippet = await res.text().catch(() => '');
+            return {
+              ok: false,
+              normalizedUrl: targetBase,
+              error: buildHealth404Error(targetBase, snippet),
+            };
+          }
           return {
             ok: false,
             normalizedUrl: targetBase,
@@ -1016,6 +1075,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               statusCode?: number;
               location?: string;
               corsOrigin?: string;
+              body?: string;
               errorType?: string;
               errorMessage?: string;
             };
@@ -1025,7 +1085,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 return {
                   ok: false,
                   normalizedUrl: targetBase,
-                  error: `URL preview privat memerlukan login browser (HTTP ${probe.statusCode}). Gunakan server publik (Cloud Run) atau IP lokal workshop (mis. http://192.168.1.10:3000).`,
+                  error: `URL preview privat memerlukan login browser (HTTP ${probe.statusCode}). Gunakan URL Shared App yang sudah dipublikasikan atau IP lokal workshop (mis. http://192.168.1.10:3000).`,
                 };
               }
               return {
@@ -1038,7 +1098,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               return {
                 ok: false,
                 normalizedUrl: targetBase,
-                error: 'Server merespons HTTP 404 pada /api/health. Pastikan URL server ReShoes benar dan aktif.',
+                error: buildHealth404Error(targetBase, probe.body || ''),
               };
             }
             if (probe.statusCode && probe.statusCode >= 400) {
@@ -3066,12 +3126,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     connectionStatus,
     lastSyncedAt,
     serverUrl,
+    defaultApkServerUrl,
     isStandaloneApp,
     ownerInitialized,
     isOwnerSession,
     ownerMemberId,
     isSyncing,
     setServerUrl,
+    resetServerUrlToDefault,
     testServerConnection,
     refreshFromServer,
     toasts,

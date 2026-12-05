@@ -36,7 +36,7 @@ jobs:
 
       - name: Build Web App
         env:
-          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL || secrets.VITE_SERVER_URL || 'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app' }}
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL || secrets.VITE_SERVER_URL || 'https://ais-pre-m2xegghi5nketrtw2oka5z-149422170415.asia-northeast1.run.app' }}
         run: npm run build
 
       - name: Set up JDK 17

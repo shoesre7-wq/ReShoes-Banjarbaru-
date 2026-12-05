@@ -56,6 +56,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private static class AndroidNetworkBridge {
+        private final String defaultServerUrl;
+
+        AndroidNetworkBridge(String defaultServerUrl) {
+            this.defaultServerUrl = defaultServerUrl != null ? defaultServerUrl.trim() : "";
+        }
+
+        @JavascriptInterface
+        public String getDefaultServerUrl() {
+            return this.defaultServerUrl;
+        }
+
         @JavascriptInterface
         public String probeHealth(final String endpointUrl) {
             JSONObject out = new JSONObject();
@@ -142,8 +153,9 @@ public class MainActivity extends AppCompatActivity {
         settings.setAllowFileAccess(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
+        final String defaultServerUrl = getString(R.string.default_server_url);
         webView.addJavascriptInterface(new AndroidPrintBridge(), "__RESHOES_PRINT_BRIDGE__");
-        webView.addJavascriptInterface(new AndroidNetworkBridge(), "__RESHOES_NET_BRIDGE__");
+        webView.addJavascriptInterface(new AndroidNetworkBridge(defaultServerUrl), "__RESHOES_NET_BRIDGE__");
 
         final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
             .addPathHandler("/", new WebViewAssetLoader.AssetsPathHandler(this))
@@ -177,11 +189,13 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                String safeDefaultUrl = JSONObject.quote(defaultServerUrl != null ? defaultServerUrl.trim() : "");
                 String bridgeInit =
                     "window.__RESHOES_NATIVE_APK__ = true;" +
+                    "window.__RESHOES_DEFAULT_SERVER_URL__ = " + safeDefaultUrl + ";" +
                     "if (window.__RESHOES_PRINT_BRIDGE__) {" +
                     "  window.print = function() {" +
-                    "    window.__RESHOES_PRINT_BRIDGE__.printDocument(document.title || 'ReShoes Technician');" +
+                    "    window.__RESHOES_PRINT_BRIDGE__.printDocument(document.title || 'ReShoes Banjarbaru');" +
                     "  };" +
                     "}";
                 view.evaluateJavascript(bridgeInit, null);

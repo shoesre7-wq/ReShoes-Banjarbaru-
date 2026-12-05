@@ -9,7 +9,9 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const ANDROID_DIR = path.join(ROOT_DIR, 'android');
 const ASSETS_DIR = path.join(ANDROID_DIR, 'app', 'src', 'main', 'assets');
 const RES_DIR = path.join(ANDROID_DIR, 'app', 'src', 'main', 'res');
+const STRINGS_XML_PATH = path.join(RES_DIR, 'values', 'strings.xml');
 const LOGO_PATH = path.join(ROOT_DIR, 'public', 'images', 'reshoes-logo.png');
+const DEFAULT_SERVER_URL = 'https://ais-pre-m2xegghi5nketrtw2oka5z-149422170415.asia-northeast1.run.app';
 
 const args = process.argv.slice(2);
 
@@ -28,6 +30,13 @@ function getArgValue(flag) {
 const skipWebBuild = hasFlag('--skip-web-build');
 const prepareOnly = hasFlag('--prepare-only') || hasFlag('--sync-assets-only');
 const includeRelease = hasFlag('--release');
+const resolvedServerUrl = (
+  getArgValue('--server-url') ||
+  process.env.VITE_SERVER_URL ||
+  DEFAULT_SERVER_URL
+)
+  .trim()
+  .replace(/\/+$/, '');
 
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
 const versionName = getArgValue('--version-name') || pkg.version || '1.0.0';
@@ -48,12 +57,12 @@ if (!process.env.ANDROID_HOME && process.env.ANDROID_SDK_ROOT) {
   process.env.ANDROID_SDK_ROOT = process.env.ANDROID_HOME;
 }
 
-function runCommand(cmd, cmdArgs, cwd) {
+function runCommand(cmd, cmdArgs, cwd, extraEnv = {}) {
   const result = spawnSync(cmd, cmdArgs, {
     cwd,
     stdio: 'inherit',
     shell: process.platform === 'win32',
-    env: process.env,
+    env: { ...process.env, ...extraEnv },
   });
   if (result.error) {
     throw result.error;
@@ -63,9 +72,44 @@ function runCommand(cmd, cmdArgs, cwd) {
   }
 }
 
+function escapeXml(value) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function syncAndroidServerStrings(serverUrl) {
+  fs.mkdirSync(path.dirname(STRINGS_XML_PATH), { recursive: true });
+  const safeUrl = escapeXml(serverUrl);
+  if (fs.existsSync(STRINGS_XML_PATH)) {
+    let xml = fs.readFileSync(STRINGS_XML_PATH, 'utf8');
+    if (/<string name="default_server_url">[\s\S]*?<\/string>/.test(xml)) {
+      xml = xml.replace(
+        /<string name="default_server_url">[\s\S]*?<\/string>/,
+        `<string name="default_server_url">${safeUrl}</string>`
+      );
+    } else {
+      xml = xml.replace(
+        '</resources>',
+        `    <string name="default_server_url">${safeUrl}</string>\n</resources>`
+      );
+    }
+    fs.writeFileSync(STRINGS_XML_PATH, xml, 'utf8');
+  } else {
+    const content = `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">ReShoes Banjarbaru</string>\n    <string name="default_server_url">${safeUrl}</string>\n</resources>\n`;
+    fs.writeFileSync(STRINGS_XML_PATH, content, 'utf8');
+  }
+  console.log(`Synced Android default_server_url -> ${serverUrl}`);
+}
+
+syncAndroidServerStrings(resolvedServerUrl);
+
 if (!skipWebBuild) {
-  console.log('Building web bundle for Android WebView shell...');
-  runCommand('npm', ['run', 'build'], ROOT_DIR);
+  console.log(`Building web bundle for Android WebView shell (VITE_SERVER_URL=${resolvedServerUrl})...`);
+  runCommand('npm', ['run', 'build'], ROOT_DIR, { VITE_SERVER_URL: resolvedServerUrl });
 }
 
 if (!fs.existsSync(distDir) || !fs.existsSync(path.join(distDir, 'index.html'))) {

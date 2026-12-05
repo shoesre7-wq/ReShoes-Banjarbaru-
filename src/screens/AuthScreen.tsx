@@ -12,7 +12,9 @@ export const AuthScreen: React.FC = () => {
     setAppearanceMode,
     isStandaloneApp,
     serverUrl,
+    defaultApkServerUrl,
     setServerUrl,
+    resetServerUrlToDefault,
     testServerConnection,
     connectionStatus,
   } = useReShoes();
@@ -261,7 +263,12 @@ export const AuthScreen: React.FC = () => {
         {isStandaloneApp && (
           <ReShoesCard className="space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-extrabold">Koneksi Server Workshop (Mode APK)</span>
+              <div>
+                <span className="font-extrabold">Koneksi Server Workshop (Mode APK)</span>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  Server bawaan Android: <span className="font-mono-num">{defaultApkServerUrl}</span>
+                </div>
+              </div>
               <StatusBadge
                 label={
                   connectionStatus === 'online'
@@ -276,11 +283,18 @@ export const AuthScreen: React.FC = () => {
               />
             </div>
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 const saved = setServerUrl(serverUrlDraft);
                 setServerUrlDraft(saved);
-                setConnTestResult(null);
+                setTestingConn(true);
+                const res = await testServerConnection(saved);
+                setTestingConn(false);
+                setConnTestResult(
+                  res.ok
+                    ? { ok: true, text: `Terhubung ke ${res.normalizedUrl || 'server'} (${res.latencyMs ?? 0} ms)` }
+                    : { ok: false, text: res.error ?? 'Gagal terhubung ke server.' }
+                );
               }}
               className="flex flex-wrap gap-2"
             >
@@ -295,6 +309,25 @@ export const AuthScreen: React.FC = () => {
                 placeholder="http://192.168.1.10:3000 atau https://server-anda.com"
                 className="min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
+              <button
+                type="button"
+                disabled={testingConn}
+                onClick={async () => {
+                  const resetUrl = resetServerUrlToDefault();
+                  setServerUrlDraft(resetUrl);
+                  setTestingConn(true);
+                  const res = await testServerConnection(resetUrl);
+                  setTestingConn(false);
+                  setConnTestResult(
+                    res.ok
+                      ? { ok: true, text: `Terhubung ke ${res.normalizedUrl || 'server'} (${res.latencyMs ?? 0} ms)` }
+                      : { ok: false, text: res.error ?? 'Gagal terhubung ke server.' }
+                  );
+                }}
+                className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold disabled:opacity-50"
+              >
+                Server Default
+              </button>
               <button
                 type="button"
                 disabled={testingConn}
@@ -317,7 +350,8 @@ export const AuthScreen: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
+                disabled={testingConn}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
               >
                 Simpan Server
               </button>
