@@ -119,7 +119,7 @@ export const FinanceScreen: React.FC = () => {
     <div className="space-y-6">
       <SectionHeader
         title={isManager ? 'Keuangan & Payroll Teknisi' : 'Upah & Slip Gaji Saya'}
-        subtitle={`Periode ${formatPeriodMonthLabel(selectedMonth)} • Upah terbit otomatis saat QC disetujui (${WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'STAGE_BASED']})`}
+        subtitle={`Periode ${formatPeriodMonthLabel(selectedMonth)} • Upah terbit otomatis saat QC disetujui (${WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED']})`}
         action={
           <div className="flex flex-wrap items-center gap-2">
             <select
@@ -393,7 +393,7 @@ export const FinanceScreen: React.FC = () => {
                       </td>
                       <td className="px-4 py-3">
                         <div className="text-[11px] font-semibold">
-                          {WAGE_POLICY_METHOD_LABELS[e.wageMethod ?? 'STAGE_BASED']}
+                          {WAGE_POLICY_METHOD_LABELS[e.wageMethod ?? 'TECHNICIAN_BASED']}
                         </div>
                         <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
                           Snapshot: {formatRupiah(e.wageRateSnapshotRp ?? e.amountRp)}

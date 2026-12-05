@@ -745,9 +745,17 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     try {
       const res = await fetch(buildApiUrl('/api/auth/accounts'));
       if (!res.ok) throw new Error('HTTP error');
-      const data = (await res.json()) as { accounts?: WorkshopMember[]; ownerInitialized?: boolean };
-      if (Array.isArray(data.accounts)) {
-        setState((prev) => ({ ...prev, members: data.accounts! }));
+      const data = (await res.json()) as {
+        accounts?: WorkshopMember[];
+        pendingInvites?: WorkshopInvite[];
+        ownerInitialized?: boolean;
+      };
+      if (Array.isArray(data.accounts) || Array.isArray(data.pendingInvites)) {
+        setState((prev) => ({
+          ...prev,
+          members: Array.isArray(data.accounts) ? data.accounts : prev.members,
+          invites: Array.isArray(data.pendingInvites) ? data.pendingInvites : prev.invites,
+        }));
       }
       if (typeof data.ownerInitialized === 'boolean') {
         setOwnerInitialized(data.ownerInitialized);
@@ -1207,7 +1215,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (res.status === 401) {
           clearSessionState();
           void fetchPublicAccounts();
-          return { ok: false, error: json.error || 'Sesi login berakhir. Silakan login ulang dengan PIN.' };
+          return { ok: false, error: json.error || 'Sesi login berakhir. Silakan login kembali menggunakan email Anda.' };
         }
         if (!res.ok) {
           return { ok: false, error: json.error || `Gagal memproses permintaan (HTTP ${res.status}).` };

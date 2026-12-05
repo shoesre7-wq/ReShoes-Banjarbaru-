@@ -11,11 +11,14 @@ import {
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
 import {
+  AndroidPairedPrinterInfo,
+  connectAndroidThermalPrinter,
   connectThermalBluetooth,
   connectThermalSerial,
   connectThermalUsb,
   disconnectThermalPrinter,
   getThermalCapabilities,
+  listAndroidPairedPrinters,
   printDirectToThermal,
   useThermalPrinterStatus,
 } from '../services/thermalPrinter';
@@ -55,6 +58,21 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
   const [printerBusy, setPrinterBusy] = useState(false);
   const thermalStatus = useThermalPrinterStatus();
   const thermalCaps = useMemo(() => getThermalCapabilities(), []);
+  const [androidPrinters, setAndroidPrinters] = useState<AndroidPairedPrinterInfo[]>([]);
+  const [androidListNote, setAndroidListNote] = useState<string | null>(null);
+
+  const handleLoadAndroidPrinters = () => {
+    const res = listAndroidPairedPrinters();
+    setAndroidPrinters(res.printers);
+    if (!res.ok && res.error) {
+      setAndroidListNote(res.error);
+      showToast(res.error, 'warning');
+    } else if (res.printers.length === 0) {
+      setAndroidListNote('Belum ada perangkat Bluetooth ter-pair di Android. Pair printer thermal Anda terlebih dahulu di Pengaturan Bluetooth HP.');
+    } else {
+      setAndroidListNote(null);
+    }
+  };
 
   const [renderNow] = useState(() => Date.now());
 
@@ -294,6 +312,72 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                 {printerBusy ? 'Mencetak...' : 'Test Print Langsung ke Thermal'}
               </button>
             </div>
+
+            {thermalCaps.androidBluetooth && (
+              <div className="space-y-2 border-t border-[var(--divider-subtle)] pt-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-[var(--text-primary)]">
+                    Printer Bluetooth Ter-pair (Mode APK Android)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleLoadAndroidPrinters}
+                    className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-semibold hover:border-[var(--primary)]"
+                  >
+                    Muat Daftar Bluetooth
+                  </button>
+                </div>
+                {androidListNote && (
+                  <p className="text-[11px] text-[var(--text-muted)]">{androidListNote}</p>
+                )}
+                {androidPrinters.length > 0 && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {androidPrinters.map((dev) => {
+                      const isActive =
+                        thermalStatus.connected &&
+                        thermalStatus.deviceAddress?.toUpperCase() === dev.address.toUpperCase();
+                      return (
+                        <button
+                          key={dev.address}
+                          type="button"
+                          disabled={printerBusy}
+                          onClick={async () => {
+                            setPrinterBusy(true);
+                            try {
+                              const res = await connectAndroidThermalPrinter(dev.address);
+                              showToast(
+                                res.ok
+                                  ? `Terhubung langsung ke ${res.deviceName}`
+                                  : res.error || 'Gagal menghubungkan printer.',
+                                res.ok ? 'success' : 'error'
+                              );
+                            } finally {
+                              setPrinterBusy(false);
+                            }
+                          }}
+                          className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left ${
+                            isActive
+                              ? 'border-[var(--success)] bg-[var(--success-bg)]/40'
+                              : 'border-[var(--border-default)] bg-[var(--surface-secondary)] hover:border-[var(--primary)]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-bold">{dev.name}</div>
+                            <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                              {dev.address} {dev.isPrinterLikely ? '· Thermal' : ''}
+                            </div>
+                          </div>
+                          <StatusBadge
+                            label={isActive ? 'Aktif' : 'Konek'}
+                            tone={isActive ? 'success' : 'info'}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </ReShoesCard>
 
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">

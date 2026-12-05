@@ -29,7 +29,7 @@ export const TechniciansScreen: React.FC = () => {
   const [hybridPctDraft, setHybridPctDraft] = useState<number | null>(null);
   const [levelRatesDraft, setLevelRatesDraft] = useState<Record<TechnicianLevelCode, number> | null>(null);
 
-  const policyMethod = policyMethodDraft ?? state.settings.wagePolicyMethod ?? 'STAGE_BASED';
+  const policyMethod = policyMethodDraft ?? state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
   const hybridPct = hybridPctDraft ?? state.settings.hybridStageSharePct ?? 50;
   const levelRates = levelRatesDraft ?? state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
 
@@ -93,7 +93,7 @@ export const TechniciansScreen: React.FC = () => {
               </p>
             </div>
           </div>
-          <StatusBadge label={WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'STAGE_BASED']} tone="gold" />
+          <StatusBadge label={WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED']} tone="gold" />
         </div>
 
         {canConfigureWagePolicy && (

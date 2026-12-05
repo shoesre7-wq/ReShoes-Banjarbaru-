@@ -419,6 +419,24 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                           <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
+                      {activeMember?.role !== 'OWNER' && (
+                        <div className="border-b border-[var(--divider-subtle)] bg-[var(--primary-tint)]/25 p-1.5">
+                          <button
+                            type="button"
+                            disabled={switchingUser}
+                            onClick={async () => {
+                              setSwitchingUser(true);
+                              await returnToOwner();
+                              setSwitchingUser(false);
+                              setOwnerSwitchOpen(false);
+                            }}
+                            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#E5B339] px-3 py-1.5 text-xs font-extrabold text-[#101C28]"
+                          >
+                            <Crown className="h-3.5 w-3.5" />
+                            Kembali ke Akun Owner
+                          </button>
+                        </div>
+                      )}
                       <div className="max-h-72 divide-y divide-[var(--divider-subtle)] overflow-y-auto p-1">
                         {state.members.map((m) => {
                           const isCurrent = m.id === activeMember?.id;

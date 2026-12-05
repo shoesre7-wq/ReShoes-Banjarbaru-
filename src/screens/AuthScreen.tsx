@@ -28,6 +28,7 @@ export const AuthScreen: React.FC = () => {
   const [connTestResult, setConnTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const activeMembers = state.members.filter((m) => m.active);
+  const pendingInvites = state.invites.filter((inv) => inv.active && !inv.claimedByUid);
   const ownerMember =
     activeMembers.find((m) => m.role === 'OWNER') ??
     state.members.find((m) => m.role === 'OWNER');
@@ -114,27 +115,28 @@ export const AuthScreen: React.FC = () => {
           <ReShoesCard className="space-y-4 lg:col-span-3">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <h2 className="text-base font-extrabold">Login dengan Email Undangan</h2>
+                <h2 className="text-base font-extrabold">Login Sederhana dengan Email</h2>
                 <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Masukkan email yang telah didaftarkan atau diundang oleh Owner workshop (tanpa PIN).
+                  Cukup masukkan email Anda yang sudah terdaftar atau diundang Owner di aplikasi (tanpa PIN).
                 </p>
               </div>
               <span className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-bold text-[var(--brand-gold)]">
                 <Mail className="h-3.5 w-3.5" />
-                Email Invite
+                Email Login
               </span>
             </div>
 
             <form onSubmit={(e) => void handleEmailFormSubmit(e)} className="space-y-3">
               <div>
                 <label htmlFor="reshoes-login-email" className="mb-1.5 block text-xs font-bold">
-                  Alamat Email Workshop
+                  Email Terdaftar / Undangan
                 </label>
                 <div className="relative">
                   <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
                   <input
                     id="reshoes-login-email"
                     type="email"
+                    list="reshoes-registered-emails"
                     required
                     autoFocus
                     value={emailInput}
@@ -142,9 +144,21 @@ export const AuthScreen: React.FC = () => {
                       setEmailInput(e.target.value);
                       if (formError) setFormError(null);
                     }}
-                    placeholder="nama@email.com"
+                    placeholder="Ketik atau pilih email terdaftar Anda..."
                     className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] py-2.5 pl-9 pr-3 text-sm outline-none focus:border-[var(--primary)]"
                   />
+                  <datalist id="reshoes-registered-emails">
+                    {activeMembers.map((m) => (
+                      <option key={m.id} value={m.email}>
+                        {m.displayName} ({APP_ROLE_LABELS[m.role]})
+                      </option>
+                    ))}
+                    {pendingInvites.map((inv) => (
+                      <option key={inv.id} value={inv.email}>
+                        {inv.displayName} (Undangan {APP_ROLE_LABELS[inv.role]})
+                      </option>
+                    ))}
+                  </datalist>
                 </div>
               </div>
 
@@ -160,7 +174,7 @@ export const AuthScreen: React.FC = () => {
                 className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-extrabold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60"
               >
                 <UserCheck className="h-4 w-4" />
-                {submitting ? 'Memverifikasi Email...' : 'Masuk Workshop'}
+                {submitting ? 'Memverifikasi Email...' : 'Masuk dengan Email'}
               </button>
             </form>
           </ReShoesCard>
@@ -173,11 +187,11 @@ export const AuthScreen: React.FC = () => {
                 </div>
                 <div>
                   <h3 className="text-sm font-extrabold">Akses Penuh Owner</h3>
-                  <p className="text-[11px] text-[var(--text-secondary)]">Masuk langsung &amp; akses semua user</p>
+                  <p className="text-[11px] text-[var(--text-secondary)]">Masuk semua user tanpa halangan</p>
                 </div>
               </div>
               <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                Owner (<span className="font-mono-num font-semibold text-[var(--text-primary)]">{ownerEmail}</span>) dapat masuk tanpa halangan, mengundang user baru via email, dan berpindah langsung ke semua akun Admin maupun Teknisi kapan saja.
+                Owner (<span className="font-mono-num font-semibold text-[var(--text-primary)]">{ownerEmail}</span>) dapat masuk langsung, mengundang atau mengatur email user, serta masuk ke akun Admin maupun Teknisi mana pun kapan saja.
               </p>
             </div>
 
@@ -194,16 +208,21 @@ export const AuthScreen: React.FC = () => {
           </ReShoesCard>
         </div>
 
-        {/* Registered Workshop Accounts Directory (quick-fill / quick email login) */}
+        {/* Registered Workshop Accounts & Pending Invites Directory */}
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-extrabold">Daftar Email Akun Terdaftar</h3>
+              <h3 className="text-sm font-extrabold">Pilih Cepat Email Terdaftar</h3>
               <p className="text-xs text-[var(--text-secondary)]">
-                Ketuk akun untuk mengisi email atau masuk langsung dengan email yang telah diundang Owner.
+                Ketuk akun Anda untuk langsung masuk menggunakan email yang terdaftar atau diundang Owner.
               </p>
             </div>
-            <StatusBadge label={`${activeMembers.length} Akun Aktif`} tone="info" />
+            <div className="flex items-center gap-1.5">
+              <StatusBadge label={`${activeMembers.length} Terdaftar`} tone="info" />
+              {pendingInvites.length > 0 && (
+                <StatusBadge label={`${pendingInvites.length} Undangan Baru`} tone="warning" />
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -256,6 +275,41 @@ export const AuthScreen: React.FC = () => {
                 </ReShoesCard>
               );
             })}
+
+            {pendingInvites.map((inv) => (
+              <ReShoesCard
+                key={inv.id}
+                onClick={() => {
+                  setEmailInput(inv.email);
+                  void submitEmailLogin(inv.email);
+                }}
+                className="flex flex-col justify-between gap-3 border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/15 hover:bg-[var(--primary-tint)]/25"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--warning-bg)] text-xs font-extrabold text-[var(--warning)]">
+                      {inv.slotCode}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-bold text-[var(--text-primary)]">{inv.displayName}</div>
+                      <div className="truncate text-[11px] text-[var(--text-muted)]">{inv.email}</div>
+                    </div>
+                  </div>
+                  <StatusBadge label={APP_ROLE_LABELS[inv.role]} tone="warning" />
+                </div>
+
+                <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--warning)]">
+                    <Mail className="h-3 w-3" />
+                    Diundang Owner (Aktivasi 1x Klik)
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-bold text-[var(--primary)]">
+                    Masuk
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </span>
+                </div>
+              </ReShoesCard>
+            ))}
           </div>
         </div>
 

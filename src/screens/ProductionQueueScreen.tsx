@@ -1186,7 +1186,7 @@ export const ProductionQueueScreen: React.FC = () => {
         )}
       </ModalDialog>
 
-      <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} />
+      <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} printerSettings={state.printerSettings} />
       <FullScreenPhotoModal
         imageUrl={lightbox?.url ?? null}
         caption={lightbox?.caption}

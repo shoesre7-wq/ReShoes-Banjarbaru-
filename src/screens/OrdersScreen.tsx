@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -73,8 +73,10 @@ import {
   formatDate,
   formatDateInput,
   formatDateTime,
+  formatLiveCountdown,
   formatRupiah,
   generateId,
+  getDeadlineCardTheme,
   normalizePhoneNumber,
   resolveInventoryItemIdForShoe,
 } from '../utils/formatters';
@@ -196,6 +198,12 @@ export const OrdersScreen: React.FC = () => {
   const [orderNotes, setOrderNotes] = useState('');
   const [deadlineDays, setDeadlineDays] = useState(2);
   const [draftBaseTimestamp] = useState(() => Date.now());
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
   const [expressFeeRp, setExpressFeeRp] = useState(0);
   const [deliveryFeeRp, setDeliveryFeeRp] = useState(0);
   const [discountRp, setDiscountRp] = useState(0);
@@ -692,7 +700,7 @@ export const OrdersScreen: React.FC = () => {
         stageName: `Tahap Tambahan ${nextIdx}`,
         requiredSkill: stageModalShoe.serviceCode,
         estimatedMinutes: 20,
-        wageSnapshotRp: 15_000,
+        wageSnapshotRp: 20_000,
         requireQc: true,
         requirePhotoBefore: false,
         requirePhotoProcess: false,
@@ -852,9 +860,38 @@ export const OrdersScreen: React.FC = () => {
             const payBadge = getStatusToneAndLabel(order.paymentStatus);
             const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
             const isPartner = order.entityType === 'PARTNER';
+            const urgencyRank: Record<string, number> = {
+              OVERDUE: 4,
+              CRITICAL: 3,
+              WARNING: 2,
+              ON_HOLD: 1,
+              NORMAL: 0,
+            };
+            const worstShoeUrgency = orderShoes.reduce<'NORMAL' | 'WARNING' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD'>(
+              (acc, s) => {
+                if (s.status === 'COMPLETED') return acc;
+                const info = formatLiveCountdown(
+                  s.deadlineMillis,
+                  nowTick,
+                  s.queueStatus,
+                  state.settings.deadlineWarningHours,
+                  state.settings.deadlineCriticalHours,
+                  false,
+                  state.settings.slaIncludeHoldTime
+                );
+                return urgencyRank[info.urgency] > urgencyRank[acc] ? info.urgency : acc;
+              },
+              'NORMAL'
+            );
+            const allCompleted = order.status === 'COMPLETED' || (orderShoes.length > 0 && orderShoes.every((s) => s.status === 'COMPLETED'));
+            const orderTheme = getDeadlineCardTheme(worstShoeUrgency, allCompleted);
 
             return (
-              <ReShoesCard key={order.id} className="space-y-3">
+              <ReShoesCard
+                key={order.id}
+                className={`relative space-y-3 overflow-hidden border-2 pl-4 sm:pl-5 ${orderTheme.cardClass}`}
+              >
+                <div className={`absolute inset-y-0 left-0 w-1.5 ${orderTheme.accentBarClass}`} />
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -904,11 +941,31 @@ export const OrdersScreen: React.FC = () => {
                     const shoeUsageCount = state.pairInventoryUsage.filter(
                       (u) => u.shoeId === shoe.id && u.status !== 'RETURNED' && u.status !== 'REVERSED'
                     ).length;
+                    const shoeDeadline = formatLiveCountdown(
+                      shoe.deadlineMillis,
+                      nowTick,
+                      shoe.queueStatus,
+                      state.settings.deadlineWarningHours,
+                      state.settings.deadlineCriticalHours,
+                      shoe.status === 'COMPLETED',
+                      state.settings.slaIncludeHoldTime
+                    );
+                    const shoeCardTheme = getDeadlineCardTheme(
+                      shoeDeadline.urgency,
+                      shoe.status === 'COMPLETED'
+                    );
 
                     return (
                       <div
                         key={shoe.id}
-                        className="flex flex-col gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
+                        className={`flex flex-col gap-2 rounded-xl border px-2.5 py-2 text-xs sm:flex-row sm:items-center sm:justify-between ${
+                          shoeDeadline.urgency === 'OVERDUE' ||
+                          shoeDeadline.urgency === 'CRITICAL' ||
+                          shoeDeadline.urgency === 'WARNING' ||
+                          shoeDeadline.urgency === 'ON_HOLD'
+                            ? shoeCardTheme.cardClass
+                            : 'border-[var(--border-default)] bg-[var(--surface-primary)]'
+                        }`}
                       >
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-1">
@@ -2284,7 +2341,7 @@ export const OrdersScreen: React.FC = () => {
         )}
       </ModalDialog>
 
-      <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} />
+      <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} printerSettings={state.printerSettings} />
       <FullScreenPhotoModal
         imageUrl={lightbox?.url ?? null}
         caption={lightbox?.caption}

@@ -1,21 +1,47 @@
 import { useEffect, useState } from 'react';
 import { PrinterReceiptSettings } from '../types/models';
 
-export type ThermalTransportType = 'NONE' | 'BLUETOOTH' | 'SERIAL' | 'USB';
+export type ThermalTransportType = 'NONE' | 'ANDROID_SPP' | 'BLUETOOTH' | 'SERIAL' | 'USB';
 
 export interface ThermalPrinterConnectionState {
   connected: boolean;
   transport: ThermalTransportType;
   deviceName: string;
+  deviceAddress?: string;
   lastError: string | null;
   busy: boolean;
 }
 
 export interface ThermalPrintResult {
   ok: boolean;
-  mode: 'BLUETOOTH' | 'SERIAL' | 'USB' | 'BROWSER_FALLBACK';
+  mode: 'ANDROID_SPP' | 'BLUETOOTH' | 'SERIAL' | 'USB' | 'BROWSER_FALLBACK';
   message: string;
 }
+
+export interface AndroidPairedPrinterInfo {
+  name: string;
+  address: string;
+  isPrinterLikely: boolean;
+}
+
+interface AndroidThermalBridge {
+  isSupported: () => boolean;
+  hasBluetoothPermission: () => boolean;
+  requestPermissions: () => void;
+  getStatus: () => string;
+  listPairedPrinters: () => string;
+  connectPrinter: (address: string) => string;
+  disconnectPrinter: () => string;
+  printEscPosBase64: (addressOrEmpty: string, base64Payload: string) => string;
+}
+
+declare global {
+  interface Window {
+    __RESHOES_THERMAL_BRIDGE__?: AndroidThermalBridge;
+  }
+}
+
+const LAST_ANDROID_PRINTER_KEY = 'reshoes_last_android_printer_addr';
 
 // Common BLE GATT Service UUIDs used by 58mm/80mm ESC/POS thermal printers
 // (RPP02N, MPT-II, Eppos, Panda, VSC, Xprinter, ZJiang, Star, Epson BLE)
@@ -39,7 +65,6 @@ const THERMAL_BLE_WRITE_CHAR_UUIDS = [
   '0000fff2-0000-1000-8000-00805f9b34fb',
 ];
 
-// Minimal ambient typings for Web Bluetooth / Web Serial / WebUSB so TS builds cleanly everywhere
 interface BleCharacteristicLike {
   uuid: string;
   properties: { write?: boolean; writeWithoutResponse?: boolean };
@@ -99,12 +124,15 @@ interface UsbDeviceLike {
 interface ThermalNavigator extends Navigator {
   bluetooth?: {
     requestDevice: (options: Record<string, unknown>) => Promise<BleDeviceLike>;
+    getDevices?: () => Promise<BleDeviceLike[]>;
   };
   serial?: {
     requestPort: () => Promise<SerialPortLike>;
+    getPorts?: () => Promise<SerialPortLike[]>;
   };
   usb?: {
     requestDevice: (options: { filters: Array<Record<string, unknown>> }) => Promise<UsbDeviceLike>;
+    getDevices?: () => Promise<UsbDeviceLike[]>;
   };
 }
 
@@ -113,11 +141,13 @@ let activeBleChar: BleCharacteristicLike | null = null;
 let activeSerialPort: SerialPortLike | null = null;
 let activeUsbDevice: UsbDeviceLike | null = null;
 let activeUsbEndpoint: number | null = null;
+let activeAndroidPrinterAddress = '';
 
 let currentState: ThermalPrinterConnectionState = {
   connected: false,
   transport: 'NONE',
   deviceName: '',
+  deviceAddress: '',
   lastError: null,
   busy: false,
 };
@@ -127,6 +157,44 @@ const listeners = new Set<(state: ThermalPrinterConnectionState) => void>();
 function emitState(patch: Partial<ThermalPrinterConnectionState>): void {
   currentState = { ...currentState, ...patch };
   listeners.forEach((fn) => fn(currentState));
+}
+
+function getAndroidBridge(): AndroidThermalBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = window.__RESHOES_THERMAL_BRIDGE__;
+  if (!bridge) return null;
+  try {
+    return bridge.isSupported() ? bridge : null;
+  } catch {
+    return null;
+  }
+}
+
+function readSavedAndroidAddress(): string {
+  try {
+    return localStorage.getItem(LAST_ANDROID_PRINTER_KEY)?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveAndroidAddress(addr: string): void {
+  try {
+    if (addr) {
+      localStorage.setItem(LAST_ANDROID_PRINTER_KEY, addr);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 export function getThermalPrinterState(): ThermalPrinterConnectionState {
@@ -150,19 +218,90 @@ export function useThermalPrinterStatus(): ThermalPrinterConnectionState {
 }
 
 export function getThermalCapabilities(): {
+  androidBluetooth: boolean;
   bluetooth: boolean;
   serial: boolean;
   usb: boolean;
 } {
+  const androidBridge = getAndroidBridge();
   if (typeof navigator === 'undefined') {
-    return { bluetooth: false, serial: false, usb: false };
+    return { androidBluetooth: Boolean(androidBridge), bluetooth: false, serial: false, usb: false };
   }
   const nav = navigator as ThermalNavigator;
+  const hasWebBle = Boolean(nav.bluetooth && typeof nav.bluetooth.requestDevice === 'function');
   return {
-    bluetooth: Boolean(nav.bluetooth && typeof nav.bluetooth.requestDevice === 'function'),
+    androidBluetooth: Boolean(androidBridge),
+    bluetooth: Boolean(androidBridge) || hasWebBle,
     serial: Boolean(nav.serial && typeof nav.serial.requestPort === 'function'),
     usb: Boolean(nav.usb && typeof nav.usb.requestDevice === 'function'),
   };
+}
+
+export function listAndroidPairedPrinters(): {
+  ok: boolean;
+  printers: AndroidPairedPrinterInfo[];
+  error?: string;
+} {
+  const bridge = getAndroidBridge();
+  if (!bridge) {
+    return { ok: false, printers: [], error: 'Bridge Bluetooth Android hanya aktif di APK Android.' };
+  }
+  try {
+    const parsed = JSON.parse(bridge.listPairedPrinters()) as {
+      ok?: boolean;
+      printers?: AndroidPairedPrinterInfo[];
+      error?: string;
+    };
+    return {
+      ok: Boolean(parsed.ok),
+      printers: Array.isArray(parsed.printers) ? parsed.printers : [],
+      error: parsed.error,
+    };
+  } catch {
+    return { ok: false, printers: [], error: 'Gagal membaca daftar printer Bluetooth Android.' };
+  }
+}
+
+export async function connectAndroidThermalPrinter(
+  targetAddress?: string
+): Promise<{ ok: boolean; deviceName?: string; deviceAddress?: string; error?: string }> {
+  const bridge = getAndroidBridge();
+  if (!bridge) {
+    return { ok: false, error: 'Bridge Bluetooth Android tidak tersedia di browser web.' };
+  }
+
+  emitState({ busy: true, lastError: null });
+  try {
+    const addr = (targetAddress ?? '').trim() || readSavedAndroidAddress();
+    const res = JSON.parse(bridge.connectPrinter(addr)) as {
+      ok?: boolean;
+      deviceName?: string;
+      deviceAddress?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      const err = res.error || 'Gagal terhubung ke printer Bluetooth Android.';
+      emitState({ busy: false, lastError: err });
+      return { ok: false, error: err };
+    }
+    const deviceName = res.deviceName || 'Printer Bluetooth';
+    const deviceAddress = res.deviceAddress || addr;
+    activeAndroidPrinterAddress = deviceAddress;
+    saveAndroidAddress(deviceAddress);
+    emitState({
+      connected: true,
+      transport: 'ANDROID_SPP',
+      deviceName,
+      deviceAddress,
+      lastError: null,
+      busy: false,
+    });
+    return { ok: true, deviceName, deviceAddress };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal terhubung ke printer Bluetooth Android.';
+    emitState({ busy: false, lastError: msg });
+    return { ok: false, error: msg };
+  }
 }
 
 function sanitizeAsciiLine(raw: string): string {
@@ -238,10 +377,8 @@ export function encodeEscPosReceipt(
       const isHeader = lineIdx === 0 && trimmed.length > 0;
       const isTotal = /^TOTAL\s*:/i.test(trimmed) || /^TOTAL DITERIMA/i.test(trimmed);
 
-      if (isHeader) {
+      if (isHeader || isTotal) {
         push(0x1b, 0x45, 0x01); // Bold ON
-      } else if (isTotal) {
-        push(0x1b, 0x45, 0x01);
       }
 
       const wrapped = wrapLine(rawLine, maxCols);
@@ -264,7 +401,6 @@ export function encodeEscPosReceipt(
 }
 
 async function discoverWritableBleCharacteristic(server: BleServerLike): Promise<BleCharacteristicLike> {
-  // Try known thermal printer service/characteristic pairs first
   for (const svcUuid of THERMAL_BLE_SERVICE_UUIDS) {
     try {
       const service = await server.getPrimaryService(svcUuid);
@@ -286,7 +422,6 @@ async function discoverWritableBleCharacteristic(server: BleServerLike): Promise
     }
   }
 
-  // Fallback: enumerate all primary services
   const services = await server.getPrimaryServices();
   for (const svc of services) {
     try {
@@ -301,7 +436,77 @@ async function discoverWritableBleCharacteristic(server: BleServerLike): Promise
   throw new Error('Characteristic tulis ESC/POS tidak ditemukan pada printer Bluetooth ini.');
 }
 
+async function attachUsbDevice(device: UsbDeviceLike): Promise<string> {
+  if (!device.opened) {
+    await device.open();
+  }
+  if (!device.configuration) {
+    await device.selectConfiguration(1);
+  }
+  const iface = device.configuration?.interfaces.find((i) =>
+    i.alternate.endpoints.some((e) => e.direction === 'out')
+  );
+  if (!iface) {
+    throw new Error('Endpoint OUT printer USB tidak ditemukan.');
+  }
+  await device.claimInterface(iface.interfaceNumber);
+  const outEndpoint = iface.alternate.endpoints.find((e) => e.direction === 'out')!;
+  activeUsbDevice = device;
+  activeUsbEndpoint = outEndpoint.endpointNumber;
+  const label = [device.manufacturerName, device.productName].filter(Boolean).join(' ') || 'Thermal USB Printer';
+  emitState({
+    connected: true,
+    transport: 'USB',
+    deviceName: label,
+    deviceAddress: '',
+    lastError: null,
+    busy: false,
+  });
+  return label;
+}
+
+async function attachBleDevice(device: BleDeviceLike): Promise<string> {
+  if (!device.gatt) {
+    throw new Error('Perangkat Bluetooth tidak mendukung GATT.');
+  }
+  const server = device.gatt.connected ? device.gatt : await device.gatt.connect();
+  const characteristic = await discoverWritableBleCharacteristic(server);
+
+  device.addEventListener?.('gattserverdisconnected', () => {
+    activeBleChar = null;
+    if (currentState.transport === 'BLUETOOTH') {
+      emitState({
+        connected: false,
+        transport: 'NONE',
+        deviceName: '',
+        deviceAddress: '',
+      });
+    }
+  });
+
+  activeBleDevice = device;
+  activeBleChar = characteristic;
+  const label = device.name?.trim() || 'Thermal Printer Bluetooth';
+  emitState({
+    connected: true,
+    transport: 'BLUETOOTH',
+    deviceName: label,
+    deviceAddress: '',
+    lastError: null,
+    busy: false,
+  });
+  return label;
+}
+
 export async function disconnectThermalPrinter(): Promise<void> {
+  const bridge = getAndroidBridge();
+  if (bridge) {
+    try {
+      bridge.disconnectPrinter();
+    } catch {
+      // Ignore bridge disconnect errors
+    }
+  }
   try {
     if (activeBleDevice?.gatt?.connected) {
       activeBleDevice.gatt.disconnect();
@@ -328,19 +533,97 @@ export async function disconnectThermalPrinter(): Promise<void> {
   activeSerialPort = null;
   activeUsbDevice = null;
   activeUsbEndpoint = null;
+  activeAndroidPrinterAddress = '';
   emitState({
     connected: false,
     transport: 'NONE',
     deviceName: '',
+    deviceAddress: '',
     lastError: null,
     busy: false,
   });
 }
 
+export async function tryAutoReconnectThermal(): Promise<{ ok: boolean; deviceName?: string }> {
+  if (currentState.connected) {
+    return { ok: true, deviceName: currentState.deviceName };
+  }
+
+  // 1. Native Android Bluetooth SPP auto-reconnect
+  const bridge = getAndroidBridge();
+  if (bridge) {
+    const saved = readSavedAndroidAddress();
+    const res = await connectAndroidThermalPrinter(saved);
+    if (res.ok) return { ok: true, deviceName: res.deviceName };
+  }
+
+  if (typeof navigator === 'undefined') return { ok: false };
+  const nav = navigator as ThermalNavigator;
+
+  // 2. Previously granted Web Serial port
+  if (nav.serial?.getPorts) {
+    try {
+      const ports = await nav.serial.getPorts();
+      if (ports.length > 0) {
+        const port = ports[0];
+        if (!port.writable) {
+          await port.open({ baudRate: 9600 });
+        }
+        activeSerialPort = port;
+        const label = 'Thermal USB/Serial (Auto)';
+        emitState({
+          connected: true,
+          transport: 'SERIAL',
+          deviceName: label,
+          deviceAddress: '',
+          lastError: null,
+          busy: false,
+        });
+        return { ok: true, deviceName: label };
+      }
+    } catch {
+      // Continue to next transport
+    }
+  }
+
+  // 3. Previously granted WebUSB printer
+  if (nav.usb?.getDevices) {
+    try {
+      const devices = await nav.usb.getDevices();
+      if (devices.length > 0) {
+        const label = await attachUsbDevice(devices[0]);
+        return { ok: true, deviceName: label };
+      }
+    } catch {
+      // Continue to next transport
+    }
+  }
+
+  // 4. Previously granted Web Bluetooth printer
+  if (nav.bluetooth?.getDevices) {
+    try {
+      const devices = await nav.bluetooth.getDevices();
+      if (devices.length > 0) {
+        const label = await attachBleDevice(devices[0]);
+        return { ok: true, deviceName: label };
+      }
+    } catch {
+      // Ignore silent BLE reconnect errors
+    }
+  }
+
+  return { ok: false };
+}
+
 export async function connectThermalBluetooth(): Promise<{ ok: boolean; deviceName?: string; error?: string }> {
+  const androidBridge = getAndroidBridge();
+  if (androidBridge) {
+    return connectAndroidThermalPrinter();
+  }
+
   const nav = navigator as ThermalNavigator;
   if (!nav.bluetooth?.requestDevice) {
-    const err = 'Web Bluetooth tidak tersedia di browser ini. Gunakan Chrome/Edge Android atau Desktop via HTTPS.';
+    const err = 'Web Bluetooth tidak tersedia di browser ini. Gunakan Chrome/Edge Android, Desktop via HTTPS, atau APK ReShoes.';
     emitState({ lastError: err });
     return { ok: false, error: err };
   }
@@ -352,33 +635,7 @@ export async function connectThermalBluetooth(): Promise<{ ok: boolean; deviceNa
       acceptAllDevices: true,
       optionalServices: THERMAL_BLE_SERVICE_UUIDS,
     });
-    if (!device.gatt) {
-      throw new Error('Perangkat Bluetooth tidak mendukung GATT.');
-    }
-    const server = await device.gatt.connect();
-    const characteristic = await discoverWritableBleCharacteristic(server);
-
-    device.addEventListener?.('gattserverdisconnected', () => {
-      activeBleChar = null;
-      if (currentState.transport === 'BLUETOOTH') {
-        emitState({
-          connected: false,
-          transport: 'NONE',
-          deviceName: '',
-        });
-      }
-    });
-
-    activeBleDevice = device;
-    activeBleChar = characteristic;
-    const label = device.name?.trim() || 'Thermal Printer Bluetooth';
-    emitState({
-      connected: true,
-      transport: 'BLUETOOTH',
-      deviceName: label,
-      lastError: null,
-      busy: false,
-    });
+    const label = await attachBleDevice(device);
     return { ok: true, deviceName: label };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal menghubungkan printer Bluetooth.';
@@ -406,6 +663,7 @@ export async function connectThermalSerial(baudRate = 9600): Promise<{ ok: boole
       connected: true,
       transport: 'SERIAL',
       deviceName: label,
+      deviceAddress: '',
       lastError: null,
       busy: false,
     });
@@ -429,30 +687,9 @@ export async function connectThermalUsb(): Promise<{ ok: boolean; deviceName?: s
   try {
     await disconnectThermalPrinter();
     const device = await nav.usb.requestDevice({
-      filters: [{ classCode: 7 }], // USB Printer class
+      filters: [{ classCode: 7 }],
     });
-    await device.open();
-    if (!device.configuration) {
-      await device.selectConfiguration(1);
-    }
-    const iface = device.configuration?.interfaces.find((i) =>
-      i.alternate.endpoints.some((e) => e.direction === 'out')
-    );
-    if (!iface) {
-      throw new Error('Endpoint OUT printer USB tidak ditemukan.');
-    }
-    await device.claimInterface(iface.interfaceNumber);
-    const outEndpoint = iface.alternate.endpoints.find((e) => e.direction === 'out')!;
-    activeUsbDevice = device;
-    activeUsbEndpoint = outEndpoint.endpointNumber;
-    const label = [device.manufacturerName, device.productName].filter(Boolean).join(' ') || 'Thermal USB Printer';
-    emitState({
-      connected: true,
-      transport: 'USB',
-      deviceName: label,
-      lastError: null,
-      busy: false,
-    });
+    const label = await attachUsbDevice(device);
     return { ok: true, deviceName: label };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal menghubungkan printer WebUSB.';
@@ -462,12 +699,28 @@ export async function connectThermalUsb(): Promise<{ ok: boolean; deviceName?: s
 }
 
 async function sendBytesOverActiveTransport(payload: Uint8Array): Promise<ThermalTransportType> {
+  const androidBridge = getAndroidBridge();
+  if (currentState.transport === 'ANDROID_SPP' && androidBridge) {
+    const b64 = uint8ToBase64(payload);
+    const res = JSON.parse(
+      androidBridge.printEscPosBase64(activeAndroidPrinterAddress || readSavedAndroidAddress(), b64)
+    ) as { ok?: boolean; deviceName?: string; deviceAddress?: string; error?: string };
+    if (!res.ok) {
+      emitState({ connected: false, transport: 'NONE', deviceName: '', deviceAddress: '' });
+      throw new Error(res.error || 'Gagal mencetak via Bluetooth Android.');
+    }
+    if (res.deviceAddress) {
+      activeAndroidPrinterAddress = res.deviceAddress;
+      saveAndroidAddress(res.deviceAddress);
+    }
+    return 'ANDROID_SPP';
+  }
+
   if (activeBleChar && activeBleDevice?.gatt) {
     if (!activeBleDevice.gatt.connected) {
       const server = await activeBleDevice.gatt.connect();
       activeBleChar = await discoverWritableBleCharacteristic(server);
     }
-    // BLE MTU-safe chunking (96 bytes per write with tiny pause prevents buffer overflow on 58mm printers)
     const CHUNK_SIZE = 96;
     for (let offset = 0; offset < payload.length; offset += CHUNK_SIZE) {
       const chunk = payload.slice(offset, offset + CHUNK_SIZE);
@@ -563,10 +816,10 @@ export function printThermalViaBrowserDialog(
 
 /**
  * Primary direct thermal print entry point:
- * 1. If a thermal printer (Bluetooth / Serial / USB) is already connected, prints ESC/POS immediately.
- * 2. If not connected and hardware thermal API is available, prompts direct pairing & prints immediately.
- * 3. If hardware API is unsupported (e.g. desktop Firefox/Safari or sandboxed iframe) or user cancels pairing,
- *    gracefully falls back to thermal-sized print dialog (when allowBrowserFallback = true).
+ * 1. If a thermal printer is connected, prints ESC/POS immediately.
+ * 2. Tries silent reconnect to previously granted/saved printer (Android Bluetooth SPP, Serial, USB, BLE).
+ * 3. Prompts direct thermal pairing if needed & prints immediately.
+ * 4. Falls back to thermal-sized print dialog when hardware API is unsupported or cancelled.
  */
 export async function printDirectToThermal(
   plainText: string,
@@ -579,9 +832,15 @@ export async function printDirectToThermal(
   emitState({ busy: true, lastError: null });
   try {
     if (!currentState.connected) {
+      await tryAutoReconnectThermal();
+    }
+
+    if (!currentState.connected) {
       let connectRes: { ok: boolean; deviceName?: string; error?: string } = { ok: false };
 
-      if (options?.preferredTransport === 'SERIAL' && caps.serial) {
+      if (caps.androidBluetooth) {
+        connectRes = await connectAndroidThermalPrinter();
+      } else if (options?.preferredTransport === 'SERIAL' && caps.serial) {
         connectRes = await connectThermalSerial();
       } else if (options?.preferredTransport === 'USB' && caps.usb) {
         connectRes = await connectThermalUsb();
@@ -601,9 +860,9 @@ export async function printDirectToThermal(
             ok: true,
             mode: 'BROWSER_FALLBACK',
             message:
-              caps.bluetooth || caps.serial || caps.usb
-                ? 'Pairing printer thermal dibatalkan/tidak tersedia — membuka dialog cetak thermal 58/80mm.'
-                : 'Browser ini tidak mendukung koneksi Bluetooth/Serial langsung — membuka dialog cetak thermal 58/80mm.',
+              connectRes.error
+                ? `${connectRes.error} — membuka dialog cetak thermal 58/80mm.`
+                : 'Membuka dialog cetak thermal 58/80mm.',
           };
         }
         return {

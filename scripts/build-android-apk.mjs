@@ -145,7 +145,8 @@ function resolveGradleCommand() {
     ANDROID_DIR,
     process.platform === 'win32' ? 'gradlew.bat' : 'gradlew'
   );
-  if (fs.existsSync(localWrapper)) {
+  const wrapperJar = path.join(ANDROID_DIR, 'gradle', 'wrapper', 'gradle-wrapper.jar');
+  if (fs.existsSync(localWrapper) && fs.existsSync(wrapperJar)) {
     return localWrapper;
   }
   try {
@@ -153,7 +154,7 @@ function resolveGradleCommand() {
     return 'gradle';
   } catch {
     throw new Error(
-      'Gradle is not installed in this environment. Install JDK 17, Android SDK 35, and Gradle (or run via GitHub Actions) to compile the binary APK.'
+      'Gradle is not installed in this environment. Install JDK 17, Android SDK 35, and Gradle (or open android/ in Android Studio) to compile the binary APK.'
     );
   }
 }

@@ -6,8 +6,7 @@ import {
   Copy,
   Database,
   Download,
-  Eye,
-  EyeOff,
+  Edit3,
   History,
   LogOut,
   Monitor,
@@ -58,7 +57,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     setAppearanceMode,
     logout,
     switchToMember,
-    setMemberPin,
+    createWorkshopMember,
     createEmailInvite,
     revokeEmailInvite,
     toggleMemberActive,
@@ -93,14 +92,16 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [inviteName, setInviteName] = useState('');
   const [inviteRole, setInviteRole] = useState<AppRole>('TECHNICIAN');
   const [inviteSlot, setInviteSlot] = useState('TEK-05');
-  const [inviteActivateNow, setInviteActivateNow] = useState(false);
+  const [inviteActivateNow, setInviteActivateNow] = useState(true);
   const [inviteTechId, setInviteTechId] = useState('');
 
-  const [pinTarget, setPinTarget] = useState<WorkshopMember | null>(null);
-  const [newPinValue, setNewPinValue] = useState('');
-  const [confirmNewPinValue, setConfirmNewPinValue] = useState('');
-  const [showModalPin, setShowModalPin] = useState(false);
-  const [savingPin, setSavingPin] = useState(false);
+  const [editMemberTarget, setEditMemberTarget] = useState<WorkshopMember | null>(null);
+  const [editMemberEmail, setEditMemberEmail] = useState('');
+  const [editMemberName, setEditMemberName] = useState('');
+  const [editMemberRole, setEditMemberRole] = useState<AppRole>('TECHNICIAN');
+  const [editMemberSlot, setEditMemberSlot] = useState('');
+  const [editMemberTechId, setEditMemberTechId] = useState('');
+  const [savingMemberEdit, setSavingMemberEdit] = useState(false);
 
   const [dbInfo, setDbInfo] = useState<DatabasePersistenceInfo | null>(null);
   const [loadingDbInfo, setLoadingDbInfo] = useState(false);
@@ -150,7 +151,7 @@ export const AuditAndProfileScreen: React.FC = () => {
   const deadlineCriticalDays =
     settingsDraft.deadlineCriticalDays ??
     Math.max(0.25, Math.round(((state.settings.deadlineCriticalHours ?? 6) / 24) * 10) / 10);
-  const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'STAGE_BASED';
+  const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [demoConfirmMode, setDemoConfirmMode] = useState<'quick' | 'month' | null>(null);
@@ -414,29 +415,40 @@ export const AuditAndProfileScreen: React.FC = () => {
     setInviteOpen(false);
     setInviteEmail('');
     setInviteName('');
-    setInviteActivateNow(false);
+    setInviteActivateNow(true);
   };
 
-  const handleSaveMemberPin = async (e: React.FormEvent) => {
+  const openEditMemberModal = (member: WorkshopMember) => {
+    setEditMemberTarget(member);
+    setEditMemberEmail(member.email);
+    setEditMemberName(member.displayName);
+    setEditMemberRole(member.role);
+    setEditMemberSlot(member.slotCode);
+    setEditMemberTechId(member.linkedTechnicianId ?? '');
+  };
+
+  const handleSaveEditMember = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pinTarget) return;
-    const cleaned = newPinValue.trim();
-    if (!/^\d{4,8}$/.test(cleaned)) {
-      showToast('PIN wajib terdiri dari 4–8 digit angka.', 'warning');
+    if (!editMemberTarget) return;
+    const cleanedEmail = editMemberEmail.trim().toLowerCase();
+    const cleanedName = editMemberName.trim();
+    if (!cleanedEmail || !cleanedEmail.includes('@') || !cleanedName) {
+      showToast('Nama tampilan dan alamat email valid wajib diisi.', 'warning');
       return;
     }
-    if (cleaned !== confirmNewPinValue.trim()) {
-      showToast('Konfirmasi PIN tidak cocok.', 'warning');
-      return;
-    }
-    setSavingPin(true);
-    const res = await setMemberPin(pinTarget.id, cleaned);
-    setSavingPin(false);
+    setSavingMemberEdit(true);
+    const res = await createWorkshopMember({
+      id: editMemberTarget.id,
+      email: cleanedEmail,
+      displayName: cleanedName,
+      role: editMemberRole,
+      slotCode: editMemberSlot.trim() || editMemberTarget.slotCode,
+      linkedTechnicianId: editMemberTechId || null,
+      active: editMemberTarget.active,
+    });
+    setSavingMemberEdit(false);
     if (res.ok) {
-      setPinTarget(null);
-      setNewPinValue('');
-      setConfirmNewPinValue('');
-      setShowModalPin(false);
+      setEditMemberTarget(null);
     }
   };
 
@@ -477,7 +489,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     <div className="space-y-6">
       <SectionHeader
         title="Akun, Tampilan & Jejak Audit"
-        subtitle="Kelola profil sesi aktif, tema ReShoes Banjarbaru, slot akun workshop (maks. 6), kebijakan SLA, & jejak audit permanen."
+        subtitle={`Kelola profil sesi aktif, tema ReShoes Banjarbaru, slot akun email (maks. ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS}), kebijakan SLA, & jejak audit permanen.`}
       />
 
       {/* Profile + Appearance */}
@@ -642,6 +654,14 @@ export const AuditAndProfileScreen: React.FC = () => {
                           Masuk Akun Ini
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => openEditMemberModal(m)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold hover:border-[var(--primary)]"
+                      >
+                        <Edit3 className="h-3 w-3" />
+                        Edit Email
+                      </button>
                       {m.id !== activeMember?.id && m.role !== 'OWNER' && (
                         <>
                           <button
@@ -778,7 +798,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                   checked={autoBackupSupabase}
                   onChange={(e) => setSettingsDraft((prev) => ({ ...prev, autoBackupSupabase: e.target.checked }))}
                 />
-                <span>Auto-backup data order &amp; PIN ke Supabase secara berkala dan sebelum update aplikasi</span>
+                <span>Auto-backup data order &amp; akun ke Supabase secara berkala dan sebelum update aplikasi</span>
               </label>
               <div className="flex justify-end pt-1">
                 <button
@@ -937,7 +957,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                     />
                   </div>
                   <p className="mt-0.5 text-[var(--text-secondary)]">
-                    Pembaruan aplikasi berjalan secara aditif (non-destruktif) sehingga order, sepatu, customer, upah teknisi, dan PIN tetap utuh.
+                    Pembaruan aplikasi berjalan secara aditif (non-destruktif) sehingga order, sepatu, customer, upah teknisi, dan akun email tetap utuh.
                   </p>
                 </div>
               </div>
@@ -1019,7 +1039,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                             supabaseStatus.error || 'Menghubungkan ke Supabase...'
                           )
                         ) : (
-                          'Atur SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di menu Secrets server agar order & PIN otomatis dicadangkan sebelum update aplikasi.'
+                          'Atur SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di menu Secrets server agar order & akun otomatis dicadangkan sebelum update aplikasi.'
                         )}
                       </p>
                     </div>
@@ -1325,71 +1345,90 @@ export const AuditAndProfileScreen: React.FC = () => {
         </form>
       </ModalDialog>
 
-      {/* Owner Set/Change Member PIN Modal */}
+      {/* Edit Registered Email / Member Modal */}
       <ModalDialog
-        open={Boolean(pinTarget)}
-        onClose={() => setPinTarget(null)}
-        title={`Atur PIN — ${pinTarget?.displayName ?? ''}`}
-        maxWidthClass="max-w-sm"
+        open={Boolean(editMemberTarget)}
+        onClose={() => setEditMemberTarget(null)}
+        title={`Edit Akun Email — ${editMemberTarget?.displayName ?? ''}`}
+        subtitle="Ubah email login terdaftar, nama tampilan, atau peran user."
+        maxWidthClass="max-w-md"
       >
-        {pinTarget && (
-          <form onSubmit={(e) => void handleSaveMemberPin(e)} className="space-y-3 text-xs">
-            <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-              <div className="font-bold">{pinTarget.displayName}</div>
-              <div className="text-[11px] text-[var(--text-muted)]">
-                {pinTarget.slotCode} · {APP_ROLE_LABELS[pinTarget.role]}
-              </div>
-            </div>
+        {editMemberTarget && (
+          <form onSubmit={(e) => void handleSaveEditMember(e)} className="space-y-3 text-xs">
             <div>
-              <label className="mb-1 block font-semibold">PIN Baru (4–8 digit angka)</label>
-              <div className="relative">
-                <input
-                  type={showModalPin ? 'text' : 'password'}
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  maxLength={8}
-                  value={newPinValue}
-                  onChange={(e) => setNewPinValue(e.target.value.replace(/\D/g, ''))}
-                  placeholder="••••••"
-                  autoFocus
-                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 pr-9 tracking-widest"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowModalPin((p) => !p)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
-                >
-                  {showModalPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-            </div>
-            <div>
-              <label className="mb-1 block font-semibold">Konfirmasi PIN Baru</label>
+              <label className="mb-1 block font-semibold">Nama Tampilan</label>
               <input
-                type={showModalPin ? 'text' : 'password'}
-                inputMode="numeric"
-                pattern="[0-9]*"
-                maxLength={8}
-                value={confirmNewPinValue}
-                onChange={(e) => setConfirmNewPinValue(e.target.value.replace(/\D/g, ''))}
-                placeholder="••••••"
-                className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 tracking-widest"
+                type="text"
+                required
+                value={editMemberName}
+                onChange={(e) => setEditMemberName(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
               />
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">Email Login Terdaftar</label>
+              <input
+                type="email"
+                required
+                value={editMemberEmail}
+                onChange={(e) => setEditMemberEmail(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block font-semibold">Peran (Role)</label>
+                <select
+                  value={editMemberRole}
+                  disabled={editMemberTarget.role === 'OWNER'}
+                  onChange={(e) => setEditMemberRole(e.target.value as AppRole)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 disabled:opacity-60"
+                >
+                  {editMemberTarget.role === 'OWNER' && <option value="OWNER">Owner</option>}
+                  <option value="TECHNICIAN">Teknisi</option>
+                  <option value="ADMIN">Admin / Kasir</option>
+                  <option value="QC_INSPECTOR">QC Inspector</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">Kode Slot</label>
+                <input
+                  type="text"
+                  value={editMemberSlot}
+                  onChange={(e) => setEditMemberSlot(e.target.value)}
+                  className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block font-semibold">Tautkan Profil Teknisi (Opsional)</label>
+              <select
+                value={editMemberTechId}
+                onChange={(e) => setEditMemberTechId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+              >
+                <option value="">Tidak ditautkan</option>
+                {state.technicians.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setPinTarget(null)}
+                onClick={() => setEditMemberTarget(null)}
                 className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
               >
                 Batal
               </button>
               <button
                 type="submit"
-                disabled={savingPin}
+                disabled={savingMemberEdit}
                 className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
               >
-                {savingPin ? 'Menyimpan...' : 'Simpan PIN'}
+                {savingMemberEdit ? 'Menyimpan...' : 'Simpan Email & Akun'}
               </button>
             </div>
           </form>
@@ -1639,7 +1678,7 @@ export const AuditAndProfileScreen: React.FC = () => {
       >
         <div className="space-y-3 text-xs">
           <p className="text-[var(--text-secondary)]">
-            Saat ini sudah ada <span className="font-mono-num font-bold">{state.orders.length} order</span> di database. Jika dilanjutkan oleh Owner, sistem otomatis membuat backup pengaman <code>.db</code> terlebih dahulu lalu mengisi {demoConfirmMode === 'month' ? 'data simulasi 30 hari penuh (order harian, mitra B2B, QC, payroll & OPEX)' : 'skenario demo cepat 3 order'}. Akun &amp; PIN tetap aman.
+            Saat ini sudah ada <span className="font-mono-num font-bold">{state.orders.length} order</span> di database. Jika dilanjutkan oleh Owner, sistem otomatis membuat backup pengaman <code>.db</code> terlebih dahulu lalu mengisi {demoConfirmMode === 'month' ? 'data simulasi 30 hari penuh (order harian, mitra B2B, QC, payroll & OPEX)' : 'skenario demo cepat 3 order'}. Akun email tetap aman.
           </p>
           <div className="flex justify-end gap-2 pt-2">
             <button

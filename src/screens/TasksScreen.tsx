@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -38,7 +38,9 @@ import {
   buildStageWhatsAppMessage,
   buildWaMeUrl,
   compressImageFileToDataUrl,
+  formatLiveCountdown,
   formatRupiah,
+  getDeadlineCardTheme,
   mapStageToWhatsAppTemplateKey,
   normalizePhoneNumber,
 } from '../utils/formatters';
@@ -74,6 +76,12 @@ export const TasksScreen: React.FC = () => {
   const [usageQty, setUsageQty] = useState(1);
   const [usageStatus, setUsageStatus] = useState<PairInventoryUsageStatus>('CONSUMED');
   const [usageNotes, setUsageNotes] = useState('');
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
 
   const myTasks = useMemo(() => {
     return state.assignments.filter((a) => {
@@ -152,9 +160,29 @@ export const TasksScreen: React.FC = () => {
             const hasAfter = photos.some((p) => p.photoType === 'AFTER');
             const badge = getStatusToneAndLabel(asg.status);
             const noteValue = notesDraft[asg.id] ?? asg.workNotes ?? '';
+            const deadlineInfo = shoe
+              ? formatLiveCountdown(
+                  shoe.deadlineMillis,
+                  nowTick,
+                  shoe.queueStatus,
+                  state.settings.deadlineWarningHours,
+                  state.settings.deadlineCriticalHours,
+                  shoe.status === 'COMPLETED',
+                  state.settings.slaIncludeHoldTime
+                )
+              : null;
+            const cardTheme = deadlineInfo
+              ? getDeadlineCardTheme(deadlineInfo.urgency, shoe?.status === 'COMPLETED')
+              : null;
 
             return (
-              <ReShoesCard key={asg.id} className="space-y-4">
+              <ReShoesCard
+                key={asg.id}
+                className={`relative space-y-4 overflow-hidden ${cardTheme ? `border-2 pl-5 ${cardTheme.cardClass}` : ''}`}
+              >
+                {cardTheme && (
+                  <div className={`absolute inset-y-0 left-0 w-1.5 ${cardTheme.accentBarClass}`} />
+                )}
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -367,7 +395,11 @@ export const TasksScreen: React.FC = () => {
         </div>
       )}
 
-      <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} />
+      <ShoeQrCodeModal
+        shoe={qrShoe}
+        printerSettings={state.printerSettings}
+        onClose={() => setQrShoe(null)}
+      />
       <FullScreenPhotoModal
         imageUrl={lightbox?.url ?? null}
         caption={lightbox?.caption}

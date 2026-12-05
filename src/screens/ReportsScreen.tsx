@@ -390,6 +390,7 @@ export const ReportsScreen: React.FC = () => {
         open={Boolean(previewType)}
         onClose={() => setPreviewType(null)}
         title={previewType ? `${REPORT_TYPE_META[previewType].title} • ${formatPeriodMonthLabel(periodMonth)}` : ''}
+        printerSettings={state.printerSettings}
       >
         {previewType && (
           <div className="space-y-4">
@@ -412,6 +413,27 @@ export const ReportsScreen: React.FC = () => {
           activePeriodicReport
             ? `${OPERATIONAL_PERIOD_LABELS[activePeriodicReport.periodType]} • ${activePeriodicReport.periodLabel}`
             : ''
+        }
+        printerSettings={state.printerSettings}
+        thermalText={
+          activePeriodicReport
+            ? [
+                (state.settings.shopName || 'RESHOES BANJARBARU').toUpperCase(),
+                OPERATIONAL_PERIOD_LABELS[activePeriodicReport.periodType].toUpperCase(),
+                `Periode : ${activePeriodicReport.periodLabel}`,
+                '--------------------------------',
+                `Order   : ${activePeriodicReport.summary.ordersCount} (${activePeriodicReport.summary.retailOrdersCount} Rtl / ${activePeriodicReport.summary.partnerOrdersCount} Mtr)`,
+                `Pasang  : ${activePeriodicReport.summary.pairsReceivedCount} masuk / ${activePeriodicReport.summary.pairsCompletedCount} selesai`,
+                `Kas     : ${formatRupiah(activePeriodicReport.summary.cashReceivedRp)}`,
+                `Profit  : ${formatRupiah(activePeriodicReport.summary.grossProfitRp)}`,
+                '--------------------------------',
+                ...activePeriodicReport.technicianRows.map(
+                  (t) => `${t.technicianName.slice(0, 14).padEnd(14)} ${String(t.completedStages).padStart(2)}thp ${formatRupiah(t.earningsRp)}`
+                ),
+                '--------------------------------',
+                activePeriodicReport.narrative.descriptive,
+              ].join('\n')
+            : undefined
         }
       >
         {activePeriodicReport && (

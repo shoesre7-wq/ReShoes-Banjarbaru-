@@ -474,7 +474,11 @@ export const ModalDialog: React.FC<{
   );
 };
 
-export const ShoeQrCodeModal: React.FC<{ shoe: Shoe | null; onClose: () => void }> = ({ shoe, onClose }) => {
+export const ShoeQrCodeModal: React.FC<{
+  shoe: Shoe | null;
+  onClose: () => void;
+  printerSettings?: Partial<PrinterReceiptSettings>;
+}> = ({ shoe, onClose, printerSettings }) => {
   const printerStatus = useThermalPrinterStatus();
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -496,9 +500,13 @@ export const ShoeQrCodeModal: React.FC<{ shoe: Shoe | null; onClose: () => void 
     ]
       .filter(Boolean)
       .join('\n');
-    const res = await printDirectToThermal(tagText, { paperWidthMm: 58, fontSize: 'NORMAL', copies: 1 }, {
-      title: `Tag ${shoe.shoeCode}`,
-    });
+    const res = await printDirectToThermal(
+      tagText,
+      printerSettings ?? { paperWidthMm: 58, fontSize: 'NORMAL', copies: 1 },
+      {
+        title: `Tag ${shoe.shoeCode}`,
+      }
+    );
     setFeedback(res.message);
   };
 

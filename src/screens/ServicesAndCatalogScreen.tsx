@@ -112,7 +112,7 @@ export const ServicesAndCatalogScreen: React.FC = () => {
       name: `Tahap Baru ${nextIdx}`,
       description: 'Tahap pengerjaan tambahan',
       orderIndex: editingTpl.stageConfigs.length,
-      tariffRp: 15_000,
+      tariffRp: 20_000,
       estimatedMinutes: 20,
       requiredSkill: editingTpl.code,
       requirePhotoBefore: false,

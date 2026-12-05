@@ -1726,6 +1726,24 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
         open={Boolean(printReportType)}
         onClose={() => setPrintReportType(null)}
         title={printReportType ? OWNER_REPORT_META[printReportType].title : 'Laporan Owner'}
+        printerSettings={state.printerSettings}
+        thermalText={
+          printReportType
+            ? [
+                (state.settings.shopName || 'RESHOES BANJARBARU').toUpperCase(),
+                OWNER_REPORT_META[printReportType].title.toUpperCase(),
+                `Periode : ${win.label}`,
+                '--------------------------------',
+                `Revenue : ${formatRupiah(cur.recognizedRevenueRp)}`,
+                `Kontrib : ${formatRupiah(cur.contributionProfitRp)}`,
+                `OPEX    : -${formatRupiah(cur.totalOpexRp)}`,
+                `EBIT    : ${formatRupiah(cur.operatingProfitRp)}`,
+                `TOTAL NET: ${formatRupiah(cur.netProfitRp)}`,
+                '--------------------------------',
+                ownerAnalytics.narrative.executiveSummary,
+              ].join('\n')
+            : undefined
+        }
       >
         {printReportType && (
           <div className="space-y-5 text-xs text-slate-900">

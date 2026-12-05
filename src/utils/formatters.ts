@@ -148,7 +148,7 @@ export function getDeadlineCardTheme(
 ): DeadlineCardTheme {
   if (isCompleted) {
     return {
-      cardClass: 'border-emerald-500/40 bg-emerald-500/[0.06] dark:bg-emerald-950/25',
+      cardClass: 'border-emerald-500/45 bg-emerald-500/[0.08] dark:bg-emerald-950/25',
       accentBarClass: 'bg-emerald-500',
       badgeText: 'Selesai',
     };
@@ -156,19 +156,19 @@ export function getDeadlineCardTheme(
   switch (urgency) {
     case 'OVERDUE':
       return {
-        cardClass: 'border-red-600/80 bg-red-500/15 dark:bg-red-950/55',
+        cardClass: 'border-red-600/85 bg-red-500/20 dark:bg-red-950/60',
         accentBarClass: 'bg-red-600',
         badgeText: 'Overdue',
       };
     case 'CRITICAL':
       return {
-        cardClass: 'border-rose-500/75 bg-rose-500/12 dark:bg-rose-950/45',
-        accentBarClass: 'bg-rose-500',
-        badgeText: 'Kritis',
+        cardClass: 'border-red-500/80 bg-red-500/14 dark:bg-red-950/45',
+        accentBarClass: 'bg-red-500',
+        badgeText: 'Dekat Tenggat',
       };
     case 'WARNING':
       return {
-        cardClass: 'border-amber-500/70 bg-amber-500/12 dark:bg-amber-950/35',
+        cardClass: 'border-amber-500/75 bg-amber-500/14 dark:bg-amber-950/35',
         accentBarClass: 'bg-amber-500',
         badgeText: 'Mendekati Deadline',
       };
@@ -181,7 +181,7 @@ export function getDeadlineCardTheme(
     case 'NORMAL':
     default:
       return {
-        cardClass: 'border-emerald-500/35 bg-emerald-500/[0.05] dark:bg-emerald-950/20',
+        cardClass: 'border-emerald-500/35 bg-emerald-500/[0.06] dark:bg-emerald-950/20',
         accentBarClass: 'bg-emerald-500',
         badgeText: 'Aman',
       };

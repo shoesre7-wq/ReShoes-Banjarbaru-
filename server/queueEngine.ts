@@ -704,6 +704,53 @@ export class ProductionQueueEngine {
         this.recomputeAllStageQueues();
         this.setKv('migrated_flat_20k_and_5pair_v1', true, now);
       }
+
+      // Uniform Rp20.000 standard wages across all technician levels & default stage tariffs
+      if (!this.getKv<boolean>('migrated_flat_20k_uniform_v2', false)) {
+        const currentSettings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+        this.setKv(
+          'settings',
+          {
+            ...currentSettings,
+            wagePolicyMethod: 'TECHNICIAN_BASED',
+            levelRatesRp: { ...DEFAULT_TECHNICIAN_LEVEL_RATES_RP },
+            updatedAt: now,
+          },
+          now
+        );
+
+        const currentTechs = this.getKv<Technician[]>('technicians', []);
+        if (currentTechs.length > 0) {
+          const oldTechRates = new Set([0, 12_000, 15_000, 18_000, 25_000, 35_000]);
+          const updatedTechs = currentTechs.map((t) => ({
+            ...t,
+            baseWageRateRp:
+              t.baseWageRateRp == null || oldTechRates.has(t.baseWageRateRp) ? 20_000 : t.baseWageRateRp,
+            updatedAt: now,
+          }));
+          this.setKv('technicians', updatedTechs, now);
+        }
+
+        const oldSeedStageTariffs = new Set([2_000, 3_000, 5_000, 8_000, 10_000, 12_000, 15_000]);
+        const currentTemplates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+        const updatedTemplates = currentTemplates.map((tpl) => ({
+          ...tpl,
+          stageConfigs: tpl.stageConfigs.map((st) => ({
+            ...st,
+            tariffRp: oldSeedStageTariffs.has(st.tariffRp) ? 20_000 : st.tariffRp,
+          })),
+          updatedAt: now,
+        }));
+        this.setKv('templates', updatedTemplates, now);
+
+        this.getAllAssignments().forEach((asg) => {
+          if (!asg.archived && asg.status !== 'APPROVED' && oldSeedStageTariffs.has(asg.wageSnapshotRp)) {
+            this.saveAssignment({ ...asg, wageSnapshotRp: 20_000, updatedAt: now });
+          }
+        });
+
+        this.setKv('migrated_flat_20k_uniform_v2', true, now);
+      }
     });
   }
 
@@ -1130,17 +1177,20 @@ export class ProductionQueueEngine {
 
   getPublicAccounts(): {
     accounts: WorkshopMember[];
+    pendingInvites: WorkshopInvite[];
     ownerInitialized: boolean;
     invitesCount: number;
     ownerEmail: string;
   } {
     const members = this.sanitizeMembers(this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers()));
     const invites = this.getKv<WorkshopInvite[]>('invites', []);
+    const pendingInvites = invites.filter((inv) => inv.active && !inv.claimedByUid);
     const owner = members.find((m) => m.role === 'OWNER' && m.active) ?? members.find((m) => m.role === 'OWNER');
     return {
       accounts: members,
+      pendingInvites,
       ownerInitialized: Boolean(owner?.hasPin),
-      invitesCount: invites.filter((inv) => inv.active && !inv.claimedByUid).length,
+      invitesCount: pendingInvites.length,
       ownerEmail: owner?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL,
     };
   }
@@ -1615,6 +1665,16 @@ export class ProductionQueueEngine {
       const now = Date.now();
       const members = this.getKv<WorkshopMember[]>('members', []);
       const existing = input.id ? members.find((m) => m.id === input.id) : undefined;
+      const emailConflict = members.find(
+        (m) => m.id !== existing?.id && m.email.trim().toLowerCase() === email
+      );
+      if (emailConflict) {
+        throw new QueueEngineError(
+          409,
+          'EMAIL_ALREADY_REGISTERED',
+          `Email ${email} sudah digunakan oleh akun ${emailConflict.displayName}.`
+        );
+      }
       const desiredActive = input.active ?? existing?.active ?? true;
 
       const activePool = members.filter((m) => m.active && m.id !== existing?.id);
@@ -2679,7 +2739,7 @@ export class ProductionQueueEngine {
     rateSnapshotRp: number;
   } {
     const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings());
-    const method: WagePolicyMethod = settings.wagePolicyMethod ?? 'STAGE_BASED';
+    const method: WagePolicyMethod = settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
     const level: TechnicianLevelCode = technician?.level ?? 'INTERMEDIATE';
     const levelRates = settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
     const techRate = technician?.baseWageRateRp ?? levelRates[level] ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP[level];
@@ -4576,7 +4636,7 @@ export class ProductionQueueEngine {
         'SYNC_ACTIVE_RATES',
         'WorkAssignment',
         'batch',
-        `Sinkronisasi tarif upah ke ${updatedCount} tugas aktif (${opts?.reason?.trim() || (settings.wagePolicyMethod ?? 'STAGE_BASED')})`
+        `Sinkronisasi tarif upah ke ${updatedCount} tugas aktif (${opts?.reason?.trim() || (settings.wagePolicyMethod ?? 'TECHNICIAN_BASED')})`
       );
       return { updatedCount, snapshot: this.getFullSnapshot() };
     });
