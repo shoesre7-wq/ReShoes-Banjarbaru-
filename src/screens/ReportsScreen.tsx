@@ -106,27 +106,91 @@ export const ReportsScreen: React.FC = () => {
                 </div>
               </div>
             </div>
-            <table className="w-full border-collapse text-xs">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[520px] border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
+                    <th className="py-2">Antrean / Kode</th>
+                    <th className="py-2">Pelanggan / Mitra</th>
+                    <th className="py-2">Sepatu & Layanan</th>
+                    <th className="py-2">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {periodShoes.map((s) => (
+                    <tr key={s.id}>
+                      <td className="font-mono py-2 font-bold">
+                        {s.queueCode ? `${s.queueCode} • ` : ''}
+                        {s.shoeCode}
+                      </td>
+                      <td className="py-2">{s.partnerName ? `Mitra: ${s.partnerName}` : s.customerName}</td>
+                      <td className="py-2">
+                        {s.brand} {s.model} • {s.serviceName}
+                      </td>
+                      <td className="py-2">{s.queueStatus === 'HOLD' ? 'HOLD' : s.status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+
+      case 'TECHNICIAN_PRODUCTIVITY':
+        return (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[520px] border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                  <th className="py-2">Antrean / Kode</th>
-                  <th className="py-2">Pelanggan / Mitra</th>
-                  <th className="py-2">Sepatu & Layanan</th>
-                  <th className="py-2">Status</th>
+                  <th className="py-2">Teknisi</th>
+                  <th className="py-2 text-right">Tahap Selesai</th>
+                  <th className="py-2 text-right">QC Approve</th>
+                  <th className="py-2 text-right">Rework</th>
+                  <th className="py-2 text-right">Total Upah</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {periodShoes.map((s) => (
-                  <tr key={s.id}>
-                    <td className="font-mono py-2 font-bold">
-                      {s.queueCode ? `${s.queueCode} • ` : ''}
-                      {s.shoeCode}
-                    </td>
-                    <td className="py-2">{s.partnerName ? `Mitra: ${s.partnerName}` : s.customerName}</td>
+                {state.technicians.map((t) => {
+                  const earns = periodEarnings.filter((e) => e.technicianId === t.id);
+                  const qcs = periodQc.filter((q) => q.technicianId === t.id);
+                  return (
+                    <tr key={t.id}>
+                      <td className="py-2 font-bold">{t.name}</td>
+                      <td className="font-mono py-2 text-right">{earns.length}</td>
+                      <td className="font-mono py-2 text-right">{qcs.filter((q) => q.result === 'APPROVED').length}</td>
+                      <td className="font-mono py-2 text-right">{qcs.filter((q) => q.result === 'REJECTED').length}</td>
+                      <td className="font-mono py-2 text-right font-bold">
+                        {formatRupiah(earns.reduce((a, e) => a + e.amountRp, 0))}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        );
+
+      case 'TECHNICIAN_EARNINGS':
+        return (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[520px] border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
+                  <th className="py-2">Tanggal</th>
+                  <th className="py-2">Teknisi</th>
+                  <th className="py-2">Sepatu & Tahap</th>
+                  <th className="py-2 text-right">Nominal</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {periodEarnings.map((e) => (
+                  <tr key={e.id}>
+                    <td className="py-2">{formatDate(e.earnedAtMillis)}</td>
+                    <td className="py-2">{e.technicianName}</td>
                     <td className="py-2">
-                      {s.brand} {s.model} • {s.serviceName}
+                      {e.shoeCode} • {e.stageName}
                     </td>
-                    <td className="py-2">{s.queueStatus === 'HOLD' ? 'HOLD' : s.status}</td>
+                    <td className="font-mono py-2 text-right font-bold">{formatRupiah(e.amountRp)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -134,172 +198,122 @@ export const ReportsScreen: React.FC = () => {
           </div>
         );
 
-      case 'TECHNICIAN_PRODUCTIVITY':
-        return (
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                <th className="py-2">Teknisi</th>
-                <th className="py-2 text-right">Tahap Selesai</th>
-                <th className="py-2 text-right">QC Approve</th>
-                <th className="py-2 text-right">Rework</th>
-                <th className="py-2 text-right">Total Upah</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {state.technicians.map((t) => {
-                const earns = periodEarnings.filter((e) => e.technicianId === t.id);
-                const qcs = periodQc.filter((q) => q.technicianId === t.id);
-                return (
-                  <tr key={t.id}>
-                    <td className="py-2 font-bold">{t.name}</td>
-                    <td className="font-mono py-2 text-right">{earns.length}</td>
-                    <td className="font-mono py-2 text-right">{qcs.filter((q) => q.result === 'APPROVED').length}</td>
-                    <td className="font-mono py-2 text-right">{qcs.filter((q) => q.result === 'REJECTED').length}</td>
-                    <td className="font-mono py-2 text-right font-bold">
-                      {formatRupiah(earns.reduce((a, e) => a + e.amountRp, 0))}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        );
-
-      case 'TECHNICIAN_EARNINGS':
-        return (
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                <th className="py-2">Tanggal</th>
-                <th className="py-2">Teknisi</th>
-                <th className="py-2">Sepatu & Tahap</th>
-                <th className="py-2 text-right">Nominal</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {periodEarnings.map((e) => (
-                <tr key={e.id}>
-                  <td className="py-2">{formatDate(e.earnedAtMillis)}</td>
-                  <td className="py-2">{e.technicianName}</td>
-                  <td className="py-2">
-                    {e.shoeCode} • {e.stageName}
-                  </td>
-                  <td className="font-mono py-2 text-right font-bold">{formatRupiah(e.amountRp)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        );
-
       case 'MONTHLY_PAYROLL':
         return (
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                <th className="py-2">Teknisi</th>
-                <th className="py-2 text-right">Gross</th>
-                <th className="py-2 text-right">Adjustment</th>
-                <th className="py-2 text-right">Dibayar</th>
-                <th className="py-2 text-right">Sisa</th>
-                <th className="py-2 text-center">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {periodPayrolls.map((p) => (
-                <tr key={p.id}>
-                  <td className="py-2 font-bold">{p.technicianName}</td>
-                  <td className="font-mono py-2 text-right">{formatRupiah(p.grossEarningsRp)}</td>
-                  <td className="font-mono py-2 text-right">{formatRupiah(p.adjustmentTotalRp)}</td>
-                  <td className="font-mono py-2 text-right">{formatRupiah(p.totalPaidRp)}</td>
-                  <td className="font-mono py-2 text-right font-bold">{formatRupiah(p.outstandingRp)}</td>
-                  <td className="py-2 text-center">{p.status}</td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[540px] border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
+                  <th className="py-2">Teknisi</th>
+                  <th className="py-2 text-right">Gross</th>
+                  <th className="py-2 text-right">Adjustment</th>
+                  <th className="py-2 text-right">Dibayar</th>
+                  <th className="py-2 text-right">Sisa</th>
+                  <th className="py-2 text-center">Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {periodPayrolls.map((p) => (
+                  <tr key={p.id}>
+                    <td className="py-2 font-bold">{p.technicianName}</td>
+                    <td className="font-mono py-2 text-right">{formatRupiah(p.grossEarningsRp)}</td>
+                    <td className="font-mono py-2 text-right">{formatRupiah(p.adjustmentTotalRp)}</td>
+                    <td className="font-mono py-2 text-right">{formatRupiah(p.totalPaidRp)}</td>
+                    <td className="font-mono py-2 text-right font-bold">{formatRupiah(p.outstandingRp)}</td>
+                    <td className="py-2 text-center">{p.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         );
 
       case 'QC_REPORT':
         return (
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                <th className="py-2">Waktu</th>
-                <th className="py-2">Sepatu & Tahap</th>
-                <th className="py-2">Teknisi</th>
-                <th className="py-2">Keputusan</th>
-                <th className="py-2">Catatan</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {periodQc.map((q) => (
-                <tr key={q.id}>
-                  <td className="py-2">{formatDateTime(q.createdAt)}</td>
-                  <td className="py-2">
-                    {q.shoeCode} • {q.stageName}
-                  </td>
-                  <td className="py-2">{q.technicianName}</td>
-                  <td className="py-2 font-bold">{q.result}</td>
-                  <td className="py-2">{q.rejectionReason || q.notes || '-'}</td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[540px] border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
+                  <th className="py-2">Waktu</th>
+                  <th className="py-2">Sepatu & Tahap</th>
+                  <th className="py-2">Teknisi</th>
+                  <th className="py-2">Keputusan</th>
+                  <th className="py-2">Catatan</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {periodQc.map((q) => (
+                  <tr key={q.id}>
+                    <td className="py-2">{formatDateTime(q.createdAt)}</td>
+                    <td className="py-2">
+                      {q.shoeCode} • {q.stageName}
+                    </td>
+                    <td className="py-2">{q.technicianName}</td>
+                    <td className="py-2 font-bold">{q.result}</td>
+                    <td className="py-2">{q.rejectionReason || q.notes || '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         );
 
       case 'ORDER_HISTORY':
         return (
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                <th className="py-2">Order</th>
-                <th className="py-2">Tipe & Pelanggan</th>
-                <th className="py-2 text-right">Total Tagihan</th>
-                <th className="py-2 text-right">Dibayar</th>
-                <th className="py-2 text-center">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {periodOrders.map((o) => (
-                <tr key={o.id}>
-                  <td className="font-mono py-2 font-bold">{o.orderNumber}</td>
-                  <td className="py-2">
-                    {o.entityType === 'PARTNER' ? `Mitra: ${o.partnerName || o.customerName}` : `Retail: ${o.customerName}`}
-                  </td>
-                  <td className="font-mono py-2 text-right">{formatRupiah(o.totalBillRp)}</td>
-                  <td className="font-mono py-2 text-right">{formatRupiah(o.amountPaidRp)}</td>
-                  <td className="py-2 text-center">{o.status}</td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[520px] border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
+                  <th className="py-2">Order</th>
+                  <th className="py-2">Tipe & Pelanggan</th>
+                  <th className="py-2 text-right">Total Tagihan</th>
+                  <th className="py-2 text-right">Dibayar</th>
+                  <th className="py-2 text-center">Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {periodOrders.map((o) => (
+                  <tr key={o.id}>
+                    <td className="font-mono py-2 font-bold">{o.orderNumber}</td>
+                    <td className="py-2">
+                      {o.entityType === 'PARTNER' ? `Mitra: ${o.partnerName || o.customerName}` : `Retail: ${o.customerName}`}
+                    </td>
+                    <td className="font-mono py-2 text-right">{formatRupiah(o.totalBillRp)}</td>
+                    <td className="font-mono py-2 text-right">{formatRupiah(o.amountPaidRp)}</td>
+                    <td className="py-2 text-center">{o.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         );
 
       case 'ARCHIVE_REPORT':
         return (
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                <th className="py-2">Periode</th>
-                <th className="py-2 text-right">Order</th>
-                <th className="py-2 text-right">Sepatu</th>
-                <th className="py-2">Hash Integritas</th>
-                <th className="py-2 text-center">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {state.archiveBatches.map((b) => (
-                <tr key={b.id}>
-                  <td className="py-2 font-bold">{b.periodLabel}</td>
-                  <td className="font-mono py-2 text-right">{b.orderCount}</td>
-                  <td className="font-mono py-2 text-right">{b.shoeCount}</td>
-                  <td className="font-mono py-2">{b.integrityHash}</td>
-                  <td className="py-2 text-center">{b.status}</td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[520px] border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
+                  <th className="py-2">Periode</th>
+                  <th className="py-2 text-right">Order</th>
+                  <th className="py-2 text-right">Sepatu</th>
+                  <th className="py-2">Hash Integritas</th>
+                  <th className="py-2 text-center">Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {state.archiveBatches.map((b) => (
+                  <tr key={b.id}>
+                    <td className="py-2 font-bold">{b.periodLabel}</td>
+                    <td className="font-mono py-2 text-right">{b.orderCount}</td>
+                    <td className="font-mono py-2 text-right">{b.shoeCount}</td>
+                    <td className="font-mono py-2">{b.integrityHash}</td>
+                    <td className="py-2 text-center">{b.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         );
     }
   };
@@ -488,57 +502,61 @@ export const ReportsScreen: React.FC = () => {
                 <h3 className="mb-1.5 font-extrabold text-red-700">
                   Sepatu Kritis / Overdue ({activePeriodicReport.overdueShoes.length})
                 </h3>
-                <table className="w-full border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-300 text-left text-[11px] text-slate-500">
-                      <th className="py-1.5">Antrean</th>
-                      <th className="py-1.5">Pelanggan / Mitra</th>
-                      <th className="py-1.5">Layanan</th>
-                      <th className="py-1.5">Status Waktu</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {activePeriodicReport.overdueShoes.map((item) => (
-                      <tr key={item.shoeCode}>
-                        <td className="font-mono py-1.5 font-bold">{item.queueCode}</td>
-                        <td className="py-1.5">{item.customerName}</td>
-                        <td className="py-1.5">{item.serviceName}</td>
-                        <td className="py-1.5 font-bold text-red-700">{item.countdownLabel}</td>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[460px] border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-300 text-left text-[11px] text-slate-500">
+                        <th className="py-1.5">Antrean</th>
+                        <th className="py-1.5">Pelanggan / Mitra</th>
+                        <th className="py-1.5">Layanan</th>
+                        <th className="py-1.5">Status Waktu</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {activePeriodicReport.overdueShoes.map((item) => (
+                        <tr key={item.shoeCode}>
+                          <td className="font-mono py-1.5 font-bold">{item.queueCode}</td>
+                          <td className="py-1.5">{item.customerName}</td>
+                          <td className="py-1.5">{item.serviceName}</td>
+                          <td className="py-1.5 font-bold text-red-700">{item.countdownLabel}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 
             <div>
               <h3 className="mb-1.5 font-extrabold">Performa Teknisi Periode</h3>
-              <table className="w-full border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-300 text-left text-[11px] text-slate-500">
-                    <th className="py-1.5">Teknisi</th>
-                    <th className="py-1.5 text-right">Tahap</th>
-                    <th className="py-1.5 text-right">QC Pass</th>
-                    <th className="py-1.5 text-right">SLA On-Time</th>
-                    <th className="py-1.5 text-right">Upah</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {activePeriodicReport.technicianRows.map((t) => (
-                    <tr key={t.technicianId}>
-                      <td className="py-1.5 font-bold">{t.technicianName}</td>
-                      <td className="font-mono py-1.5 text-right">{t.completedStages}</td>
-                      <td className="font-mono py-1.5 text-right">
-                        {t.qcPassRatePct !== null ? `${t.qcPassRatePct.toFixed(1)}%` : '-'}
-                      </td>
-                      <td className="font-mono py-1.5 text-right">
-                        {t.slaRatePct !== null ? `${t.slaRatePct.toFixed(1)}%` : '-'}
-                      </td>
-                      <td className="font-mono py-1.5 text-right font-bold">{formatRupiah(t.earningsRp)}</td>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[460px] border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-300 text-left text-[11px] text-slate-500">
+                      <th className="py-1.5">Teknisi</th>
+                      <th className="py-1.5 text-right">Tahap</th>
+                      <th className="py-1.5 text-right">QC Pass</th>
+                      <th className="py-1.5 text-right">SLA On-Time</th>
+                      <th className="py-1.5 text-right">Upah</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {activePeriodicReport.technicianRows.map((t) => (
+                      <tr key={t.technicianId}>
+                        <td className="py-1.5 font-bold">{t.technicianName}</td>
+                        <td className="font-mono py-1.5 text-right">{t.completedStages}</td>
+                        <td className="font-mono py-1.5 text-right">
+                          {t.qcPassRatePct !== null ? `${t.qcPassRatePct.toFixed(1)}%` : '-'}
+                        </td>
+                        <td className="font-mono py-1.5 text-right">
+                          {t.slaRatePct !== null ? `${t.slaRatePct.toFixed(1)}%` : '-'}
+                        </td>
+                        <td className="font-mono py-1.5 text-right font-bold">{formatRupiah(t.earningsRp)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

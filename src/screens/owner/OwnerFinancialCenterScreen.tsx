@@ -1030,7 +1030,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
       {activeTab === 'OPEX' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="grid flex-1 grid-cols-3 gap-3">
+            <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-3">
               <KpiMetricCard title="OPEX Disetujui" value={formatRupiah(cur.totalOpexRp)} accent="success" />
               <KpiMetricCard title="OPEX Draft" value={formatRupiah(cur.draftOpexRp)} accent="warning" />
               <KpiMetricCard title="OPEX Ditolak" value={formatRupiah(cur.rejectedOpexRp)} accent="error" />
@@ -1759,7 +1759,7 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-4 gap-3 rounded-xl bg-slate-50 p-3">
+            <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3 sm:grid-cols-4">
               <div>
                 <div className="text-[10px] text-slate-500">Pendapatan Diakui</div>
                 <div className="font-mono-num font-extrabold">{formatRupiah(cur.recognizedRevenueRp)}</div>
@@ -1783,73 +1783,77 @@ export const OwnerFinancialCenterScreen: React.FC = () => {
               <p className="leading-relaxed text-slate-700">{ownerAnalytics.narrative.executiveSummary}</p>
             </div>
 
-            <table className="w-full border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-300 bg-slate-100 text-left">
-                  <th className="p-2">Pos Laporan Laba Rugi</th>
-                  <th className="p-2 text-right">Periode Aktif</th>
-                  <th className="p-2 text-right">Periode Sebelumnya</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                <tr>
-                  <td className="p-2">Pendapatan Diakui</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(cur.recognizedRevenueRp)}</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(prev.recognizedRevenueRp)}</td>
-                </tr>
-                <tr>
-                  <td className="p-2">Biaya Bahan + Upah Teknisi QC</td>
-                  <td className="font-mono-num p-2 text-right">-{formatRupiah(cur.totalDirectCostsRp)}</td>
-                  <td className="font-mono-num p-2 text-right">-{formatRupiah(prev.totalDirectCostsRp)}</td>
-                </tr>
-                <tr className="font-bold">
-                  <td className="p-2">Contribution Profit</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(cur.contributionProfitRp)}</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(prev.contributionProfitRp)}</td>
-                </tr>
-                <tr>
-                  <td className="p-2">Total OPEX Approved</td>
-                  <td className="font-mono-num p-2 text-right">-{formatRupiah(cur.totalOpexRp)}</td>
-                  <td className="font-mono-num p-2 text-right">-{formatRupiah(prev.totalOpexRp)}</td>
-                </tr>
-                <tr className="font-bold">
-                  <td className="p-2">Operating Profit (EBIT)</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(cur.operatingProfitRp)}</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(prev.operatingProfitRp)}</td>
-                </tr>
-                <tr className="bg-slate-900 font-extrabold text-amber-300">
-                  <td className="p-2">Laba Bersih (Net Profit)</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(cur.netProfitRp)}</td>
-                  <td className="font-mono-num p-2 text-right">{formatRupiah(prev.netProfitRp)}</td>
-                </tr>
-              </tbody>
-            </table>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[460px] border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-300 bg-slate-100 text-left">
+                    <th className="p-2">Pos Laporan Laba Rugi</th>
+                    <th className="p-2 text-right">Periode Aktif</th>
+                    <th className="p-2 text-right">Periode Sebelumnya</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  <tr>
+                    <td className="p-2">Pendapatan Diakui</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(cur.recognizedRevenueRp)}</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(prev.recognizedRevenueRp)}</td>
+                  </tr>
+                  <tr>
+                    <td className="p-2">Biaya Bahan + Upah Teknisi QC</td>
+                    <td className="font-mono-num p-2 text-right">-{formatRupiah(cur.totalDirectCostsRp)}</td>
+                    <td className="font-mono-num p-2 text-right">-{formatRupiah(prev.totalDirectCostsRp)}</td>
+                  </tr>
+                  <tr className="font-bold">
+                    <td className="p-2">Contribution Profit</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(cur.contributionProfitRp)}</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(prev.contributionProfitRp)}</td>
+                  </tr>
+                  <tr>
+                    <td className="p-2">Total OPEX Approved</td>
+                    <td className="font-mono-num p-2 text-right">-{formatRupiah(cur.totalOpexRp)}</td>
+                    <td className="font-mono-num p-2 text-right">-{formatRupiah(prev.totalOpexRp)}</td>
+                  </tr>
+                  <tr className="font-bold">
+                    <td className="p-2">Operating Profit (EBIT)</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(cur.operatingProfitRp)}</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(prev.operatingProfitRp)}</td>
+                  </tr>
+                  <tr className="bg-slate-900 font-extrabold text-amber-300">
+                    <td className="p-2">Laba Bersih (Net Profit)</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(cur.netProfitRp)}</td>
+                    <td className="font-mono-num p-2 text-right">{formatRupiah(prev.netProfitRp)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
 
             {ownerAnalytics.serviceProfitability.length > 0 && (
               <div>
                 <h2 className="mb-1.5 font-extrabold">Profitabilitas per Layanan</h2>
-                <table className="w-full border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-300 bg-slate-100 text-left">
-                      <th className="p-2">Layanan</th>
-                      <th className="p-2 text-right">Pasang</th>
-                      <th className="p-2 text-right">Revenue</th>
-                      <th className="p-2 text-right">Kontribusi</th>
-                      <th className="p-2 text-right">Margin</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {ownerAnalytics.serviceProfitability.map((s) => (
-                      <tr key={s.serviceName}>
-                        <td className="p-2">{s.serviceName}</td>
-                        <td className="font-mono-num p-2 text-right">{s.completedPairs}</td>
-                        <td className="font-mono-num p-2 text-right">{formatRupiah(s.revenueRp)}</td>
-                        <td className="font-mono-num p-2 text-right">{formatRupiah(s.contributionProfitRp)}</td>
-                        <td className="font-mono-num p-2 text-right">{formatPercentOrNa(s.contributionMarginPct)}</td>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[460px] border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-300 bg-slate-100 text-left">
+                        <th className="p-2">Layanan</th>
+                        <th className="p-2 text-right">Pasang</th>
+                        <th className="p-2 text-right">Revenue</th>
+                        <th className="p-2 text-right">Kontribusi</th>
+                        <th className="p-2 text-right">Margin</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {ownerAnalytics.serviceProfitability.map((s) => (
+                        <tr key={s.serviceName}>
+                          <td className="p-2">{s.serviceName}</td>
+                          <td className="font-mono-num p-2 text-right">{s.completedPairs}</td>
+                          <td className="font-mono-num p-2 text-right">{formatRupiah(s.revenueRp)}</td>
+                          <td className="font-mono-num p-2 text-right">{formatRupiah(s.contributionProfitRp)}</td>
+                          <td className="font-mono-num p-2 text-right">{formatPercentOrNa(s.contributionMarginPct)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
           </div>

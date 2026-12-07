@@ -1,12 +1,15 @@
 package com.reshoes.technician;
 
 import android.Manifest;
+import android.accounts.AccountManager;
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -51,10 +54,13 @@ import java.util.UUID;
 
 public class MainActivity extends AppCompatActivity {
     private static final String ASSET_HOST = "appassets.androidplatform.net";
+    private static final String PREFS_GOOGLE_AUTH = "reshoes_google_auth";
+    private static final String KEY_CONNECTED_GMAIL = "connected_gmail";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
+    private ActivityResultLauncher<Intent> googleAccountPickerLauncher;
     private ActivityResultLauncher<String[]> permissionLauncher;
 
     private final Object thermalLock = new Object();
@@ -462,6 +468,81 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void emitAndroidGoogleAuthResult(JSONObject payload) {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        final String jsonLiteral = JSONObject.quote(payload.toString());
+        runOnUiThread(() -> {
+            if (webView == null || isFinishing() || isDestroyed()) return;
+            webView.evaluateJavascript(
+                "if (typeof window.__RESHOES_ON_ANDROID_GOOGLE_AUTH__ === 'function') { window.__RESHOES_ON_ANDROID_GOOGLE_AUTH__(JSON.parse(" + jsonLiteral + ")); }",
+                null
+            );
+        });
+    }
+
+    private class AndroidGoogleAuthBridge {
+        @JavascriptInterface
+        public boolean isSupported() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public String getConnectedAccount() {
+            JSONObject out = new JSONObject();
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS_GOOGLE_AUTH, Context.MODE_PRIVATE);
+                String savedEmail = prefs.getString(KEY_CONNECTED_GMAIL, "");
+                boolean hasEmail = savedEmail != null && !savedEmail.trim().isEmpty();
+                out.put("connected", hasEmail);
+                out.put("email", hasEmail ? savedEmail.trim().toLowerCase(Locale.ROOT) : "");
+                out.put("accountType", "com.google");
+                out.put("packageName", getPackageName());
+            } catch (Exception ignored) {
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public void choosePhoneGoogleAccount() {
+            runOnUiThread(() -> {
+                try {
+                    if (googleAccountPickerLauncher == null) {
+                        JSONObject err = new JSONObject();
+                        err.put("ok", false);
+                        err.put("error", "Pemilih akun Gmail Android belum siap.");
+                        emitAndroidGoogleAuthResult(err);
+                        return;
+                    }
+                    Intent intent = AccountManager.newChooseAccountIntent(
+                        null,
+                        null,
+                        new String[]{"com.google"},
+                        "Pilih akun Gmail di HP untuk masuk ke ReShoes Banjarbaru",
+                        null,
+                        null,
+                        null
+                    );
+                    googleAccountPickerLauncher.launch(intent);
+                } catch (Exception e) {
+                    try {
+                        JSONObject err = new JSONObject();
+                        err.put("ok", false);
+                        err.put("error", e.getMessage() != null ? e.getMessage() : "Gagal membuka akun Gmail di HP.");
+                        emitAndroidGoogleAuthResult(err);
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String disconnectAccount() {
+            SharedPreferences prefs = getSharedPreferences(PREFS_GOOGLE_AUTH, Context.MODE_PRIVATE);
+            prefs.edit().remove(KEY_CONNECTED_GMAIL).apply();
+            return "{\"ok\":true}";
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -485,6 +566,44 @@ public class MainActivity extends AppCompatActivity {
             }
         );
 
+        googleAccountPickerLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                JSONObject out = new JSONObject();
+                try {
+                    if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                        String email = result.getData().getStringExtra(AccountManager.KEY_ACCOUNT_NAME);
+                        String accountType = result.getData().getStringExtra(AccountManager.KEY_ACCOUNT_TYPE);
+                        String cleanEmail = email != null ? email.trim().toLowerCase(Locale.ROOT) : "";
+                        if (!cleanEmail.isEmpty()) {
+                            getSharedPreferences(PREFS_GOOGLE_AUTH, Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(KEY_CONNECTED_GMAIL, cleanEmail)
+                                .apply();
+                            out.put("ok", true);
+                            out.put("email", cleanEmail);
+                            out.put("accountType", accountType != null ? accountType : "com.google");
+                            out.put("packageName", getPackageName());
+                        } else {
+                            out.put("ok", false);
+                            out.put("error", "Akun Gmail tidak ditemukan di perangkat.");
+                        }
+                    } else {
+                        out.put("ok", false);
+                        out.put("cancelled", true);
+                        out.put("error", "Pemilihan akun Gmail di HP dibatalkan.");
+                    }
+                } catch (Exception e) {
+                    try {
+                        out.put("ok", false);
+                        out.put("error", e.getMessage() != null ? e.getMessage() : "Gagal membaca akun Gmail HP.");
+                    } catch (Exception ignored) {
+                    }
+                }
+                emitAndroidGoogleAuthResult(out);
+            }
+        );
+
         webView = new WebView(this);
         setContentView(webView);
 
@@ -496,6 +615,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
         final String defaultServerUrl = getString(R.string.default_server_url);
+        webView.addJavascriptInterface(new AndroidGoogleAuthBridge(), "__RESHOES_GOOGLE_AUTH_BRIDGE__");
         webView.addJavascriptInterface(new AndroidThermalBridge(), "__RESHOES_THERMAL_BRIDGE__");
         webView.addJavascriptInterface(new AndroidPrintBridge(), "__RESHOES_PRINT_BRIDGE__");
         webView.addJavascriptInterface(new AndroidNetworkBridge(defaultServerUrl), "__RESHOES_NET_BRIDGE__");

@@ -899,38 +899,40 @@ export const FinanceScreen: React.FC = () => {
                 <div className="font-mono text-sm font-bold">{slipPayroll.stageCount} tahap</div>
               </div>
             </div>
-            <table className="w-full border-collapse">
-              <thead>
-                <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
-                  <th className="py-2">Komponen</th>
-                  <th className="py-2 text-right">Jumlah</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                <tr>
-                  <td className="py-2">Total Upah Tahap Produksi</td>
-                  <td className="font-mono py-2 text-right font-semibold">{formatRupiah(slipPayroll.grossEarningsRp)}</td>
-                </tr>
-                <tr>
-                  <td className="py-2">Penyesuaian (Bonus / Potongan)</td>
-                  <td className="font-mono py-2 text-right font-semibold">{formatRupiah(slipPayroll.adjustmentTotalRp)}</td>
-                </tr>
-                <tr className="font-bold">
-                  <td className="py-2">Total Net Payroll</td>
-                  <td className="font-mono py-2 text-right">
-                    {formatRupiah(Math.max(0, slipPayroll.grossEarningsRp + slipPayroll.adjustmentTotalRp))}
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-2">Sudah Dibayarkan</td>
-                  <td className="font-mono py-2 text-right text-emerald-700">{formatRupiah(slipPayroll.totalPaidRp)}</td>
-                </tr>
-                <tr className="font-extrabold">
-                  <td className="py-2">Sisa Saldo (Outstanding)</td>
-                  <td className="font-mono py-2 text-right text-amber-700">{formatRupiah(slipPayroll.outstandingRp)}</td>
-                </tr>
-              </tbody>
-            </table>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-300 text-left text-[11px] uppercase text-slate-500">
+                    <th className="py-2">Komponen</th>
+                    <th className="py-2 text-right">Jumlah</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  <tr>
+                    <td className="py-2">Total Upah Tahap Produksi</td>
+                    <td className="font-mono py-2 text-right font-semibold">{formatRupiah(slipPayroll.grossEarningsRp)}</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2">Penyesuaian (Bonus / Potongan)</td>
+                    <td className="font-mono py-2 text-right font-semibold">{formatRupiah(slipPayroll.adjustmentTotalRp)}</td>
+                  </tr>
+                  <tr className="font-bold">
+                    <td className="py-2">Total Net Payroll</td>
+                    <td className="font-mono py-2 text-right">
+                      {formatRupiah(Math.max(0, slipPayroll.grossEarningsRp + slipPayroll.adjustmentTotalRp))}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2">Sudah Dibayarkan</td>
+                    <td className="font-mono py-2 text-right text-emerald-700">{formatRupiah(slipPayroll.totalPaidRp)}</td>
+                  </tr>
+                  <tr className="font-extrabold">
+                    <td className="py-2">Sisa Saldo (Outstanding)</td>
+                    <td className="font-mono py-2 text-right text-amber-700">{formatRupiah(slipPayroll.outstandingRp)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </PrintableDocumentModal>

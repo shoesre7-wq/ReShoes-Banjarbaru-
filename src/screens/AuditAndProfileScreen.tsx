@@ -507,7 +507,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">{activeMember?.email}</p>
                 <p className="font-mono-num text-[11px] text-[var(--text-muted)]">
-                  Slot: {activeMember?.slotCode} • Login Email Undangan
+                  Slot: {activeMember?.slotCode} • Login Akun Gmail Terhubung
                 </p>
               </div>
             </div>

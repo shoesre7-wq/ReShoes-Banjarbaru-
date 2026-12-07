@@ -1,32 +1,66 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { AppShell } from './components/AppShell';
-import { ArchiveScreen } from './screens/ArchiveScreen';
-import { AuditAndProfileScreen } from './screens/AuditAndProfileScreen';
-import { AuthScreen } from './screens/AuthScreen';
-import { CustomersScreen } from './screens/CustomersScreen';
-import { DashboardScreen } from './screens/DashboardScreen';
-import { FinanceScreen } from './screens/FinanceScreen';
-import { InventoryScreen } from './screens/InventoryScreen';
-import { OrdersScreen } from './screens/OrdersScreen';
-import { OwnerFinancialCenterScreen } from './screens/owner/OwnerFinancialCenterScreen';
-import { PartnersScreen } from './screens/PartnersScreen';
-import { PayrollSummaryScreen } from './screens/PayrollSummaryScreen';
-import { PosPrinterWhatsAppScreen } from './screens/PosPrinterWhatsAppScreen';
-import { ProductionControlCenterScreen } from './screens/ProductionControlCenterScreen';
-import { ProductionQueueScreen } from './screens/ProductionQueueScreen';
-import { QualityControlScreen } from './screens/QualityControlScreen';
-import { ReportsScreen } from './screens/ReportsScreen';
-import { ServicesAndCatalogScreen } from './screens/ServicesAndCatalogScreen';
-import { TasksScreen } from './screens/TasksScreen';
-import { TechniciansScreen } from './screens/TechniciansScreen';
-import { WaitingListScreen } from './screens/WaitingListScreen';
 import { ReShoesProvider, useReShoes } from './store/ReShoesContext';
+
+const ArchiveScreen = lazy(() => import('./screens/ArchiveScreen').then((m) => ({ default: m.ArchiveScreen })));
+const AuditAndProfileScreen = lazy(() =>
+  import('./screens/AuditAndProfileScreen').then((m) => ({ default: m.AuditAndProfileScreen }))
+);
+const AuthScreen = lazy(() => import('./screens/AuthScreen').then((m) => ({ default: m.AuthScreen })));
+const CustomersScreen = lazy(() => import('./screens/CustomersScreen').then((m) => ({ default: m.CustomersScreen })));
+const DashboardScreen = lazy(() => import('./screens/DashboardScreen').then((m) => ({ default: m.DashboardScreen })));
+const FinanceScreen = lazy(() => import('./screens/FinanceScreen').then((m) => ({ default: m.FinanceScreen })));
+const InventoryScreen = lazy(() => import('./screens/InventoryScreen').then((m) => ({ default: m.InventoryScreen })));
+const OrdersScreen = lazy(() => import('./screens/OrdersScreen').then((m) => ({ default: m.OrdersScreen })));
+const OwnerFinancialCenterScreen = lazy(() =>
+  import('./screens/owner/OwnerFinancialCenterScreen').then((m) => ({ default: m.OwnerFinancialCenterScreen }))
+);
+const PartnersScreen = lazy(() => import('./screens/PartnersScreen').then((m) => ({ default: m.PartnersScreen })));
+const PayrollSummaryScreen = lazy(() =>
+  import('./screens/PayrollSummaryScreen').then((m) => ({ default: m.PayrollSummaryScreen }))
+);
+const PosPrinterWhatsAppScreen = lazy(() =>
+  import('./screens/PosPrinterWhatsAppScreen').then((m) => ({ default: m.PosPrinterWhatsAppScreen }))
+);
+const ProductionControlCenterScreen = lazy(() =>
+  import('./screens/ProductionControlCenterScreen').then((m) => ({ default: m.ProductionControlCenterScreen }))
+);
+const ProductionQueueScreen = lazy(() =>
+  import('./screens/ProductionQueueScreen').then((m) => ({ default: m.ProductionQueueScreen }))
+);
+const QualityControlScreen = lazy(() =>
+  import('./screens/QualityControlScreen').then((m) => ({ default: m.QualityControlScreen }))
+);
+const ReportsScreen = lazy(() => import('./screens/ReportsScreen').then((m) => ({ default: m.ReportsScreen })));
+const ServicesAndCatalogScreen = lazy(() =>
+  import('./screens/ServicesAndCatalogScreen').then((m) => ({ default: m.ServicesAndCatalogScreen }))
+);
+const TasksScreen = lazy(() => import('./screens/TasksScreen').then((m) => ({ default: m.TasksScreen })));
+const TechniciansScreen = lazy(() =>
+  import('./screens/TechniciansScreen').then((m) => ({ default: m.TechniciansScreen }))
+);
+const WaitingListScreen = lazy(() =>
+  import('./screens/WaitingListScreen').then((m) => ({ default: m.WaitingListScreen }))
+);
+
+const ScreenLoader: React.FC = () => (
+  <div className="flex min-h-[240px] items-center justify-center p-6">
+    <div className="inline-flex items-center gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-4 py-2.5 text-xs font-semibold text-[var(--text-secondary)]">
+      <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--primary)] border-t-transparent" />
+      <span>Memuat modul...</span>
+    </div>
+  </div>
+);
 
 const ReShoesRouter: React.FC = () => {
   const { activeMember, currentScreen } = useReShoes();
 
   if (!activeMember) {
-    return <AuthScreen />;
+    return (
+      <Suspense fallback={<ScreenLoader />}>
+        <AuthScreen />
+      </Suspense>
+    );
   }
 
   const renderScreen = () => {
@@ -74,7 +108,11 @@ const ReShoesRouter: React.FC = () => {
     }
   };
 
-  return <AppShell>{renderScreen()}</AppShell>;
+  return (
+    <AppShell>
+      <Suspense fallback={<ScreenLoader />}>{renderScreen()}</Suspense>
+    </AppShell>
+  );
 };
 
 export default function App() {

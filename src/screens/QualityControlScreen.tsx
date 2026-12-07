@@ -108,7 +108,7 @@ export const QualityControlScreen: React.FC = () => {
                         onClick={() => setLightbox({ url: ph.imageDataUrl, caption: `${ph.photoType} • ${ph.shoeCode}` })}
                         className="relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                       >
-                        <img src={ph.imageDataUrl} alt={ph.photoType} className="h-full w-full object-cover" />
+                        <img src={ph.imageDataUrl} alt={ph.photoType} loading="lazy" className="h-full w-full object-cover" />
                         <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1 text-[9px] font-bold text-white">
                           {ph.photoType}
                         </span>

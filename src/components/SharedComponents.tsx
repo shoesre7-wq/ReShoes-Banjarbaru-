@@ -22,7 +22,7 @@ export const ReShoesCard: React.FC<{
   onClick?: () => void;
 }> = ({ children, className = '', onClick }) => {
   const base =
-    'bento-glass rounded-xl sm:rounded-2xl p-3 sm:p-4 transition-all shadow-[0_6px_24px_rgba(3,9,18,0.18)]';
+    'bento-glass rounded-xl p-3 sm:rounded-2xl sm:p-4 transition-colors shadow-[0_2px_10px_rgba(3,24,39,0.06)] dark:shadow-[0_4px_16px_rgba(0,0,0,0.22)]';
   if (onClick) {
     return (
       <div
@@ -35,7 +35,7 @@ export const ReShoesCard: React.FC<{
             onClick();
           }
         }}
-        className={`${base} cursor-pointer hover:border-[var(--border-strong)] ${className}`}
+        className={`${base} cursor-pointer hover:border-[var(--border-strong)] active:scale-[0.995] ${className}`}
       >
         {children}
       </div>
@@ -450,14 +450,14 @@ export const ModalDialog: React.FC<{
 }> = ({ open, onClose, title, subtitle, maxWidthClass = 'max-w-xl', children }) => {
   if (!open) return null;
   return (
-    <div className="no-print fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-1.5 backdrop-blur-xs sm:items-center sm:p-4">
+    <div className="no-print fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-1.5 sm:items-center sm:p-4">
       <div
-        className={`flex max-h-[92dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl`}
+        className={`flex max-h-[92dvh] w-full max-w-[calc(100vw-0.75rem)] ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-xl`}
       >
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border-default)] px-3.5 py-2.5 sm:px-5 sm:py-3.5">
           <div className="min-w-0">
             <h3 className="truncate text-sm font-bold text-[var(--text-primary)] sm:text-base">{title}</h3>
-            {subtitle && <p className="mt-0.5 text-[11px] text-[var(--text-secondary)] sm:text-xs">{subtitle}</p>}
+            {subtitle && <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-secondary)] sm:text-xs">{subtitle}</p>}
           </div>
           <button
             type="button"
@@ -698,7 +698,7 @@ export const LiveDeadlineBadge: React.FC<{
 
   useEffect(() => {
     if (isCompleted) return;
-    const timer = setInterval(() => setNowMillis(Date.now()), 15_000);
+    const timer = setInterval(() => setNowMillis(Date.now()), 60_000);
     return () => clearInterval(timer);
   }, [isCompleted]);
 

@@ -78,6 +78,13 @@ import {
   computeIntegrityHash,
   generateId,
 } from '../utils/formatters';
+import {
+  ConnectedGmailState,
+  connectPhoneGmailAccount,
+  disconnectPhoneGmailAccount,
+  getCurrentGmailLoginProof,
+  subscribeGmailAuthState,
+} from '../services/gmailAuth';
 
 export type AiNarrativeState =
   | { status: 'idle' }
@@ -400,6 +407,9 @@ interface ReShoesContextValue {
   setAppearanceMode: (mode: AppearanceMode) => void;
 
   setupInitialOwnerPin: (pin: string) => Promise<ActionResult>;
+  connectedGmail: ConnectedGmailState;
+  connectAndLoginWithGmail: (forcePickAccount?: boolean) => Promise<ActionResult>;
+  disconnectGmailAccount: () => Promise<void>;
   loginWithEmail: (email: string) => Promise<ActionResult>;
   switchToMember: (targetMemberId: string) => Promise<ActionResult>;
   returnToOwner: () => Promise<ActionResult>;
@@ -439,6 +449,7 @@ interface ReShoesContextValue {
   deleteMember: (memberId: string) => void;
 
   createOrderWithShoes: (params: {
+    idempotencyKey?: string;
     customerName: string;
     customerPhone?: string;
     notes?: string;
@@ -454,7 +465,15 @@ interface ReShoesContextValue {
       targetShoeIndex?: number | null;
       isPrimary?: boolean;
     }>;
-  }) => Promise<{ ok: boolean; order?: Order; shoes?: Shoe[]; error?: string }>;
+  }) => Promise<{
+    ok: boolean;
+    order?: Order;
+    shoes?: Shoe[];
+    deduplicated?: boolean;
+    verifiedAfterTimeout?: boolean;
+    isNetworkTimeout?: boolean;
+    error?: string;
+  }>;
   recordOrderPosPayment: (orderId: string, additionalPaidRp: number, method: string, notes?: string) => Promise<ActionResult>;
   reverseOrderPayment: (params: {
     orderId: string;
@@ -632,7 +651,21 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [isOwnerSession, setIsOwnerSession] = useState<boolean>(false);
   const [ownerMemberId, setOwnerMemberId] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [connectedGmail, setConnectedGmail] = useState<ConnectedGmailState>({
+    connected: false,
+    email: null,
+    displayName: null,
+    photoUrl: null,
+    source: null,
+    checking: true,
+  });
   const isStandaloneApp = useMemo(() => detectStandaloneShell(), []);
+
+  useEffect(() => {
+    return subscribeGmailAuthState((nextGmail) => {
+      setConnectedGmail(nextGmail);
+    });
+  }, []);
 
   const stateRef = useRef(state);
   useEffect(() => {
@@ -651,6 +684,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const lastLocalMutationAtRef = useRef<number>(0);
   const lastFocusSyncAtRef = useRef<number>(0);
+  const lastAppliedStateVersionRef = useRef<number>(0);
+  const lastSnapshotReceivedAtRef = useRef<number>(0);
+  const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
     const id = generateId('toast');
@@ -680,6 +716,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const clearSessionState = useCallback(() => {
     authTokenRef.current = null;
+    lastAppliedStateVersionRef.current = 0;
+    lastSnapshotReceivedAtRef.current = 0;
     setAuthToken(null);
     setIsOwnerSession(false);
     setOwnerMemberId(null);
@@ -688,50 +726,68 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setCurrentScreen('dashboard');
   }, []);
 
-  const applyServerSnapshot = useCallback((snapshot: Partial<PersistedState> & { serverTimestamp?: number }) => {
-    setState((prev) => ({
-      ...prev,
-      settings: snapshot.settings ?? prev.settings,
-      members: snapshot.members ?? prev.members,
-      invites: snapshot.invites ?? prev.invites,
-      technicians: snapshot.technicians ?? prev.technicians,
-      templates: snapshot.templates ?? prev.templates,
-      catalogItems: snapshot.catalogItems ?? prev.catalogItems,
-      inventoryItems: snapshot.inventoryItems ?? prev.inventoryItems,
-      inventoryMovements: snapshot.inventoryMovements ?? prev.inventoryMovements,
-      customers: snapshot.customers ?? prev.customers,
-      partners: snapshot.partners ?? prev.partners,
-      pairInventoryUsage: snapshot.pairInventoryUsage ?? prev.pairInventoryUsage,
-      paymentTransactions: snapshot.paymentTransactions ?? prev.paymentTransactions,
-      holdRequests: snapshot.holdRequests ?? prev.holdRequests,
-      reworkRecords: snapshot.reworkRecords ?? prev.reworkRecords,
-      googleSyncLogs: snapshot.googleSyncLogs ?? prev.googleSyncLogs,
-      orders: snapshot.orders ?? prev.orders,
-      shoes: snapshot.shoes ?? prev.shoes,
-      assignments: snapshot.assignments ?? prev.assignments,
-      workPhotos: snapshot.workPhotos ?? prev.workPhotos,
-      orderPhotos: snapshot.orderPhotos ?? prev.orderPhotos,
-      qcInspections: snapshot.qcInspections ?? prev.qcInspections,
-      earnings: snapshot.earnings ?? prev.earnings,
-      payrolls: snapshot.payrolls ?? prev.payrolls,
-      payrollPayments: snapshot.payrollPayments ?? prev.payrollPayments,
-      adjustments: snapshot.adjustments ?? prev.adjustments,
-      archiveBatches: snapshot.archiveBatches ?? prev.archiveBatches,
-      auditLogs: snapshot.auditLogs ?? prev.auditLogs,
-      operatingExpenses: snapshot.operatingExpenses ?? prev.operatingExpenses,
-      otherFinancialEntries: snapshot.otherFinancialEntries ?? prev.otherFinancialEntries,
-      ownerTarget: snapshot.ownerTarget ?? prev.ownerTarget,
-      financialSnapshots: snapshot.financialSnapshots ?? prev.financialSnapshots,
-      printerSettings: snapshot.printerSettings ?? prev.printerSettings,
-      whatsappTemplates: snapshot.whatsappTemplates ?? prev.whatsappTemplates,
-      whatsappLogs: snapshot.whatsappLogs ?? prev.whatsappLogs,
-      stageHistory: snapshot.stageHistory ?? prev.stageHistory,
-      notifications: snapshot.notifications ?? prev.notifications,
-      queueOverrides: snapshot.queueOverrides ?? prev.queueOverrides,
-      productionAuditLogs: snapshot.productionAuditLogs ?? prev.productionAuditLogs,
-    }));
-    setLastSyncedAt(snapshot.serverTimestamp ?? Date.now());
-  }, []);
+  const applyServerSnapshot = useCallback(
+    (
+      snapshot: Partial<PersistedState> & { serverTimestamp?: number; stateVersion?: number },
+      options?: { force?: boolean }
+    ) => {
+      if (
+        !options?.force &&
+        typeof snapshot.stateVersion === 'number' &&
+        snapshot.stateVersion > 0 &&
+        snapshot.stateVersion <= lastAppliedStateVersionRef.current
+      ) {
+        return;
+      }
+      if (typeof snapshot.stateVersion === 'number' && snapshot.stateVersion > lastAppliedStateVersionRef.current) {
+        lastAppliedStateVersionRef.current = snapshot.stateVersion;
+      }
+      lastSnapshotReceivedAtRef.current = Date.now();
+      setState((prev) => ({
+        ...prev,
+        settings: snapshot.settings ?? prev.settings,
+        members: snapshot.members ?? prev.members,
+        invites: snapshot.invites ?? prev.invites,
+        technicians: snapshot.technicians ?? prev.technicians,
+        templates: snapshot.templates ?? prev.templates,
+        catalogItems: snapshot.catalogItems ?? prev.catalogItems,
+        inventoryItems: snapshot.inventoryItems ?? prev.inventoryItems,
+        inventoryMovements: snapshot.inventoryMovements ?? prev.inventoryMovements,
+        customers: snapshot.customers ?? prev.customers,
+        partners: snapshot.partners ?? prev.partners,
+        pairInventoryUsage: snapshot.pairInventoryUsage ?? prev.pairInventoryUsage,
+        paymentTransactions: snapshot.paymentTransactions ?? prev.paymentTransactions,
+        holdRequests: snapshot.holdRequests ?? prev.holdRequests,
+        reworkRecords: snapshot.reworkRecords ?? prev.reworkRecords,
+        googleSyncLogs: snapshot.googleSyncLogs ?? prev.googleSyncLogs,
+        orders: snapshot.orders ?? prev.orders,
+        shoes: snapshot.shoes ?? prev.shoes,
+        assignments: snapshot.assignments ?? prev.assignments,
+        workPhotos: snapshot.workPhotos ?? prev.workPhotos,
+        orderPhotos: snapshot.orderPhotos ?? prev.orderPhotos,
+        qcInspections: snapshot.qcInspections ?? prev.qcInspections,
+        earnings: snapshot.earnings ?? prev.earnings,
+        payrolls: snapshot.payrolls ?? prev.payrolls,
+        payrollPayments: snapshot.payrollPayments ?? prev.payrollPayments,
+        adjustments: snapshot.adjustments ?? prev.adjustments,
+        archiveBatches: snapshot.archiveBatches ?? prev.archiveBatches,
+        auditLogs: snapshot.auditLogs ?? prev.auditLogs,
+        operatingExpenses: snapshot.operatingExpenses ?? prev.operatingExpenses,
+        otherFinancialEntries: snapshot.otherFinancialEntries ?? prev.otherFinancialEntries,
+        ownerTarget: snapshot.ownerTarget ?? prev.ownerTarget,
+        financialSnapshots: snapshot.financialSnapshots ?? prev.financialSnapshots,
+        printerSettings: snapshot.printerSettings ?? prev.printerSettings,
+        whatsappTemplates: snapshot.whatsappTemplates ?? prev.whatsappTemplates,
+        whatsappLogs: snapshot.whatsappLogs ?? prev.whatsappLogs,
+        stageHistory: snapshot.stageHistory ?? prev.stageHistory,
+        notifications: snapshot.notifications ?? prev.notifications,
+        queueOverrides: snapshot.queueOverrides ?? prev.queueOverrides,
+        productionAuditLogs: snapshot.productionAuditLogs ?? prev.productionAuditLogs,
+      }));
+      setLastSyncedAt(snapshot.serverTimestamp ?? Date.now());
+    },
+    []
+  );
 
   const fetchPublicAccounts = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -820,7 +876,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => clearTimeout(t);
   }, [fetchPublicAccounts, serverUrl]);
 
-  // Authenticated WebSocket subscription + reconnect + focus resync
+  // Authenticated WebSocket subscription + reconnect + throttled focus resync
   useEffect(() => {
     if (!authToken) {
       return;
@@ -829,6 +885,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let unmounted = false;
     let retryDelayMs = 1500;
+    let wsOpen = false;
+    let firstConnect = true;
 
     const connectWs = () => {
       if (unmounted) return;
@@ -840,11 +898,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setConnectionStatus('offline');
         return;
       }
-      const url = `${buildWsUrl()}?token=${encodeURIComponent(authToken)}`;
+      const hasFreshSnapshot = firstConnect && Date.now() - lastSnapshotReceivedAtRef.current < 5000;
+      firstConnect = false;
+      const url = `${buildWsUrl()}?token=${encodeURIComponent(authToken)}${hasFreshSnapshot ? '&skipInitialSnapshot=1' : ''}`;
 
       try {
         ws = new WebSocket(url);
         ws.onopen = () => {
+          wsOpen = true;
           retryDelayMs = 1500;
           setConnectionStatus('online');
         };
@@ -853,8 +914,17 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             const msg = JSON.parse(String(evt.data)) as {
               type?: string;
               event?: string;
-              snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+              timestamp?: number;
+              stateVersion?: number;
+              snapshot?: Partial<PersistedState> & { serverTimestamp?: number; stateVersion?: number };
             };
+            if (msg.type === 'ws:connected') {
+              if (typeof msg.stateVersion === 'number' && msg.stateVersion > lastAppliedStateVersionRef.current) {
+                lastAppliedStateVersionRef.current = msg.stateVersion;
+              }
+              setLastSyncedAt(msg.timestamp ?? Date.now());
+              return;
+            }
             if (msg.type === 'state:sync' && msg.snapshot) {
               applyServerSnapshot(msg.snapshot);
               const isRecentLocal = Date.now() - lastLocalMutationAtRef.current < 800;
@@ -878,6 +948,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         };
         ws.onclose = (ev) => {
+          wsOpen = false;
           if (unmounted) return;
           if (ev.code === 1008) {
             clearSessionState();
@@ -890,15 +961,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }, retryDelayMs);
         };
         ws.onerror = () => {
+          wsOpen = false;
           ws?.close();
         };
       } catch {
+        wsOpen = false;
         setConnectionStatus('offline');
       }
     };
 
     const initialTimer = setTimeout(() => {
-      void refreshFromServer(false);
+      if (Date.now() - lastSnapshotReceivedAtRef.current > 4000) {
+        void refreshFromServer(false);
+      }
       connectWs();
     }, 0);
 
@@ -912,8 +987,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setConnectionStatus('offline');
     };
     const handleFocus = () => {
-      if (Date.now() - lastFocusSyncAtRef.current > 4000) {
-        lastFocusSyncAtRef.current = Date.now();
+      const now = Date.now();
+      const staleSnapshot = now - lastSnapshotReceivedAtRef.current > 60_000;
+      if ((!wsOpen || staleSnapshot) && now - lastFocusSyncAtRef.current > 8000) {
+        lastFocusSyncAtRef.current = now;
         void refreshFromServer(false);
       }
     };
@@ -933,21 +1010,42 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [applyServerSnapshot, authToken, buildWsUrl, clearSessionState, isStandaloneApp, refreshFromServer, serverUrl, showToast]);
 
+  // Debounced warm-boot cache write without heavy base64 photos so UI thread never freezes
   useEffect(() => {
-    try {
-      const sanitizedForCache: PersistedState = {
-        ...state,
-        activeMemberId: null,
-        members: state.members.map((m) => {
-          const { pinCode: _omit, ...rest } = m;
-          void _omit;
-          return rest as WorkshopMember;
-        }),
+    const timer = setTimeout(() => {
+      const writeCache = () => {
+        try {
+          const sanitizedForCache: PersistedState = {
+            ...state,
+            activeMemberId: null,
+            workPhotos: [],
+            orderPhotos: [],
+            auditLogs: state.auditLogs.slice(0, 40),
+            productionAuditLogs: state.productionAuditLogs.slice(0, 40),
+            stageHistory: state.stageHistory.slice(0, 80),
+            notifications: state.notifications.slice(0, 80),
+            operatingExpenses: state.operatingExpenses.map((e) => ({ ...e, receiptImageDataUrl: null })),
+            members: state.members.map((m) => {
+              const { pinCode: _omit, ...rest } = m;
+              void _omit;
+              return rest as WorkshopMember;
+            }),
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedForCache));
+        } catch {
+          // Ignore quota errors
+        }
       };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedForCache));
-    } catch {
-      // Ignore quota errors
-    }
+      if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+        (window as unknown as { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback(
+          writeCache,
+          { timeout: 1500 }
+        );
+      } else {
+        writeCache();
+      }
+    }, 800);
+    return () => clearTimeout(timer);
   }, [state]);
 
   useEffect(() => {
@@ -1346,19 +1444,34 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [applyServerSnapshot, buildApiUrl, showToast]
   );
 
-  const loginWithEmail = useCallback(
-    async (rawEmail: string): Promise<ActionResult> => {
-      const cleanedEmail = (rawEmail ?? '').trim().toLowerCase();
-      if (!cleanedEmail) {
-        const err = 'Alamat email wajib diisi untuk masuk.';
-        showToast(err, 'error');
-        return { ok: false, error: err };
-      }
+  const connectAndLoginWithGmail = useCallback(
+    async (forcePickAccount = false): Promise<ActionResult> => {
       try {
-        const res = await fetch(buildApiUrl('/api/auth/login-email'), {
+        const existingProof = forcePickAccount ? null : await getCurrentGmailLoginProof();
+        const proof = existingProof ?? (await connectPhoneGmailAccount(true));
+        setConnectedGmail({
+          connected: true,
+          email: proof.email,
+          displayName: proof.displayName,
+          photoUrl: proof.photoUrl,
+          source: proof.source,
+          checking: false,
+        });
+
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (proof.source === 'ANDROID_ACCOUNT') {
+          headers['X-Reshoes-Native-Apk'] = 'com.reshoes.technician';
+        }
+
+        const res = await fetch(buildApiUrl('/api/auth/login-google'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: cleanedEmail }),
+          headers,
+          body: JSON.stringify({
+            idToken: proof.idToken,
+            androidDeviceAccount: proof.androidDeviceAccount,
+          }),
         });
         const json = (await res.json()) as {
           token?: string;
@@ -1369,7 +1482,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           error?: string;
         };
         if (!res.ok || !json.token || !json.member) {
-          const err = json.error || 'Email belum terdaftar atau belum diundang oleh Owner.';
+          const err =
+            json.error ||
+            `Akun Gmail ${proof.email} terhubung, namun belum terdaftar atau diundang oleh Owner.`;
           showToast(err, 'error');
           return { ok: false, error: err };
         }
@@ -1384,15 +1499,38 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
         setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
         setConnectionStatus('online');
-        showToast(`Selamat datang, ${json.member.displayName}`, 'success');
+        showToast(`Terhubung Gmail (${proof.email}) · Selamat datang, ${json.member.displayName}`, 'success');
         return { ok: true };
-      } catch {
-        const err = 'Gagal menghubungi server autentikasi workshop.';
-        showToast(err, 'error');
-        return { ok: false, error: err };
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghubungkan akun Gmail di HP. Pastikan akun Gmail aktif di perangkat.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
       }
     },
     [applyServerSnapshot, buildApiUrl, showToast]
+  );
+
+  const disconnectGmailAccount = useCallback(async () => {
+    await disconnectPhoneGmailAccount();
+    setConnectedGmail({
+      connected: false,
+      email: null,
+      displayName: null,
+      photoUrl: null,
+      source: null,
+      checking: false,
+    });
+    showToast('Koneksi akun Gmail di perangkat dilepas. Silakan pilih akun Gmail lain.', 'info');
+  }, [showToast]);
+
+  const loginWithEmail = useCallback(
+    async (_rawEmail: string): Promise<ActionResult> => {
+      return connectAndLoginWithGmail(false);
+    },
+    [connectAndLoginWithGmail]
   );
 
   const switchToMember = useCallback(
@@ -1666,18 +1804,117 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!params.customerName.trim() || params.shoes.length === 0) {
         return { ok: false, error: 'Nama pelanggan dan minimal 1 pasang sepatu wajib diisi.' };
       }
-      const res = await apiRequest<{ order: Order; snapshot: PersistedState }>('/api/orders', {
-        method: 'POST',
-        body: params,
-      });
-      if (!res.ok || !res.data) {
-        return { ok: false, error: res.error || 'Gagal membuat order.' };
+      const key = params.idempotencyKey?.trim() || generateId('ord_idem');
+      if (inFlightOrderKeysRef.current.has(key)) {
+        return {
+          ok: false,
+          deduplicated: true,
+          error: 'Order dengan data yang sama sedang diproses atau sudah tersimpan. Silakan periksa daftar transaksi sebelum membuat order baru.',
+        };
       }
-      const orderShoes = res.data.snapshot.shoes.filter((s) => s.orderId === res.data!.order.id);
-      showToast(`Order ${res.data.order.orderNumber} (${orderShoes.length} pasang) masuk antrean FIFO.`, 'success');
-      return { ok: true, order: res.data.order, shoes: orderShoes };
+      if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
+        return {
+          ok: false,
+          error: 'URL server workshop belum dikonfigurasi pada aplikasi APK. Simpan URL server terlebih dahulu.',
+        };
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return {
+          ok: false,
+          isNetworkTimeout: true,
+          error: 'Koneksi internet terputus. Data form tetap aman — coba simpan ulang saat online.',
+        };
+      }
+      const token = authTokenRef.current;
+      if (!token) {
+        return { ok: false, error: 'Sesi login belum aktif. Silakan masuk terlebih dahulu.' };
+      }
+
+      inFlightOrderKeysRef.current.add(key);
+      lastLocalMutationAtRef.current = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      try {
+        const res = await fetch(buildApiUrl('/api/orders'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ ...params, idempotencyKey: key }),
+          signal: controller.signal,
+        });
+        const json = (await res.json()) as {
+          order?: Order;
+          shoes?: Shoe[];
+          snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+          deduplicated?: boolean;
+          error?: string;
+        };
+        if (res.status === 401) {
+          clearSessionState();
+          void fetchPublicAccounts();
+          return { ok: false, error: json.error || 'Sesi login berakhir. Silakan login kembali menggunakan email Anda.' };
+        }
+        if (!res.ok || !json.order || !json.snapshot) {
+          return { ok: false, error: json.error || `Gagal menyimpan order (HTTP ${res.status}).` };
+        }
+        applyServerSnapshot(json.snapshot);
+        setConnectionStatus('online');
+        const orderShoes = json.shoes ?? json.snapshot.shoes?.filter((s) => s.orderId === json.order!.id) ?? [];
+        if (!json.deduplicated) {
+          showToast(`Order ${json.order.orderNumber} (${orderShoes.length} pasang) masuk antrean FIFO.`, 'success');
+        }
+        return {
+          ok: true,
+          order: json.order,
+          shoes: orderShoes,
+          deduplicated: Boolean(json.deduplicated),
+        };
+      } catch {
+        // Timeout or network interruption: check server BEFORE allowing another transaction
+        try {
+          const checkRes = await fetch(buildApiUrl(`/api/orders/idempotency/${encodeURIComponent(key)}`), {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (checkRes.ok) {
+            const checkData = (await checkRes.json()) as {
+              found?: boolean;
+              order?: Order;
+              shoes?: Shoe[];
+              snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+            };
+            if (checkData.found && checkData.order) {
+              if (checkData.snapshot) applyServerSnapshot(checkData.snapshot);
+              setConnectionStatus('online');
+              const orderShoes =
+                checkData.shoes ?? checkData.snapshot?.shoes?.filter((s) => s.orderId === checkData.order!.id) ?? [];
+              showToast(`Order ${checkData.order.orderNumber} terkonfirmasi sudah tersimpan di server.`, 'success');
+              return {
+                ok: true,
+                order: checkData.order,
+                shoes: orderShoes,
+                deduplicated: true,
+                verifiedAfterTimeout: true,
+              };
+            }
+          }
+        } catch {
+          // Server still unreachable; fall through to safe retry message with same key preserved
+        }
+        setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
+        return {
+          ok: false,
+          isNetworkTimeout: true,
+          error: 'Koneksi lambat atau terputus sebelum konfirmasi server. Data tetap aman — tekan SIMPAN ORDER untuk mencoba lagi.',
+        };
+      } finally {
+        clearTimeout(timer);
+        inFlightOrderKeysRef.current.delete(key);
+      }
     },
-    [apiRequest, showToast]
+    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp, showToast]
   );
 
   const recordOrderPosPayment = useCallback<ReShoesContextValue['recordOrderPosPayment']>(
@@ -2736,35 +2973,49 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setOwnerCustomEndMillis(end);
   }, []);
 
-  const ownerAnalytics = useMemo(
-    () =>
-      computeFullAnalytics({
-        orders: state.orders,
-        shoes: state.shoes,
-        earnings: state.earnings,
-        operatingExpenses: state.operatingExpenses,
-        otherEntries: state.otherFinancialEntries,
-        qcInspections: state.qcInspections,
-        inventoryItems: state.inventoryItems,
+  const ownerAnalytics = useMemo(() => {
+    if (!activeMember || activeMember.role === 'TECHNICIAN') {
+      return computeFullAnalytics({
+        orders: [],
+        shoes: [],
+        earnings: [],
+        operatingExpenses: [],
+        otherEntries: [],
+        qcInspections: [],
+        inventoryItems: [],
         target: state.ownerTarget,
         filter: ownerPeriodFilter,
         customStartMillis: ownerCustomStartMillis,
         customEndMillis: ownerCustomEndMillis,
-      }),
-    [
-      state.orders,
-      state.shoes,
-      state.earnings,
-      state.operatingExpenses,
-      state.otherFinancialEntries,
-      state.qcInspections,
-      state.inventoryItems,
-      state.ownerTarget,
-      ownerPeriodFilter,
-      ownerCustomStartMillis,
-      ownerCustomEndMillis,
-    ]
-  );
+      });
+    }
+    return computeFullAnalytics({
+      orders: state.orders,
+      shoes: state.shoes,
+      earnings: state.earnings,
+      operatingExpenses: state.operatingExpenses,
+      otherEntries: state.otherFinancialEntries,
+      qcInspections: state.qcInspections,
+      inventoryItems: state.inventoryItems,
+      target: state.ownerTarget,
+      filter: ownerPeriodFilter,
+      customStartMillis: ownerCustomStartMillis,
+      customEndMillis: ownerCustomEndMillis,
+    });
+  }, [
+    activeMember,
+    state.orders,
+    state.shoes,
+    state.earnings,
+    state.operatingExpenses,
+    state.otherFinancialEntries,
+    state.qcInspections,
+    state.inventoryItems,
+    state.ownerTarget,
+    ownerPeriodFilter,
+    ownerCustomStartMillis,
+    ownerCustomEndMillis,
+  ]);
 
   const saveOpex = useCallback<ReShoesContextValue['saveOpex']>(
     (opex) => {
@@ -3119,133 +3370,265 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showToast('Semua data operasional telah dibersihkan (backup pengaman tersimpan otomatis).', 'info');
   }, [apiRequest, showToast]);
 
-  const value: ReShoesContextValue = {
-    state,
-    activeMember,
-    activeTechnician,
-    isManager,
-    isOwner,
-    isAdmin,
-    isTechnician,
-    currentScreen,
-    setCurrentScreen,
-    highlightedShoeId,
-    setHighlightedShoeId,
-    connectionStatus,
-    lastSyncedAt,
-    serverUrl,
-    defaultApkServerUrl,
-    isStandaloneApp,
-    ownerInitialized,
-    isOwnerSession,
-    ownerMemberId,
-    isSyncing,
-    setServerUrl,
-    resetServerUrlToDefault,
-    testServerConnection,
-    refreshFromServer,
-    toasts,
-    showToast,
-    dismissToast,
-    setAppearanceMode,
-    setupInitialOwnerPin,
-    loginWithEmail,
-    switchToMember,
-    returnToOwner,
-    loginAsMember,
-    logout,
-    setMemberPin,
-    createWorkshopMember,
-    createEmailInvite,
-    revokeEmailInvite,
-    inviteWorkshopMember,
-    toggleMemberActive,
-    deleteInvite,
-    deleteMember,
-    createOrderWithShoes,
-    recordOrderPosPayment,
-    reverseOrderPayment,
-    updateShoeFinancials,
-    updateShoeDeadline,
-    addPairInventoryUsage,
-    updatePairInventoryUsageStatus,
-    upsertCustomer,
-    deleteCustomer,
-    upsertPartner,
-    deletePartner,
-    requestHold,
-    reviewHoldRequest,
-    addGoogleSyncLog,
-    addPhotosToOrder,
-    deleteOrder,
-    updateOrderStatus,
-    updateOrderDetails,
-    updateShoeStages,
-    claimAssignment,
-    startAssignment,
-    uploadWorkPhoto,
-    submitToQc,
-    reassignAssignment,
-    processQcInspection,
-    supervisorOverrideQueue,
-    supervisorHoldRelease,
-    myNotifications,
-    unreadNotificationCount,
-    markNotificationsRead,
-    scanOverdueAlerts,
-    generateMonthlyPayroll,
-    advancePayrollStatus,
-    addFinancialAdjustment,
-    recordPayrollPayment,
-    updatePayroll,
-    updateTechnicianEarning,
-    resetPayroll,
-    resetPeriodPayroll,
-    saveServiceTemplate,
-    syncActiveRates,
-    saveCatalogItem,
-    deleteCatalogItem,
-    saveInventoryItem,
-    recordInventoryMovement,
-    deleteInventoryItem,
-    saveTechnician,
-    updateSystemSettings,
-    savePrinterSettings,
-    saveWhatsAppTemplate,
-    recordWhatsAppLog,
-    approvePendingWhatsAppLog,
-    computeDryRunSummary,
-    generateArchiveBatch,
-    verifyArchiveBatch,
-    approveArchiveBatch,
-    executeArchiveReset,
-    executeMonthlyBatchReset,
-    ownerPeriodFilter,
-    setOwnerPeriodFilter,
-    ownerCustomStartMillis,
-    ownerCustomEndMillis,
-    setOwnerCustomRange,
-    ownerAnalytics,
-    saveOpex,
-    updateOpexStatus,
-    deleteOpex,
-    saveOwnerTarget,
-    saveOtherFinancialEntry,
-    deleteOtherFinancialEntry,
-    lockFinancialSnapshot,
-    aiNarrativeState,
-    runAiFinancialAnalysis,
-    getDatabasePersistenceInfo,
-    createDatabaseBackupCheckpoint,
-    exportDatabaseBackup,
-    restoreDatabaseBackup,
-    getSupabaseBackupStatus,
-    pushSupabaseBackup,
-    restoreFromSupabaseBackup,
-    loadDemoWorkshopData,
-    loadFullMonthSimulationData,
-    clearAllOperationalData,
-  };
+  const value = useMemo<ReShoesContextValue>(
+    () => ({
+      state,
+      activeMember,
+      activeTechnician,
+      isManager,
+      isOwner,
+      isAdmin,
+      isTechnician,
+      currentScreen,
+      setCurrentScreen,
+      highlightedShoeId,
+      setHighlightedShoeId,
+      connectionStatus,
+      lastSyncedAt,
+      serverUrl,
+      defaultApkServerUrl,
+      isStandaloneApp,
+      ownerInitialized,
+      isOwnerSession,
+      ownerMemberId,
+      isSyncing,
+      setServerUrl,
+      resetServerUrlToDefault,
+      testServerConnection,
+      refreshFromServer,
+      toasts,
+      showToast,
+      dismissToast,
+      setAppearanceMode,
+      setupInitialOwnerPin,
+      connectedGmail,
+      connectAndLoginWithGmail,
+      disconnectGmailAccount,
+      loginWithEmail,
+      switchToMember,
+      returnToOwner,
+      loginAsMember,
+      logout,
+      setMemberPin,
+      createWorkshopMember,
+      createEmailInvite,
+      revokeEmailInvite,
+      inviteWorkshopMember,
+      toggleMemberActive,
+      deleteInvite,
+      deleteMember,
+      createOrderWithShoes,
+      recordOrderPosPayment,
+      reverseOrderPayment,
+      updateShoeFinancials,
+      updateShoeDeadline,
+      addPairInventoryUsage,
+      updatePairInventoryUsageStatus,
+      upsertCustomer,
+      deleteCustomer,
+      upsertPartner,
+      deletePartner,
+      requestHold,
+      reviewHoldRequest,
+      addGoogleSyncLog,
+      addPhotosToOrder,
+      deleteOrder,
+      updateOrderStatus,
+      updateOrderDetails,
+      updateShoeStages,
+      claimAssignment,
+      startAssignment,
+      uploadWorkPhoto,
+      submitToQc,
+      reassignAssignment,
+      processQcInspection,
+      supervisorOverrideQueue,
+      supervisorHoldRelease,
+      myNotifications,
+      unreadNotificationCount,
+      markNotificationsRead,
+      scanOverdueAlerts,
+      generateMonthlyPayroll,
+      advancePayrollStatus,
+      addFinancialAdjustment,
+      recordPayrollPayment,
+      updatePayroll,
+      updateTechnicianEarning,
+      resetPayroll,
+      resetPeriodPayroll,
+      saveServiceTemplate,
+      syncActiveRates,
+      saveCatalogItem,
+      deleteCatalogItem,
+      saveInventoryItem,
+      recordInventoryMovement,
+      deleteInventoryItem,
+      saveTechnician,
+      updateSystemSettings,
+      savePrinterSettings,
+      saveWhatsAppTemplate,
+      recordWhatsAppLog,
+      approvePendingWhatsAppLog,
+      computeDryRunSummary,
+      generateArchiveBatch,
+      verifyArchiveBatch,
+      approveArchiveBatch,
+      executeArchiveReset,
+      executeMonthlyBatchReset,
+      ownerPeriodFilter,
+      setOwnerPeriodFilter,
+      ownerCustomStartMillis,
+      ownerCustomEndMillis,
+      setOwnerCustomRange,
+      ownerAnalytics,
+      saveOpex,
+      updateOpexStatus,
+      deleteOpex,
+      saveOwnerTarget,
+      saveOtherFinancialEntry,
+      deleteOtherFinancialEntry,
+      lockFinancialSnapshot,
+      aiNarrativeState,
+      runAiFinancialAnalysis,
+      getDatabasePersistenceInfo,
+      createDatabaseBackupCheckpoint,
+      exportDatabaseBackup,
+      restoreDatabaseBackup,
+      getSupabaseBackupStatus,
+      pushSupabaseBackup,
+      restoreFromSupabaseBackup,
+      loadDemoWorkshopData,
+      loadFullMonthSimulationData,
+      clearAllOperationalData,
+    }),
+    [
+      state,
+      activeMember,
+      activeTechnician,
+      isManager,
+      isOwner,
+      isAdmin,
+      isTechnician,
+      currentScreen,
+      highlightedShoeId,
+      connectionStatus,
+      lastSyncedAt,
+      serverUrl,
+      defaultApkServerUrl,
+      isStandaloneApp,
+      ownerInitialized,
+      isOwnerSession,
+      ownerMemberId,
+      isSyncing,
+      setServerUrl,
+      resetServerUrlToDefault,
+      testServerConnection,
+      refreshFromServer,
+      toasts,
+      showToast,
+      dismissToast,
+      setAppearanceMode,
+      setupInitialOwnerPin,
+      connectedGmail,
+      connectAndLoginWithGmail,
+      disconnectGmailAccount,
+      loginWithEmail,
+      switchToMember,
+      returnToOwner,
+      loginAsMember,
+      logout,
+      setMemberPin,
+      createWorkshopMember,
+      createEmailInvite,
+      revokeEmailInvite,
+      inviteWorkshopMember,
+      toggleMemberActive,
+      deleteInvite,
+      deleteMember,
+      createOrderWithShoes,
+      recordOrderPosPayment,
+      reverseOrderPayment,
+      updateShoeFinancials,
+      updateShoeDeadline,
+      addPairInventoryUsage,
+      updatePairInventoryUsageStatus,
+      upsertCustomer,
+      deleteCustomer,
+      upsertPartner,
+      deletePartner,
+      requestHold,
+      reviewHoldRequest,
+      addGoogleSyncLog,
+      addPhotosToOrder,
+      deleteOrder,
+      updateOrderStatus,
+      updateOrderDetails,
+      updateShoeStages,
+      claimAssignment,
+      startAssignment,
+      uploadWorkPhoto,
+      submitToQc,
+      reassignAssignment,
+      processQcInspection,
+      supervisorOverrideQueue,
+      supervisorHoldRelease,
+      myNotifications,
+      unreadNotificationCount,
+      markNotificationsRead,
+      scanOverdueAlerts,
+      generateMonthlyPayroll,
+      advancePayrollStatus,
+      addFinancialAdjustment,
+      recordPayrollPayment,
+      updatePayroll,
+      updateTechnicianEarning,
+      resetPayroll,
+      resetPeriodPayroll,
+      saveServiceTemplate,
+      syncActiveRates,
+      saveCatalogItem,
+      deleteCatalogItem,
+      saveInventoryItem,
+      recordInventoryMovement,
+      deleteInventoryItem,
+      saveTechnician,
+      updateSystemSettings,
+      savePrinterSettings,
+      saveWhatsAppTemplate,
+      recordWhatsAppLog,
+      approvePendingWhatsAppLog,
+      computeDryRunSummary,
+      generateArchiveBatch,
+      verifyArchiveBatch,
+      approveArchiveBatch,
+      executeArchiveReset,
+      executeMonthlyBatchReset,
+      ownerPeriodFilter,
+      ownerCustomStartMillis,
+      ownerCustomEndMillis,
+      setOwnerCustomRange,
+      ownerAnalytics,
+      saveOpex,
+      updateOpexStatus,
+      deleteOpex,
+      saveOwnerTarget,
+      saveOtherFinancialEntry,
+      deleteOtherFinancialEntry,
+      lockFinancialSnapshot,
+      aiNarrativeState,
+      runAiFinancialAnalysis,
+      getDatabasePersistenceInfo,
+      createDatabaseBackupCheckpoint,
+      exportDatabaseBackup,
+      restoreDatabaseBackup,
+      getSupabaseBackupStatus,
+      pushSupabaseBackup,
+      restoreFromSupabaseBackup,
+      loadDemoWorkshopData,
+      loadFullMonthSimulationData,
+      clearAllOperationalData,
+    ]
+  );
 
   return <ReShoesContext.Provider value={value}>{children}</ReShoesContext.Provider>;
 };

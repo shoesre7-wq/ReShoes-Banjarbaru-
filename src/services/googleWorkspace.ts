@@ -1,12 +1,11 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
-  getAuth,
   GoogleAuthProvider,
+  onAuthStateChanged,
   signInWithPopup,
   signOut,
   User,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { firebaseAuth } from './gmailAuth';
 import {
   Customer,
   CUSTOMER_SEGMENT_LABELS,
@@ -23,11 +22,16 @@ const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
 ];
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+const auth = firebaseAuth;
 
 // Strictly kept in JS module memory — NEVER persisted to localStorage or sessionStorage.
 let memoryAccessToken: string | null = null;
+
+onAuthStateChanged(auth, (user) => {
+  if (!user) {
+    memoryAccessToken = null;
+  }
+});
 
 export interface GoogleWorkspaceSessionInfo {
   signedIn: boolean;

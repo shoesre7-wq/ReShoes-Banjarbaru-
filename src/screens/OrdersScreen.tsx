@@ -1,14 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Building2,
   Camera,
+  Check,
   CheckCircle2,
   Clock,
   CreditCard,
   Edit3,
+  Eye,
   Layers,
+  LayoutGrid,
+  Loader2,
   Lock,
   MessageCircle,
   Package,
@@ -18,6 +23,7 @@ import {
   RotateCcw,
   Search,
   ShoppingBag,
+  Table as TableIcon,
   Trash2,
   UserSquare2,
 } from 'lucide-react';
@@ -47,9 +53,11 @@ import {
   NewShoeInput,
   ORDER_ENTITY_TYPE_LABELS,
   ORDER_PAYMENT_STATUS_LABELS,
+  ORDER_PHOTO_DOC_TYPE_LABELS,
   ORDER_SOURCE_LABELS,
   Order,
   OrderEntityType,
+  OrderPhoto,
   OrderPhotoDocType,
   OrderSource,
   OrderStatus,
@@ -186,7 +194,29 @@ export const OrdersScreen: React.FC = () => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
   const [entityFilter, setEntityFilter] = useState<'ALL' | OrderEntityType>('ALL');
+  const [orderViewMode, setOrderViewMode] = useState<'table' | 'cards'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table'
+  );
+  const [detailOrder, setDetailOrder] = useState<Order | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+
+  // Anti-Double-Input & Form Validation State
+  const [orderIdempotencyKey, setOrderIdempotencyKey] = useState(() => generateId('ord_idem'));
+  const createSubmitLockRef = useRef(false);
+  const [submitStage, setSubmitStage] = useState<'IDLE' | 'PROCESSING' | 'SUCCESS' | 'ERROR'>('IDLE');
+  const [submitErrorMsg, setSubmitErrorMsg] = useState<string | null>(null);
+  const [duplicateWarningMsg, setDuplicateWarningMsg] = useState<string | null>(null);
+  const [savedOrderSummary, setSavedOrderSummary] = useState<{ order: Order; shoes: Shoe[] } | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    customerName?: string;
+    selectedPartnerId?: string;
+    amountPaidRp?: string;
+    shoeBrands?: Record<number, string>;
+  }>({});
+  const [draftPhotoDocType, setDraftPhotoDocType] = useState<OrderPhotoDocType>('INITIAL_CONDITION');
+  const [uploadingDraftShoeIdx, setUploadingDraftShoeIdx] = useState<number | null>(null);
+  const [orderPhotoDocType, setOrderPhotoDocType] = useState<OrderPhotoDocType>('INITIAL_CONDITION');
+  const [uploadingOrderPhotoId, setUploadingOrderPhotoId] = useState<string | null>(null);
 
   // Create order form state
   const [entityType, setEntityType] = useState<OrderEntityType>('CUSTOMER');
@@ -297,8 +327,10 @@ export const OrdersScreen: React.FC = () => {
     [state.partners, selectedPartnerId]
   );
 
+  const deferredSearch = useDeferredValue(search);
+
   const visibleOrders = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return state.orders.filter((o) => {
       if (o.archived) return false;
       if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
@@ -312,7 +344,32 @@ export const OrdersScreen: React.FC = () => {
         (o.customerPhone ?? '').toLowerCase().includes(q)
       );
     });
-  }, [state.orders, search, statusFilter, entityFilter]);
+  }, [state.orders, deferredSearch, statusFilter, entityFilter]);
+
+  const activeOrdersCount = useMemo(
+    () => state.orders.reduce((acc, o) => (o.archived ? acc : acc + 1), 0),
+    [state.orders]
+  );
+
+  const shoesByOrderId = useMemo(() => {
+    const map = new Map<string, Shoe[]>();
+    for (const s of state.shoes) {
+      const list = map.get(s.orderId);
+      if (list) list.push(s);
+      else map.set(s.orderId, [s]);
+    }
+    return map;
+  }, [state.shoes]);
+
+  const photosByOrderId = useMemo(() => {
+    const map = new Map<string, OrderPhoto[]>();
+    for (const p of state.orderPhotos) {
+      const list = map.get(p.orderId);
+      if (list) list.push(p);
+      else map.set(p.orderId, [p]);
+    }
+    return map;
+  }, [state.orderPhotos]);
 
   const subtotalDraft = draftShoes.reduce((a, s) => a + Math.max(0, s.posPriceRp), 0);
   const totalBillDraft = Math.max(0, subtotalDraft + expressFeeRp + deliveryFeeRp - discountRp);
@@ -384,6 +441,13 @@ export const OrdersScreen: React.FC = () => {
       },
     ]);
     setDraftPhotos([]);
+    setOrderIdempotencyKey(generateId('ord_idem'));
+    createSubmitLockRef.current = false;
+    setSubmitStage('IDLE');
+    setSubmitErrorMsg(null);
+    setDuplicateWarningMsg(null);
+    setSavedOrderSummary(null);
+    setFieldErrors({});
   };
 
   const addDraftShoe = () => {
@@ -487,7 +551,12 @@ export const OrdersScreen: React.FC = () => {
     );
   };
 
-  const handleDraftPhotoUpload = async (file: File, shoeIndex: number) => {
+  const handleDraftPhotoUpload = async (
+    file: File,
+    shoeIndex: number,
+    docType: OrderPhotoDocType = draftPhotoDocType
+  ) => {
+    setUploadingDraftShoeIdx(shoeIndex);
     try {
       const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
       setDraftPhotos((prev) => [
@@ -496,13 +565,30 @@ export const OrdersScreen: React.FC = () => {
           id: `${Date.now()}_${Math.random()}`,
           dataUrl,
           sizeBytes,
-          docType: 'INITIAL_CONDITION',
-          caption: `Kondisi Awal Sepatu #${shoeIndex + 1}`,
+          docType,
+          caption: `${ORDER_PHOTO_DOC_TYPE_LABELS[docType]} Sepatu #${shoeIndex + 1}`,
           targetShoeIndex: shoeIndex,
         },
       ]);
+      showToast(`${ORDER_PHOTO_DOC_TYPE_LABELS[docType]} siap dilampirkan.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal membaca foto.', 'error');
+    } finally {
+      setUploadingDraftShoeIdx(null);
+    }
+  };
+
+  const handleExistingOrderPhotoUpload = async (orderId: string, file: File, docType: OrderPhotoDocType) => {
+    setUploadingOrderPhotoId(orderId);
+    try {
+      const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
+      await addPhotosToOrder(orderId, [
+        { dataUrl, sizeBytes, docType, caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType] },
+      ]);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengunggah foto dokumentasi.', 'error');
+    } finally {
+      setUploadingOrderPhotoId(null);
     }
   };
 
@@ -514,24 +600,64 @@ export const OrdersScreen: React.FC = () => {
     setReceiptOrder(order);
   };
 
-  const handleCreateSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const validateCreateForm = (): boolean => {
+    const nextErrors: {
+      customerName?: string;
+      selectedPartnerId?: string;
+      amountPaidRp?: string;
+      shoeBrands?: Record<number, string>;
+    } = {};
     if (entityType === 'PARTNER' && !selectedPartnerId) {
-      showToast('Pilih Mitra B2B terlebih dahulu untuk order mitra.', 'warning');
-      return;
+      nextErrors.selectedPartnerId = 'Pilih Mitra B2B terlebih dahulu untuk order mitra.';
     }
     if (entityType === 'CUSTOMER' && !customerName.trim()) {
-      showToast('Nama pelanggan retail wajib diisi.', 'warning');
-      return;
+      nextErrors.customerName = 'Nama pelanggan retail wajib diisi.';
     }
-    if (draftShoes.some((s) => !s.brand.trim())) {
-      showToast('Merk setiap pasang sepatu wajib diisi.', 'warning');
-      return;
+    const brandErrs: Record<number, string> = {};
+    draftShoes.forEach((s, idx) => {
+      if (!s.brand.trim()) {
+        brandErrs[idx] = `Merk sepatu #${idx + 1} wajib diisi.`;
+      }
+    });
+    if (Object.keys(brandErrs).length > 0) {
+      nextErrors.shoeBrands = brandErrs;
     }
     if (amountPaidRp < 0 || amountPaidRp > totalBillDraft) {
-      showToast('Nominal DP tidak boleh negatif atau melebihi total tagihan.', 'warning');
+      nextErrors.amountPaidRp = 'Nominal DP tidak boleh negatif atau melebihi total tagihan.';
+    }
+    setFieldErrors(nextErrors);
+    return Object.keys(nextErrors).length === 0;
+  };
+
+  const handleCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+
+    // Prevent immediate duplicate submission for an already-locked or already-saved draft
+    if (createSubmitLockRef.current || submitStage === 'PROCESSING') {
+      setDuplicateWarningMsg(
+        'Order dengan data yang sama sedang diproses atau sudah tersimpan. Silakan periksa daftar transaksi sebelum membuat order baru.'
+      );
       return;
     }
+    if (submitStage === 'SUCCESS' && savedOrderSummary) {
+      setDuplicateWarningMsg(
+        'Order dengan data yang sama sedang diproses atau sudah tersimpan. Silakan periksa daftar transaksi sebelum membuat order baru.'
+      );
+      return;
+    }
+
+    setSubmitErrorMsg(null);
+    setDuplicateWarningMsg(null);
+
+    // 1. Validate form before locking
+    if (!validateCreateForm()) {
+      showToast('Periksa kembali field wajib pada form order.', 'warning');
+      return;
+    }
+
+    // 2. Immediate synchronous button lock before awaiting server response
+    createSubmitLockRef.current = true;
+    setSubmitStage('PROCESSING');
 
     const effectiveCustomerName =
       entityType === 'PARTNER'
@@ -543,45 +669,64 @@ export const OrdersScreen: React.FC = () => {
         : customerPhone;
 
     const safeDays = Math.max(1, Math.round(deadlineDays || 2));
-    const res = await createOrderWithShoes({
-      customerName: effectiveCustomerName,
-      customerPhone: effectivePhone,
-      notes: orderNotes,
-      deadlineDays: safeDays,
-      deadlineHours: safeDays * 24,
-      shoes: draftShoes.map((s) => ({
-        ...s,
-        services: getShoeServices(s),
-      })),
-      billing: {
-        entityType,
-        customerId: entityType === 'CUSTOMER' ? selectedCustomerId || null : null,
-        partnerId: entityType === 'PARTNER' ? selectedPartnerId || null : null,
-        partnerOrderNumber: entityType === 'PARTNER' ? partnerOrderNumber.trim() : '',
-        expressFeeRp,
-        deliveryFeeRp,
-        discountRp,
-        amountPaidRp,
-        paymentMethod,
-        orderSource: entityType === 'PARTNER' ? (orderSource === 'POS_COUNTER' ? 'B2B' : orderSource) : orderSource,
-      },
-      initialPhotos: draftPhotos.map((p, idx) => ({
-        dataUrl: p.dataUrl,
-        sizeBytes: p.sizeBytes,
-        docType: p.docType,
-        caption: p.caption,
-        targetShoeIndex: p.targetShoeIndex,
-        isPrimary: idx === 0,
-      })),
-    });
-    if (!res.ok) {
-      showToast(res.error || 'Gagal membuat order.', 'error');
-      return;
-    }
-    setCreateOpen(false);
-    resetCreateForm();
-    if (res.order) {
-      openReceiptModal(res.order, res.shoes);
+    try {
+      const res = await createOrderWithShoes({
+        idempotencyKey: orderIdempotencyKey,
+        customerName: effectiveCustomerName,
+        customerPhone: effectivePhone,
+        notes: orderNotes,
+        deadlineDays: safeDays,
+        deadlineHours: safeDays * 24,
+        shoes: draftShoes.map((s) => ({
+          ...s,
+          services: getShoeServices(s),
+        })),
+        billing: {
+          entityType,
+          customerId: entityType === 'CUSTOMER' ? selectedCustomerId || null : null,
+          partnerId: entityType === 'PARTNER' ? selectedPartnerId || null : null,
+          partnerOrderNumber: entityType === 'PARTNER' ? partnerOrderNumber.trim() : '',
+          expressFeeRp,
+          deliveryFeeRp,
+          discountRp,
+          amountPaidRp,
+          paymentMethod,
+          orderSource: entityType === 'PARTNER' ? (orderSource === 'POS_COUNTER' ? 'B2B' : orderSource) : orderSource,
+        },
+        initialPhotos: draftPhotos.map((p, idx) => ({
+          dataUrl: p.dataUrl,
+          sizeBytes: p.sizeBytes,
+          docType: p.docType,
+          caption: p.caption,
+          targetShoeIndex: p.targetShoeIndex,
+          isPrimary: idx === 0,
+        })),
+      });
+
+      if (!res.ok) {
+        // Keep form inputs and SAME idempotencyKey intact for safe retry!
+        setSubmitStage('ERROR');
+        if (res.deduplicated) {
+          setDuplicateWarningMsg(
+            'Order dengan data yang sama sedang diproses atau sudah tersimpan. Silakan periksa daftar transaksi sebelum membuat order baru.'
+          );
+        }
+        setSubmitErrorMsg(res.error || 'Gagal menyimpan order. Silakan coba lagi.');
+        showToast(res.error || 'Gagal menyimpan order.', 'error');
+        return;
+      }
+
+      if (res.deduplicated && !res.verifiedAfterTimeout) {
+        setDuplicateWarningMsg(
+          'Order dengan data yang sama sedang diproses atau sudah tersimpan. Silakan periksa daftar transaksi sebelum membuat order baru.'
+        );
+      }
+      if (res.order) {
+        setSavedOrderSummary({ order: res.order, shoes: res.shoes ?? [] });
+      }
+      setSubmitStage('SUCCESS');
+    } finally {
+      createSubmitLockRef.current = false;
     }
   };
 
@@ -792,7 +937,12 @@ export const OrdersScreen: React.FC = () => {
         action={
           <button
             type="button"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => {
+              if (submitStage === 'SUCCESS') {
+                resetCreateForm();
+              }
+              setCreateOpen(true);
+            }}
             className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
           >
             <Plus className="h-4 w-4" />
@@ -812,26 +962,55 @@ export const OrdersScreen: React.FC = () => {
             className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] py-2 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
           />
         </div>
-        <div className="flex flex-wrap gap-1.5">
-          <FilterChipRow
-            options={[
-              { value: 'ALL' as const, label: 'Semua Tipe' },
-              { value: 'CUSTOMER' as const, label: 'Retail' },
-              { value: 'PARTNER' as const, label: 'Mitra B2B' },
-            ]}
-            selected={entityFilter}
-            onSelect={setEntityFilter}
-          />
-          <FilterChipRow
-            options={[
-              { value: 'ALL' as const, label: 'Semua Status', count: state.orders.filter((o) => !o.archived).length },
-              { value: 'OPEN' as const, label: 'Baru Masuk' },
-              { value: 'IN_PROGRESS' as const, label: 'Diproses' },
-              { value: 'COMPLETED' as const, label: 'Selesai' },
-            ]}
-            selected={statusFilter}
-            onSelect={setStatusFilter}
-          />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1.5">
+            <FilterChipRow
+              options={[
+                { value: 'ALL' as const, label: 'Semua Tipe' },
+                { value: 'CUSTOMER' as const, label: 'Retail' },
+                { value: 'PARTNER' as const, label: 'Mitra B2B' },
+              ]}
+              selected={entityFilter}
+              onSelect={setEntityFilter}
+            />
+            <FilterChipRow
+              options={[
+                { value: 'ALL' as const, label: 'Semua Status', count: activeOrdersCount },
+                { value: 'OPEN' as const, label: 'Baru' },
+                { value: 'IN_PROGRESS' as const, label: 'Diproses' },
+                { value: 'COMPLETED' as const, label: 'Siap Diambil' },
+              ]}
+              selected={statusFilter}
+              onSelect={setStatusFilter}
+            />
+          </div>
+
+          <div className="inline-flex rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-0.5">
+            <button
+              type="button"
+              onClick={() => setOrderViewMode('table')}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                orderViewMode === 'table'
+                  ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <TableIcon className="h-3.5 w-3.5" />
+              Tabel
+            </button>
+            <button
+              type="button"
+              onClick={() => setOrderViewMode('cards')}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                orderViewMode === 'cards'
+                  ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              Kartu
+            </button>
+          </div>
         </div>
       </div>
 
@@ -843,7 +1022,10 @@ export const OrdersScreen: React.FC = () => {
           action={
             <button
               type="button"
-              onClick={() => setCreateOpen(true)}
+              onClick={() => {
+                if (submitStage === 'SUCCESS') resetCreateForm();
+                setCreateOpen(true);
+              }}
               className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
             >
               <Plus className="h-4 w-4" />
@@ -851,11 +1033,160 @@ export const OrdersScreen: React.FC = () => {
             </button>
           }
         />
+      ) : orderViewMode === 'table' ? (
+        <div className="overflow-x-auto rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
+          <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-[var(--border-default)] bg-[var(--surface-secondary)] text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                <th className="px-3.5 py-2.5">Order & Tanggal</th>
+                <th className="px-3.5 py-2.5">Pelanggan / Mitra</th>
+                <th className="px-3.5 py-2.5">Sepatu & Layanan</th>
+                <th className="px-3.5 py-2.5">Status</th>
+                <th className="px-3.5 py-2.5 text-right">Tagihan & Bayar</th>
+                <th className="px-3.5 py-2.5 text-right">Aksi</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--divider-subtle)]">
+              {visibleOrders.map((order) => {
+                const orderShoes = shoesByOrderId.get(order.id) ?? [];
+                const stBadge = getStatusToneAndLabel(order.status);
+                const payBadge = getStatusToneAndLabel(order.paymentStatus);
+                const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
+                const isPartner = order.entityType === 'PARTNER';
+                return (
+                  <tr key={order.id} className="hover:bg-[var(--surface-secondary)]/50">
+                    <td className="px-3.5 py-2.5 align-top">
+                      <div className="font-mono-num font-extrabold text-[var(--text-primary)]">{order.orderNumber}</div>
+                      <div className="text-[11px] text-[var(--text-muted)]">{formatDate(order.createdAt)}</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">Est: {formatDate(order.deadlineMillis)}</div>
+                    </td>
+                    <td className="px-3.5 py-2.5 align-top">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {isPartner ? order.partnerName || order.customerName : order.customerName}
+                        </span>
+                        <StatusBadge
+                          label={isPartner ? 'Mitra' : 'Retail'}
+                          tone={isPartner ? 'gold' : 'neutral'}
+                        />
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        {isPartner && order.partnerOrderNumber
+                          ? `PO: ${order.partnerOrderNumber}`
+                          : order.customerPhone || '-'}
+                      </div>
+                    </td>
+                    <td className="px-3.5 py-2.5 align-top">
+                      <div className="font-semibold">{order.totalShoes} pasang</div>
+                      <div className="line-clamp-2 max-w-[220px] text-[11px] text-[var(--text-secondary)]">
+                        {orderShoes.map((s) => `${s.brand} (${s.serviceName})`).join(', ') || '-'}
+                      </div>
+                    </td>
+                    <td className="px-3.5 py-2.5 align-top">
+                      <div className="flex flex-col items-start gap-1">
+                        <StatusBadge
+                          label={order.status === 'COMPLETED' ? 'Siap Diambil' : stBadge.label}
+                          tone={stBadge.tone}
+                        />
+                        <StatusBadge label={payBadge.label} tone={payBadge.tone} />
+                      </div>
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right align-top">
+                      <div className="font-mono-num font-extrabold">{formatRupiah(order.totalBillRp)}</div>
+                      <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                        Masuk: {formatRupiah(order.amountPaidRp)}
+                      </div>
+                      {remaining > 0 && (
+                        <div className="font-mono-num text-[10px] font-bold text-[var(--error)]">
+                          Sisa: {formatRupiah(remaining)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right align-top">
+                      <div className="inline-flex flex-wrap justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setDetailOrder(order)}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-semibold hover:bg-[var(--surface-secondary)]"
+                          title="Detail Pasang & Foto"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          Detail
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const receiptText = buildPlainTextReceipt(
+                              order,
+                              orderShoes,
+                              state.printerSettings,
+                              activeMember?.displayName ?? 'Kasir'
+                            );
+                            const res = await printDirectToThermal(receiptText, state.printerSettings, {
+                              title: `Nota ${order.orderNumber}`,
+                              allowBrowserFallback: true,
+                            });
+                            showToast(res.message, res.ok ? 'success' : 'error');
+                          }}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+                          title="Print Thermal"
+                        >
+                          <Printer className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openReceiptModal(order)}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                          title="Kwitansi & WA"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPaymentModalOrder(order);
+                            setPaymentAmountVal(remaining > 0 ? remaining : 0);
+                            setPaymentMethodInput(order.paymentMethod || 'QRIS');
+                            setPaymentNotesInput('');
+                            setReverseTxId(null);
+                            setReverseReason('');
+                          }}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                          title={remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
+                        >
+                          <CreditCard className="h-3.5 w-3.5" />
+                        </button>
+                        {!order.archived && (
+                          <button
+                            type="button"
+                            onClick={() => openEditOrderModal(order)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                            title="Edit Order"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(order)}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--error)]/30 text-[var(--error)] hover:bg-[var(--error-bg)]"
+                          title="Hapus Order"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       ) : (
         <div className="space-y-3">
           {visibleOrders.map((order) => {
-            const orderShoes = state.shoes.filter((s) => s.orderId === order.id);
-            const photos = state.orderPhotos.filter((p) => p.orderId === order.id);
+            const orderShoes = shoesByOrderId.get(order.id) ?? [];
+            const photos = photosByOrderId.get(order.id) ?? [];
             const stBadge = getStatusToneAndLabel(order.status);
             const payBadge = getStatusToneAndLabel(order.paymentStatus);
             const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
@@ -1079,15 +1410,28 @@ export const OrdersScreen: React.FC = () => {
 
                 {/* Order Photos Strip */}
                 {photos.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6 lg:grid-cols-8">
                     {photos.map((ph) => (
                       <button
                         key={ph.id}
                         type="button"
-                        onClick={() => setLightbox({ url: ph.imageDataUrl, caption: `${order.orderNumber} • ${ph.caption ?? ''}` })}
-                        className="h-12 w-12 overflow-hidden rounded-xl border border-[var(--border-default)] sm:h-14 sm:w-14"
+                        onClick={() =>
+                          setLightbox({
+                            url: ph.imageDataUrl,
+                            caption: `${order.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.caption ? ` — ${ph.caption}` : ''}`,
+                          })
+                        }
+                        className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                       >
-                        <img src={ph.imageDataUrl} alt="Order" className="h-full w-full object-cover" />
+                        <img
+                          src={ph.imageDataUrl}
+                          alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi Order'}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                        />
+                        <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                          {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -1095,21 +1439,39 @@ export const OrdersScreen: React.FC = () => {
 
                 {/* Order Action Bar */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2.5">
-                  <div className="flex flex-wrap gap-1.5">
-                    <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]">
-                      <Camera className="h-3.5 w-3.5" />
-                      <span>Foto</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <select
+                      value={orderPhotoDocType}
+                      onChange={(e) => setOrderPhotoDocType(e.target.value as OrderPhotoDocType)}
+                      aria-label="Kategori Foto Order"
+                      className="min-h-[36px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 text-[11px] font-semibold outline-none"
+                    >
+                      <option value="INITIAL_CONDITION">Foto Awal</option>
+                      <option value="DAMAGE_DETAIL">Foto Kerusakan</option>
+                      <option value="PROCESS">Foto Proses</option>
+                      <option value="FINAL_RESULT">Foto Hasil</option>
+                    </select>
+                    <label
+                      className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)] ${
+                        uploadingOrderPhotoId === order.id ? 'pointer-events-none opacity-60' : ''
+                      }`}
+                    >
+                      {uploadingOrderPhotoId === order.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Camera className="h-3.5 w-3.5" />
+                      )}
+                      <span>{uploadingOrderPhotoId === order.id ? 'Mengunggah...' : 'Unggah Foto'}</span>
                       <input
                         type="file"
                         accept="image/*"
+                        disabled={uploadingOrderPhotoId === order.id}
                         className="hidden"
                         onChange={async (e) => {
                           const file = e.target.files?.[0];
-                          if (!file) return;
-                          const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
-                          await addPhotosToOrder(order.id, [
-                            { dataUrl, sizeBytes, docType: 'INITIAL_CONDITION', caption: 'Dokumentasi Tambahan' },
-                          ]);
+                          if (file) {
+                            await handleExistingOrderPhotoUpload(order.id, file, orderPhotoDocType);
+                          }
                           e.target.value = '';
                         }}
                       />
@@ -1268,18 +1630,27 @@ export const OrdersScreen: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-[11px] font-bold">Nama Pelanggan *</label>
+                <label className="mb-1 block text-[11px] font-bold">
+                  Nama Pelanggan <span className="text-[var(--error)]">*</span>
+                </label>
                 <input
                   type="text"
-                  required
                   value={customerName}
                   onChange={(e) => {
                     setCustomerName(e.target.value);
                     if (selectedCustomerId) setSelectedCustomerId('');
+                    if (fieldErrors.customerName) {
+                      setFieldErrors((prev) => ({ ...prev, customerName: undefined }));
+                    }
                   }}
                   placeholder="Contoh: Raka Pratama"
-                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
+                  className={`w-full rounded-xl border bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)] ${
+                    fieldErrors.customerName ? 'border-[var(--error)]' : 'border-[var(--border-default)]'
+                  }`}
                 />
+                {fieldErrors.customerName && (
+                  <p className="mt-1 text-[11px] font-semibold text-[var(--error)]">{fieldErrors.customerName}</p>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-[11px] font-bold">No. WhatsApp Pelanggan</label>
@@ -1295,17 +1666,23 @@ export const OrdersScreen: React.FC = () => {
           ) : (
             <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/30 p-2.5 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-[11px] font-bold">Pilih Mitra B2B / Reseller *</label>
+                <label className="mb-1 block text-[11px] font-bold">
+                  Pilih Mitra B2B / Reseller <span className="text-[var(--error)]">*</span>
+                </label>
                 <select
-                  required
                   value={selectedPartnerId}
                   onChange={(e) => {
                     const pid = e.target.value;
                     setSelectedPartnerId(pid);
+                    if (fieldErrors.selectedPartnerId) {
+                      setFieldErrors((prev) => ({ ...prev, selectedPartnerId: undefined }));
+                    }
                     const p = state.partners.find((x) => x.id === pid) ?? null;
                     applyPartnerPricingToDraftShoes('PARTNER', p);
                   }}
-                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs outline-none"
+                  className={`w-full rounded-xl border bg-[var(--surface-primary)] px-3 py-2 text-xs outline-none ${
+                    fieldErrors.selectedPartnerId ? 'border-[var(--error)]' : 'border-[var(--border-default)]'
+                  }`}
                 >
                   <option value="">-- Pilih Mitra Aktif --</option>
                   {state.partners
@@ -1316,6 +1693,9 @@ export const OrdersScreen: React.FC = () => {
                       </option>
                     ))}
                 </select>
+                {fieldErrors.selectedPartnerId && (
+                  <p className="mt-1 text-[11px] font-semibold text-[var(--error)]">{fieldErrors.selectedPartnerId}</p>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-[11px] font-bold">No. Referensi / Batch Mitra</label>
@@ -1426,17 +1806,32 @@ export const OrdersScreen: React.FC = () => {
                   {/* Shoe Identity */}
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <div>
-                      <label className="mb-1 block text-[11px] font-bold">Merk Sepatu *</label>
+                      <label className="mb-1 block text-[11px] font-bold">
+                        Merk Sepatu <span className="text-[var(--error)]">*</span>
+                      </label>
                       <input
                         type="text"
-                        required
                         value={shoe.brand}
-                        onChange={(e) =>
-                          setDraftShoes((prev) => prev.map((s, i) => (i === idx ? { ...s, brand: e.target.value } : s)))
-                        }
+                        onChange={(e) => {
+                          setDraftShoes((prev) => prev.map((s, i) => (i === idx ? { ...s, brand: e.target.value } : s)));
+                          if (fieldErrors.shoeBrands?.[idx]) {
+                            setFieldErrors((prev) => {
+                              const nextBrands = { ...(prev.shoeBrands ?? {}) };
+                              delete nextBrands[idx];
+                              return { ...prev, shoeBrands: nextBrands };
+                            });
+                          }
+                        }}
                         placeholder="Nike / Adidas / NB"
-                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none"
+                        className={`w-full rounded-xl border bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none ${
+                          fieldErrors.shoeBrands?.[idx] ? 'border-[var(--error)]' : 'border-[var(--border-default)]'
+                        }`}
                       />
+                      {fieldErrors.shoeBrands?.[idx] && (
+                        <p className="mt-1 text-[10px] font-semibold text-[var(--error)]">
+                          {fieldErrors.shoeBrands[idx]}
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="mb-1 block text-[11px] font-bold">Model / Seri</label>
@@ -1636,23 +2031,74 @@ export const OrdersScreen: React.FC = () => {
                         className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs outline-none"
                       />
                     </div>
-                    <div className="col-span-2 flex items-end justify-between gap-2 sm:col-span-1">
-                      <label className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs font-semibold">
-                        <Camera className="h-3.5 w-3.5" />
-                        <span>Foto Awal ({draftPhotos.filter((p) => p.targetShoeIndex === idx).length})</span>
+                    <div className="col-span-2 flex flex-wrap items-end gap-2 sm:col-span-1">
+                      <select
+                        value={draftPhotoDocType}
+                        onChange={(e) => setDraftPhotoDocType(e.target.value as OrderPhotoDocType)}
+                        aria-label="Kategori Foto Sepatu"
+                        className="min-h-[34px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1 text-[11px] font-semibold outline-none"
+                      >
+                        <option value="INITIAL_CONDITION">Foto Awal</option>
+                        <option value="DAMAGE_DETAIL">Foto Kerusakan</option>
+                        <option value="PROCESS">Foto Proses</option>
+                        <option value="FINAL_RESULT">Foto Hasil</option>
+                      </select>
+                      <label
+                        className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5 text-xs font-semibold ${
+                          uploadingDraftShoeIdx === idx ? 'pointer-events-none opacity-60' : ''
+                        }`}
+                      >
+                        {uploadingDraftShoeIdx === idx ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Camera className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {uploadingDraftShoeIdx === idx
+                            ? 'Mengunggah...'
+                            : `Foto (${draftPhotos.filter((p) => p.targetShoeIndex === idx).length})`}
+                        </span>
                         <input
                           type="file"
                           accept="image/*"
+                          disabled={uploadingDraftShoeIdx === idx}
                           className="hidden"
                           onChange={(e) => {
                             const file = e.target.files?.[0];
-                            if (file) handleDraftPhotoUpload(file, idx);
+                            if (file) void handleDraftPhotoUpload(file, idx, draftPhotoDocType);
                             e.target.value = '';
                           }}
                         />
                       </label>
                     </div>
                   </div>
+                  {draftPhotos.some((p) => p.targetShoeIndex === idx) && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {draftPhotos
+                        .filter((p) => p.targetShoeIndex === idx)
+                        .map((p) => (
+                          <div
+                            key={p.id}
+                            className="relative h-12 w-12 overflow-hidden rounded-lg border border-[var(--border-default)]"
+                          >
+                            <img
+                              src={p.dataUrl}
+                              alt={p.caption}
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setDraftPhotos((prev) => prev.filter((item) => item.id !== p.id))}
+                              className="absolute right-0.5 top-0.5 rounded bg-black/75 px-1 text-[9px] font-bold text-white"
+                              aria-label="Hapus foto draft"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1732,9 +2178,17 @@ export const OrdersScreen: React.FC = () => {
                 min={0}
                 max={totalBillDraft}
                 value={amountPaidRp}
-                onChange={(val) => setAmountPaidRp(Math.max(0, val))}
+                onChange={(val) => {
+                  setAmountPaidRp(Math.max(0, val));
+                  if (fieldErrors.amountPaidRp) {
+                    setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                  }
+                }}
                 className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-bold"
               />
+              {fieldErrors.amountPaidRp && (
+                <p className="mt-1 text-[11px] font-semibold text-[var(--error)]">{fieldErrors.amountPaidRp}</p>
+              )}
               <div className="mt-1 text-[10px] text-[var(--text-muted)]">
                 Status:{' '}
                 {amountPaidRp <= 0
@@ -1754,20 +2208,111 @@ export const OrdersScreen: React.FC = () => {
             className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none"
           />
 
-          <div className="flex justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
+          {/* Anti-Double-Input Feedback Banners */}
+          {duplicateWarningMsg && (
+            <div className="flex items-start gap-2 rounded-xl border border-[var(--warning)]/50 bg-[var(--warning-bg)] p-3 text-xs font-semibold text-[var(--warning)]">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{duplicateWarningMsg}</span>
+            </div>
+          )}
+
+          {submitStage === 'PROCESSING' && (
+            <div className="flex items-center gap-2 rounded-xl border border-[var(--info)]/40 bg-[var(--info-bg)] px-3 py-2 text-xs font-semibold text-[var(--info)]">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+              <span>Mohon tunggu, order sedang diproses. Jangan menutup halaman ini.</span>
+            </div>
+          )}
+
+          {submitStage === 'ERROR' && submitErrorMsg && (
+            <div className="flex items-start gap-2 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] p-3 text-xs font-semibold text-[var(--error)]">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{submitErrorMsg}</span>
+            </div>
+          )}
+
+          {submitStage === 'SUCCESS' && savedOrderSummary && (
+            <div className="space-y-2.5 rounded-xl border border-[#15803D]/40 bg-[var(--success-bg)] p-3 text-xs text-[var(--success)]">
+              <div className="flex items-center gap-2 font-extrabold">
+                <Check className="h-4 w-4 shrink-0" />
+                <span>ORDER BERHASIL DISIMPAN • No. Order: {savedOrderSummary.order.orderNumber}</span>
+              </div>
+              <p className="text-[11px] opacity-90">
+                Order telah tercatat di database workshop & masuk antrean FIFO. Gunakan tombol di bawah untuk mencetak kwitansi atau memulai order baru.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const saved = savedOrderSummary;
+                    setCreateOpen(false);
+                    resetCreateForm();
+                    openReceiptModal(saved.order, saved.shoes);
+                  }}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[#06243A] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#0B3452]"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  Buka Kwitansi & WA
+                </button>
+                <button
+                  type="button"
+                  onClick={resetCreateForm}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#15803D]/40 bg-white px-3 py-1.5 text-xs font-bold text-[#15803D]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Buat Order Baru
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
             <button
               type="button"
-              onClick={() => setCreateOpen(false)}
-              className="min-h-[40px] rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
+              disabled={submitStage === 'PROCESSING'}
+              onClick={() => {
+                if (submitStage === 'SUCCESS') {
+                  resetCreateForm();
+                }
+                setCreateOpen(false);
+              }}
+              className="min-h-[40px] rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold hover:bg-[var(--surface-secondary)] disabled:opacity-50"
             >
-              Batal
+              {submitStage === 'SUCCESS' ? 'Tutup' : 'Batal'}
             </button>
             <button
               type="submit"
-              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+              disabled={submitStage === 'PROCESSING' || submitStage === 'SUCCESS'}
+              className={`inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-2 text-xs font-bold transition-colors ${
+                submitStage === 'SUCCESS'
+                  ? 'bg-[#15803D] text-white opacity-95'
+                  : submitStage === 'ERROR'
+                    ? 'bg-[var(--error)] text-white hover:opacity-95'
+                    : submitStage === 'PROCESSING'
+                      ? 'bg-[var(--primary)] text-[var(--text-inverted)] opacity-75'
+                      : 'bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]'
+              }`}
             >
-              <CheckCircle2 className="h-4 w-4" />
-              Simpan Order & Buat Tiket
+              {submitStage === 'PROCESSING' ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  MENYIMPAN ORDER...
+                </>
+              ) : submitStage === 'SUCCESS' ? (
+                <>
+                  <Check className="h-4 w-4" />
+                  ORDER BERHASIL DISIMPAN
+                </>
+              ) : submitStage === 'ERROR' ? (
+                <>
+                  <AlertTriangle className="h-4 w-4" />
+                  GAGAL MENYIMPAN — COBA LAGI
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-4 w-4" />
+                  SIMPAN ORDER
+                </>
+              )}
             </button>
           </div>
         </form>
@@ -2975,6 +3520,135 @@ export const OrdersScreen: React.FC = () => {
             </div>
           </form>
         )}
+      </ModalDialog>
+
+      {/* Order Detail Modal (opened from Desktop Table) */}
+      <ModalDialog
+        open={Boolean(detailOrder)}
+        onClose={() => setDetailOrder(null)}
+        title={`Detail Order • ${detailOrder?.orderNumber ?? ''}`}
+        subtitle={
+          detailOrder
+            ? `${detailOrder.partnerName || detailOrder.customerName} • ${detailOrder.totalShoes} pasang`
+            : ''
+        }
+        maxWidthClass="max-w-2xl"
+      >
+        {detailOrder && (() => {
+          const liveOrder = state.orders.find((o) => o.id === detailOrder.id) ?? detailOrder;
+          const shoes = state.shoes.filter((s) => s.orderId === liveOrder.id);
+          const photos = state.orderPhotos.filter((p) => p.orderId === liveOrder.id);
+          return (
+            <div className="space-y-3.5 text-xs">
+              <div className="grid grid-cols-2 gap-2.5 rounded-xl bg-[var(--surface-secondary)] p-3 sm:grid-cols-3">
+                <div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Pelanggan / Mitra</div>
+                  <div className="font-bold">{liveOrder.partnerName || liveOrder.customerName}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Total Tagihan</div>
+                  <div className="font-mono-num font-extrabold">{formatRupiah(liveOrder.totalBillRp)}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Dibayar / Sisa</div>
+                  <div className="font-mono-num font-bold">
+                    {formatRupiah(liveOrder.amountPaidRp)} /{' '}
+                    <span className="text-[var(--error)]">
+                      {formatRupiah(Math.max(0, liveOrder.totalBillRp - liveOrder.amountPaidRp))}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {shoes.map((shoe) => {
+                  const sBadge = getStatusToneAndLabel(shoe.status);
+                  return (
+                    <div
+                      key={shoe.id}
+                      className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--border-default)] p-2.5 sm:flex-row sm:items-center"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {shoe.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
+                          <span className="font-mono-num font-extrabold">{shoe.shoeCode}</span>
+                          <StatusBadge label={sBadge.label} tone={sBadge.tone} />
+                          <LiveDeadlineBadge
+                            deadlineMillis={shoe.deadlineMillis}
+                            queueStatus={shoe.queueStatus}
+                            warningHours={state.settings.deadlineWarningHours}
+                            criticalHours={state.settings.deadlineCriticalHours}
+                            isCompleted={shoe.status === 'COMPLETED'}
+                            slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                          />
+                        </div>
+                        <div className="font-semibold">
+                          {shoe.brand} {shoe.model} • {shoe.serviceName}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          Tahap {shoe.currentStageIndex}/{shoe.totalStages} • Harga {formatRupiah(shoe.posPriceRp)}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setQrShoe(shoe)}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-semibold hover:bg-[var(--surface-secondary)]"
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                          QR
+                        </button>
+                        {!shoe.archived && (
+                          <button
+                            type="button"
+                            onClick={() => openStageEditorModal(shoe)}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-semibold hover:bg-[var(--surface-secondary)]"
+                          >
+                            <Layers className="h-3.5 w-3.5" />
+                            Tahap
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {photos.length > 0 && (
+                <div>
+                  <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                    Dokumentasi Foto ({photos.length})
+                  </div>
+                  <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
+                    {photos.map((ph) => (
+                      <button
+                        key={ph.id}
+                        type="button"
+                        onClick={() =>
+                          setLightbox({
+                            url: ph.imageDataUrl,
+                            caption: `${liveOrder.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}`,
+                          })
+                        }
+                        className="relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
+                      >
+                        <img
+                          src={ph.imageDataUrl}
+                          alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi'}
+                          loading="lazy"
+                          className="h-full w-full object-cover"
+                        />
+                        <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                          {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </ModalDialog>
     </div>
   );

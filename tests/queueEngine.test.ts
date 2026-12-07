@@ -658,3 +658,157 @@ test('Editable and resettable technician payroll & period reset', () => {
     engine.close();
   }
 });
+
+test('Firebase Google ID token verifier rejects missing or malformed tokens', async () => {
+  const { verifyFirebaseGoogleIdToken } = await import('../server/firebaseAuthVerify.ts');
+  await assert.rejects(
+    () => verifyFirebaseGoogleIdToken(''),
+    /Format token autentikasi Google tidak valid/
+  );
+  await assert.rejects(
+    () => verifyFirebaseGoogleIdToken('not.a.valid.jwt.token'),
+    /Format token autentikasi Google tidak valid/
+  );
+  const fakeHeader = Buffer.from(JSON.stringify({ alg: 'HS256', kid: 'abc' })).toString('base64url');
+  const fakePayload = Buffer.from(JSON.stringify({ email: 'shoesre7@gmail.com' })).toString('base64url');
+  await assert.rejects(
+    () => verifyFirebaseGoogleIdToken(`${fakeHeader}.${fakePayload}.sig`),
+    /Algoritma atau key ID token Google tidak valid/
+  );
+});
+
+test('Creating and editing custom wage workflow templates', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const now = Date.now();
+    const afterCreate = engine.saveServiceTemplate('acc_owner', {
+      id: 'tpl_custom_express',
+      code: 'REGLUE',
+      name: 'Reglue Express 2 Tahap',
+      description: 'Alur cepat khusus reglue ringan',
+      version: 1,
+      active: true,
+      stageConfigs: [
+        {
+          stageCode: 'CLEAN_PREP',
+          name: 'Prep Cepat',
+          description: 'Bersihkan lem lama',
+          orderIndex: 0,
+          tariffRp: 20_000,
+          estimatedMinutes: 20,
+          requiredSkill: 'REGLUE',
+          requirePhotoBefore: true,
+          requirePhotoProcess: false,
+          requirePhotoAfter: true,
+          requireQc: true,
+          active: true,
+        },
+        {
+          stageCode: 'PRESS_FINISH',
+          name: 'Press & Finish',
+          description: 'Lem dan press',
+          orderIndex: 1,
+          tariffRp: 25_000,
+          estimatedMinutes: 25,
+          requiredSkill: 'REGLUE',
+          requirePhotoBefore: false,
+          requirePhotoProcess: false,
+          requirePhotoAfter: true,
+          requireQc: true,
+          active: true,
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    }, false);
+
+    const createdTpl = afterCreate.templates.find((t) => t.id === 'tpl_custom_express');
+    assert.ok(createdTpl, 'Template baru harus tersimpan');
+    assert.equal(createdTpl.version, 1);
+    assert.equal(createdTpl.stageConfigs.length, 2);
+    assert.equal(createdTpl.stageConfigs[1].tariffRp, 25_000);
+
+    const afterEdit = engine.saveServiceTemplate('acc_owner', {
+      ...createdTpl,
+      name: 'Reglue Express Revisi',
+      stageConfigs: createdTpl.stageConfigs.map((st) => ({ ...st, tariffRp: 20_000 })),
+    }, false);
+
+    const editedTpl = afterEdit.templates.find((t) => t.id === 'tpl_custom_express');
+    assert.ok(editedTpl);
+    assert.equal(editedTpl.name, 'Reglue Express Revisi');
+    assert.equal(editedTpl.version, 2);
+    assert.ok(editedTpl.stageConfigs.every((st) => st.tariffRp === 20_000));
+  } finally {
+    engine.close();
+  }
+});
+
+test('Anti-double-input order creation: 5x duplicate clicks, cross-user idempotency, timeout check, and distinct orders for same customer', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const idemKey = 'ord_idem_test_001';
+
+    // 1. 5x rapid/duplicate submissions with the same idempotencyKey -> strictly 1 order created
+    const results = [];
+    for (let i = 0; i < 5; i += 1) {
+      results.push(
+        engine.createOrderWithShoes('acc_admin', {
+          idempotencyKey: idemKey,
+          customerName: 'Raka Anti-Double',
+          deadlineHours: 48,
+          shoes: [makeShoe('DEEP_CLEAN', 'Nike')],
+          billing: makeBilling({ amountPaidRp: 50_000 }),
+        })
+      );
+    }
+
+    assert.equal(results[0].deduplicated, false);
+    for (let i = 1; i < 5; i += 1) {
+      assert.equal(results[i].deduplicated, true);
+      assert.equal(results[i].order.id, results[0].order.id);
+      assert.equal(results[i].order.orderNumber, results[0].order.orderNumber);
+    }
+    assert.equal(results[4].snapshot.orders.length, 1);
+    assert.equal(results[4].snapshot.shoes.length, 1);
+
+    // 2. Cross-user duplicate submission (Owner tries the exact same idempotencyKey) -> still 1 order, deduplicated
+    const crossUserRes = engine.createOrderWithShoes('acc_owner', {
+      idempotencyKey: idemKey,
+      customerName: 'Raka Anti-Double',
+      deadlineHours: 48,
+      shoes: [makeShoe('DEEP_CLEAN', 'Nike')],
+      billing: makeBilling({ amountPaidRp: 50_000 }),
+    });
+    assert.equal(crossUserRes.deduplicated, true);
+    assert.equal(crossUserRes.order.id, results[0].order.id);
+    assert.equal(crossUserRes.snapshot.orders.length, 1);
+
+    // 3. Timeout verification lookup: existing key found, unknown key not found
+    const lookupFound = engine.findOrderByIdempotencyKey('acc_admin', idemKey);
+    assert.equal(lookupFound.found, true);
+    assert.equal(lookupFound.order?.id, results[0].order.id);
+    assert.equal(lookupFound.shoes?.length, 1);
+
+    const lookupMissing = engine.findOrderByIdempotencyKey('acc_admin', 'ord_idem_not_saved_yet');
+    assert.equal(lookupMissing.found, false);
+
+    // 4. Same customer submitting a genuinely different second order (new idempotencyKey) MUST succeed
+    const secondDistinctOrder = engine.createOrderWithShoes('acc_owner', {
+      idempotencyKey: 'ord_idem_test_002',
+      customerName: 'Raka Anti-Double',
+      deadlineHours: 48,
+      shoes: [makeShoe('REGLUE', 'Adidas')],
+      billing: makeBilling({ amountPaidRp: 60_000 }),
+    });
+    assert.equal(secondDistinctOrder.deduplicated, false);
+    assert.notEqual(secondDistinctOrder.order.id, results[0].order.id);
+    assert.equal(secondDistinctOrder.snapshot.orders.length, 2);
+    assert.equal(secondDistinctOrder.snapshot.shoes.length, 2);
+  } finally {
+    engine.close();
+  }
+});
+
+
+

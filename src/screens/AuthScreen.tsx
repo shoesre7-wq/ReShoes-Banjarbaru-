@@ -1,14 +1,50 @@
 import React, { useState } from 'react';
-import { Crown, Mail, Monitor, Moon, ShieldCheck, Sun, UserCheck, ArrowRight } from 'lucide-react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Crown,
+  Mail,
+  Monitor,
+  Moon,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  Sun,
+  UserCheck,
+} from 'lucide-react';
 import { ReShoesCard, StatusBadge } from '../components/SharedComponents';
 import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
+import { isAndroidGoogleBridgeAvailable } from '../services/gmailAuth';
 import { useReShoes } from '../store/ReShoesContext';
 import { APP_ROLE_LABELS } from '../types/models';
+
+const GoogleGIcon: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
+  <svg viewBox="0 0 48 48" className={className} aria-hidden="true">
+    <path
+      fill="#EA4335"
+      d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+    />
+    <path
+      fill="#4285F4"
+      d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+    />
+    <path
+      fill="#34A853"
+      d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+    />
+  </svg>
+);
 
 export const AuthScreen: React.FC = () => {
   const {
     state,
-    loginWithEmail,
+    connectedGmail,
+    connectAndLoginWithGmail,
+    disconnectGmailAccount,
     setAppearanceMode,
     isStandaloneApp,
     serverUrl,
@@ -19,7 +55,6 @@ export const AuthScreen: React.FC = () => {
     connectionStatus,
   } = useReShoes();
 
-  const [emailInput, setEmailInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -32,26 +67,24 @@ export const AuthScreen: React.FC = () => {
   const ownerMember =
     activeMembers.find((m) => m.role === 'OWNER') ??
     state.members.find((m) => m.role === 'OWNER');
-  const ownerEmail = ownerMember?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL;
+  const ownerEmail = (ownerMember?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL).toLowerCase();
+  const usingNativePhoneBridge = isAndroidGoogleBridgeAvailable();
 
-  const submitEmailLogin = async (targetEmail: string) => {
+  const connectedEmailLower = connectedGmail.email?.toLowerCase() ?? '';
+  const connectedIsRegistered = Boolean(
+    connectedEmailLower &&
+      (activeMembers.some((m) => m.email.trim().toLowerCase() === connectedEmailLower) ||
+        pendingInvites.some((inv) => inv.email.trim().toLowerCase() === connectedEmailLower))
+  );
+
+  const handleGmailConnectAndLogin = async (forcePickAccount: boolean) => {
     setFormError(null);
-    const cleaned = targetEmail.trim().toLowerCase();
-    if (!cleaned || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) {
-      setFormError('Masukkan alamat email yang valid (contoh: nama@email.com).');
-      return;
-    }
     setSubmitting(true);
-    const res = await loginWithEmail(cleaned);
+    const res = await connectAndLoginWithGmail(forcePickAccount);
     setSubmitting(false);
     if (!res.ok) {
-      setFormError(res.error ?? 'Email belum terdaftar atau belum diundang oleh Owner.');
+      setFormError(res.error ?? 'Gagal masuk menggunakan akun Gmail perangkat.');
     }
-  };
-
-  const handleEmailFormSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await submitEmailLogin(emailInput);
   };
 
   return (
@@ -110,73 +143,129 @@ export const AuthScreen: React.FC = () => {
           </div>
         </div>
 
-        {/* Email Login + Owner Unrestricted Access */}
+        {/* Connected Phone Gmail Login + Owner Unrestricted Access */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
           <ReShoesCard className="space-y-4 lg:col-span-3">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <h2 className="text-base font-extrabold">Login Sederhana dengan Email</h2>
+                <h2 className="text-base font-extrabold">Login Wajib Terhubung Akun Gmail di HP</h2>
                 <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Cukup masukkan email Anda yang sudah terdaftar atau diundang Owner di aplikasi (tanpa PIN).
+                  Hubungkan akun Gmail yang aktif di perangkat Anda untuk masuk ke workshop secara aman (tanpa PIN).
                 </p>
               </div>
               <span className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-bold text-[var(--brand-gold)]">
-                <Mail className="h-3.5 w-3.5" />
-                Email Login
+                <Smartphone className="h-3.5 w-3.5" />
+                {usingNativePhoneBridge ? 'Gmail HP Android' : 'Google Sign-In'}
               </span>
             </div>
 
-            <form onSubmit={(e) => void handleEmailFormSubmit(e)} className="space-y-3">
-              <div>
-                <label htmlFor="reshoes-login-email" className="mb-1.5 block text-xs font-bold">
-                  Email Terdaftar / Undangan
-                </label>
-                <div className="relative">
-                  <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
-                  <input
-                    id="reshoes-login-email"
-                    type="email"
-                    list="reshoes-registered-emails"
-                    required
-                    autoFocus
-                    value={emailInput}
-                    onChange={(e) => {
-                      setEmailInput(e.target.value);
-                      if (formError) setFormError(null);
-                    }}
-                    placeholder="Ketik atau pilih email terdaftar Anda..."
-                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] py-2.5 pl-9 pr-3 text-sm outline-none focus:border-[var(--primary)]"
+            {/* Connection Status Box */}
+            <div
+              className={`rounded-2xl border p-3.5 text-xs ${
+                connectedGmail.connected
+                  ? 'border-[var(--success)]/40 bg-[var(--success-bg)]/50'
+                  : 'border-[var(--border-default)] bg-[var(--surface-secondary)]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white shadow-sm">
+                    <GoogleGIcon className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-1.5 font-extrabold text-[var(--text-primary)]">
+                      {connectedGmail.checking ? (
+                        'Memeriksa koneksi Gmail perangkat...'
+                      ) : connectedGmail.connected ? (
+                        <>
+                          <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
+                          <span>Akun Gmail Terhubung</span>
+                        </>
+                      ) : (
+                        'Belum Terhubung ke Akun Gmail'
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {connectedGmail.connected && connectedGmail.email ? (
+                        <span className="font-mono-num font-bold text-[var(--text-primary)]">
+                          {connectedGmail.email}
+                        </span>
+                      ) : (
+                        'Ketuk tombol di bawah untuk memilih & menghubungkan Gmail di HP Anda.'
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {connectedGmail.connected && (
+                  <StatusBadge
+                    label={connectedIsRegistered ? 'Terdaftar di Workshop' : 'Belum Diundang'}
+                    tone={connectedIsRegistered ? 'success' : 'warning'}
                   />
-                  <datalist id="reshoes-registered-emails">
-                    {activeMembers.map((m) => (
-                      <option key={m.id} value={m.email}>
-                        {m.displayName} ({APP_ROLE_LABELS[m.role]})
-                      </option>
-                    ))}
-                    {pendingInvites.map((inv) => (
-                      <option key={inv.id} value={inv.email}>
-                        {inv.displayName} (Undangan {APP_ROLE_LABELS[inv.role]})
-                      </option>
-                    ))}
-                  </datalist>
-                </div>
+                )}
               </div>
+            </div>
 
-              {formError && (
-                <div className="rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2 text-xs font-semibold text-[var(--error)]">
-                  {formError}
-                </div>
+            {formError && (
+              <div className="rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2 text-xs font-semibold text-[var(--error)]">
+                {formError}
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              {connectedGmail.connected && connectedGmail.email ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleGmailConnectAndLogin(false)}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-extrabold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60"
+                  >
+                    <UserCheck className="h-4 w-4" />
+                    {submitting
+                      ? 'Memverifikasi Koneksi Gmail...'
+                      : `Masuk dengan ${connectedGmail.email}`}
+                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => void handleGmailConnectAndLogin(true)}
+                      className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-white px-3.5 py-2 text-xs font-bold text-[#1F2937] shadow-sm hover:bg-slate-50 disabled:opacity-60"
+                    >
+                      <GoogleGIcon className="h-4 w-4" />
+                      Ganti / Pilih Akun Gmail Lain di HP
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => {
+                        setFormError(null);
+                        void disconnectGmailAccount();
+                      }}
+                      className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Putus
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={submitting || connectedGmail.checking}
+                  onClick={() => void handleGmailConnectAndLogin(true)}
+                  className="inline-flex min-h-[46px] w-full items-center justify-center gap-2.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-[#1F2937] shadow-sm transition-colors hover:bg-slate-50 disabled:opacity-60"
+                >
+                  <GoogleGIcon className="h-5 w-5" />
+                  <span>
+                    {submitting
+                      ? 'Menghubungkan Akun Gmail...'
+                      : 'Hubungkan & Masuk dengan Akun Gmail'}
+                  </span>
+                </button>
               )}
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-extrabold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60"
-              >
-                <UserCheck className="h-4 w-4" />
-                {submitting ? 'Memverifikasi Email...' : 'Masuk dengan Email'}
-              </button>
-            </form>
+            </div>
           </ReShoesCard>
 
           <ReShoesCard className="flex flex-col justify-between gap-4 border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/20 lg:col-span-2">
@@ -191,30 +280,36 @@ export const AuthScreen: React.FC = () => {
                 </div>
               </div>
               <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                Owner (<span className="font-mono-num font-semibold text-[var(--text-primary)]">{ownerEmail}</span>) dapat masuk langsung, mengundang atau mengatur email user, serta masuk ke akun Admin maupun Teknisi mana pun kapan saja.
+                Setelah terhubung dengan Gmail Owner (
+                <span className="font-mono-num font-semibold text-[var(--text-primary)]">{ownerEmail}</span>
+                ), Owner dapat mengundang user via Gmail dan berpindah masuk ke seluruh akun Admin maupun Teknisi kapan saja.
               </p>
             </div>
 
             <button
               type="button"
               disabled={submitting}
-              onClick={() => void submitEmailLogin(ownerEmail)}
+              onClick={() =>
+                void handleGmailConnectAndLogin(connectedEmailLower !== ownerEmail)
+              }
               className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[#E5B339] px-4 py-2.5 text-xs font-extrabold text-[#101C28] shadow-sm hover:opacity-95 disabled:opacity-60"
             >
               <ShieldCheck className="h-4 w-4" />
-              Masuk Langsung sebagai Owner
+              {connectedEmailLower === ownerEmail
+                ? 'Masuk Langsung sebagai Owner'
+                : 'Hubungkan Gmail Owner'}
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </ReShoesCard>
         </div>
 
-        {/* Registered Workshop Accounts & Pending Invites Directory */}
+        {/* Registered & Invited Email Directory (Informational) */}
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-extrabold">Pilih Cepat Email Terdaftar</h3>
+              <h3 className="text-sm font-extrabold">Daftar Email Terdaftar &amp; Undangan Workshop</h3>
               <p className="text-xs text-[var(--text-secondary)]">
-                Ketuk akun Anda untuk langsung masuk menggunakan email yang terdaftar atau diundang Owner.
+                Pastikan HP Anda terhubung ke salah satu akun Gmail di bawah ini saat login.
               </p>
             </div>
             <div className="flex items-center gap-1.5">
@@ -229,14 +324,17 @@ export const AuthScreen: React.FC = () => {
             {activeMembers.map((member) => {
               const isOwnerRole = member.role === 'OWNER';
               const isAdminRole = member.role === 'ADMIN' || member.role === 'QC_INSPECTOR';
+              const isThisConnected =
+                connectedEmailLower !== '' && member.email.trim().toLowerCase() === connectedEmailLower;
               return (
                 <ReShoesCard
                   key={member.id}
-                  onClick={() => {
-                    setEmailInput(member.email);
-                    void submitEmailLogin(member.email);
-                  }}
-                  className="flex flex-col justify-between gap-3 hover:bg-[var(--surface-secondary)]/50"
+                  onClick={() => void handleGmailConnectAndLogin(!isThisConnected)}
+                  className={`flex flex-col justify-between gap-3 ${
+                    isThisConnected
+                      ? 'border-2 border-[var(--success)]/70 bg-[var(--success-bg)]/35'
+                      : 'hover:bg-[var(--surface-secondary)]/50'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-3">
@@ -263,12 +361,16 @@ export const AuthScreen: React.FC = () => {
                   </div>
 
                   <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--success)]">
+                    <span
+                      className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                        isThisConnected ? 'text-[var(--success)]' : 'text-[var(--text-muted)]'
+                      }`}
+                    >
                       <Mail className="h-3 w-3" />
-                      Email Terdaftar
+                      {isThisConnected ? 'Gmail Terhubung di HP' : 'Wajib Login Gmail'}
                     </span>
                     <span className="inline-flex items-center gap-1 font-bold text-[var(--primary)]">
-                      Masuk
+                      {isThisConnected ? 'Masuk' : 'Hubungkan'}
                       <ArrowRight className="h-3.5 w-3.5" />
                     </span>
                   </div>
@@ -276,40 +378,41 @@ export const AuthScreen: React.FC = () => {
               );
             })}
 
-            {pendingInvites.map((inv) => (
-              <ReShoesCard
-                key={inv.id}
-                onClick={() => {
-                  setEmailInput(inv.email);
-                  void submitEmailLogin(inv.email);
-                }}
-                className="flex flex-col justify-between gap-3 border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/15 hover:bg-[var(--primary-tint)]/25"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-3">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--warning-bg)] text-xs font-extrabold text-[var(--warning)]">
-                      {inv.slotCode}
+            {pendingInvites.map((inv) => {
+              const isThisConnected =
+                connectedEmailLower !== '' && inv.email.trim().toLowerCase() === connectedEmailLower;
+              return (
+                <ReShoesCard
+                  key={inv.id}
+                  onClick={() => void handleGmailConnectAndLogin(!isThisConnected)}
+                  className="flex flex-col justify-between gap-3 border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/15 hover:bg-[var(--primary-tint)]/25"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--warning-bg)] text-xs font-extrabold text-[var(--warning)]">
+                        {inv.slotCode}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-bold text-[var(--text-primary)]">{inv.displayName}</div>
+                        <div className="truncate text-[11px] text-[var(--text-muted)]">{inv.email}</div>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-bold text-[var(--text-primary)]">{inv.displayName}</div>
-                      <div className="truncate text-[11px] text-[var(--text-muted)]">{inv.email}</div>
-                    </div>
+                    <StatusBadge label={APP_ROLE_LABELS[inv.role]} tone="warning" />
                   </div>
-                  <StatusBadge label={APP_ROLE_LABELS[inv.role]} tone="warning" />
-                </div>
 
-                <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--warning)]">
-                    <Mail className="h-3 w-3" />
-                    Diundang Owner (Aktivasi 1x Klik)
-                  </span>
-                  <span className="inline-flex items-center gap-1 font-bold text-[var(--primary)]">
-                    Masuk
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </span>
-                </div>
-              </ReShoesCard>
-            ))}
+                  <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--warning)]">
+                      <Mail className="h-3 w-3" />
+                      {isThisConnected ? 'Undangan Siap Diaktifkan' : 'Diundang Owner (Gmail)'}
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-bold text-[var(--primary)]">
+                      {isThisConnected ? 'Aktivasi' : 'Hubungkan'}
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </span>
+                  </div>
+                </ReShoesCard>
+              );
+            })}
           </div>
         </div>
 

@@ -68,6 +68,16 @@ function formatElapsed(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+const ElapsedWorkTimer: React.FC<{ startedAtMillis?: number | null }> = React.memo(({ startedAtMillis }) => {
+  const [tick, setTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!startedAtMillis) return;
+    const id = setInterval(() => setTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [startedAtMillis]);
+  return <>{startedAtMillis ? formatElapsed(tick - startedAtMillis) : '00:00'}</>;
+});
+
 function formatWaitDuration(fromMillis: number, nowMillis: number): string {
   const diffMin = Math.max(0, Math.floor((nowMillis - fromMillis) / 60_000));
   if (diffMin < 60) return `${diffMin} mnt`;
@@ -183,7 +193,7 @@ export const ProductionQueueScreen: React.FC = () => {
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    const id = setInterval(() => setNowTick(Date.now()), 30_000);
     return () => clearInterval(id);
   }, []);
 
@@ -731,7 +741,7 @@ export const ProductionQueueScreen: React.FC = () => {
                       {(activeTask?.status === 'IN_PROGRESS' || activeTask?.status === 'REWORK') && (
                         <span className="font-mono-num inline-flex items-center gap-1 rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--warning)]">
                           <Clock className="h-2.5 w-2.5" />
-                          {activeTask.startedAtMillis ? formatElapsed(nowTick - activeTask.startedAtMillis) : '00:00'}
+                          <ElapsedWorkTimer startedAtMillis={activeTask.startedAtMillis} />
                         </span>
                       )}
                     </div>
@@ -943,13 +953,13 @@ export const ProductionQueueScreen: React.FC = () => {
               </div>
 
               {modalPhotos.length > 0 && (
-                <div className="mt-3 grid grid-cols-4 gap-2">
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {modalPhotos.map((ph) => (
                     <div
                       key={ph.id}
                       className="relative aspect-square overflow-hidden rounded-lg border border-[var(--border-default)]"
                     >
-                      <img src={ph.imageDataUrl} alt={ph.photoType} className="h-full w-full object-cover" />
+                      <img src={ph.imageDataUrl} alt={ph.photoType} loading="lazy" className="h-full w-full object-cover" />
                       <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1 text-[9px] font-bold text-white">
                         {ph.photoType}
                       </span>

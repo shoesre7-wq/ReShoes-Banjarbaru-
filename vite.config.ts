@@ -4,6 +4,9 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  optimizeDeps: {
+    include: ['react', 'react-dom', 'lucide-react', 'qrcode.react', 'firebase/app', 'firebase/auth'],
+  },
   server: {
     host: '0.0.0.0',
     port: 3000,

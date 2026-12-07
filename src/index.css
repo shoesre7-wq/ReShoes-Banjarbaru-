@@ -2,71 +2,101 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --bg: #F4F5F8;
+  --bg: #F4F6F7;
   --surface-primary: #FFFFFF;
-  --surface-secondary: #EEF0F5;
-  --surface-elevated: #E3E7EF;
-  --surface-glass: rgba(255, 255, 255, 0.82);
-  --deep-navy: #0B1524;
-  --brand-gold: #E5B339;
-  --primary: #0F1D32;
-  --primary-hover: #1A2E4C;
-  --primary-tint: #FEF6DD;
-  --text-primary: #0F172A;
-  --text-secondary: #475569;
-  --text-muted: #64748B;
+  --surface-secondary: #EDF1F4;
+  --surface-elevated: #E3E8ED;
+  --surface-glass: rgba(255, 255, 255, 0.94);
+  --deep-navy: #06243A;
+  --dark-navy: #031827;
+  --brand-gold: #F5C744;
+  --soft-gold: #E7B83F;
+  --primary: #06243A;
+  --primary-hover: #0B3452;
+  --primary-tint: #FEF6DC;
+  --text-primary: #06243A;
+  --text-secondary: #3E5263;
+  --text-muted: #667887;
   --text-inverted: #FFFFFF;
-  --border-default: #DCE2EC;
-  --border-strong: #BCC6D6;
-  --divider-subtle: #E8ECF3;
-  --success: #16A34A;
+  --border-default: #D9E0E5;
+  --border-strong: #B8C4CE;
+  --divider-subtle: #E6EBEF;
+  --success: #15803D;
   --success-bg: #E7F7ED;
-  --warning: #D97706;
+  --warning: #B45309;
   --warning-bg: #FEF3C7;
   --error: #DC2626;
   --error-bg: #FEE2E2;
-  --info: #0284C7;
+  --info: #0369A1;
   --info-bg: #E0F2FE;
   --accent-purple: #6D28D9;
   --accent-purple-bg: #EFEAFA;
 }
 
 .dark {
-  --bg: #070D17;
-  --surface-primary: #0D1726;
-  --surface-secondary: #132136;
-  --surface-elevated: #1A2B45;
-  --surface-glass: rgba(13, 23, 38, 0.78);
-  --deep-navy: #09111E;
-  --brand-gold: #FACC15;
-  --primary: #FACC15;
-  --primary-hover: #FDE047;
-  --primary-tint: rgba(250, 204, 21, 0.14);
-  --text-primary: #F1F5F9;
-  --text-secondary: #B6C2D4;
-  --text-muted: #8293AB;
-  --text-inverted: #070D17;
-  --border-default: rgba(148, 163, 184, 0.16);
-  --border-strong: rgba(148, 163, 184, 0.30);
-  --divider-subtle: rgba(148, 163, 184, 0.10);
+  --bg: #031827;
+  --surface-primary: #06243A;
+  --surface-secondary: #0B2E48;
+  --surface-elevated: #113A59;
+  --surface-glass: rgba(6, 36, 58, 0.92);
+  --deep-navy: #06243A;
+  --dark-navy: #031827;
+  --brand-gold: #F5C744;
+  --soft-gold: #E7B83F;
+  --primary: #F5C744;
+  --primary-hover: #E7B83F;
+  --primary-tint: rgba(245, 199, 68, 0.14);
+  --text-primary: #FFFFFF;
+  --text-secondary: #D9E0E5;
+  --text-muted: #93A4B3;
+  --text-inverted: #031827;
+  --border-default: rgba(217, 224, 229, 0.16);
+  --border-strong: rgba(217, 224, 229, 0.30);
+  --divider-subtle: rgba(217, 224, 229, 0.10);
   --success: #22C55E;
-  --success-bg: rgba(34, 197, 94, 0.14);
-  --warning: #F59E0B;
-  --warning-bg: rgba(245, 158, 11, 0.14);
+  --success-bg: rgba(34, 197, 94, 0.15);
+  --warning: #F5C744;
+  --warning-bg: rgba(245, 199, 68, 0.16);
   --error: #EF4444;
-  --error-bg: rgba(239, 68, 68, 0.15);
+  --error-bg: rgba(239, 68, 68, 0.16);
   --info: #38BDF8;
-  --info-bg: rgba(56, 189, 248, 0.14);
+  --info-bg: rgba(56, 189, 248, 0.15);
   --accent-purple: #A78BFA;
-  --accent-purple-bg: rgba(167, 139, 250, 0.15);
+  --accent-purple-bg: rgba(167, 139, 250, 0.16);
 }
 
 @layer base {
   html, body {
     background-color: var(--bg);
     color: var(--text-primary);
-    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    font-family: "Poppins", system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+
+  button, [role="button"], label[for], a {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button {
+    cursor: pointer;
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 120ms ease, opacity 150ms ease;
+  }
+
+  button:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--brand-gold);
+    outline-offset: 1px;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
   }
 }
 
@@ -79,7 +109,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle Bento + Glass + Grain surfaces */
+/* Minimalist crisp card & subtle background texture */
 .bg-grain-canvas {
   position: relative;
 }
@@ -90,23 +120,23 @@
   inset: 0;
   pointer-events: none;
   z-index: 0;
-  opacity: 0.032;
+  opacity: 0.02;
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
 }
 
 @layer components {
   .bento-glass {
     background-color: var(--surface-glass);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     border: 1px solid var(--border-default);
   }
 }
 
 .dark .bento-hero-glow {
   background-image:
-    radial-gradient(640px 260px at 12% 0%, rgba(250, 204, 21, 0.10), transparent 65%),
-    radial-gradient(540px 240px at 88% 15%, rgba(56, 189, 248, 0.08), transparent 65%);
+    radial-gradient(640px 260px at 12% 0%, rgba(245, 199, 68, 0.11), transparent 65%),
+    radial-gradient(540px 240px at 88% 15%, rgba(56, 189, 248, 0.07), transparent 65%);
 }
 
 @media print {

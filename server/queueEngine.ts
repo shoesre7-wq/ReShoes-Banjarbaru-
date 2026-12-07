@@ -123,6 +123,7 @@ export interface ServerStateSnapshot {
   queueOverrides: ProductionQueueOverride[];
   productionAuditLogs: ProductionAuditLog[];
   serverTimestamp: number;
+  stateVersion?: number;
 }
 
 export class QueueEngineError extends Error {
@@ -146,6 +147,8 @@ const CURRENT_APP_BUILD_TAG = '2026.12.04-r1';
 export class ProductionQueueEngine {
   private db: DatabaseSync;
   private dbFilePath: string;
+  private stateVersion = 1;
+  private cachedSessionLookup: { version: number; byId: Map<string, WorkshopMember> } | null = null;
   public readonly freshDatabaseOnBoot: boolean;
   public readonly upgradedOnBoot: boolean;
 
@@ -166,6 +169,9 @@ export class ProductionQueueEngine {
       this.recoverCorruptDatabase(targetPath);
     }
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA temp_store = MEMORY;');
+    this.db.exec('PRAGMA cache_size = -16000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
     const hasSettingsRow = Boolean(this.db.prepare("SELECT 1 FROM app_kv WHERE key = 'settings' LIMIT 1").get());
@@ -175,6 +181,33 @@ export class ProductionQueueEngine {
     this.upgradedOnBoot = this.createPreUpdateBackupIfNeeded();
     this.seedDefaultsIfEmpty();
     this.migrateLegacyPinsAndBootstrap();
+  }
+
+  getStateVersion(): number {
+    return this.stateVersion;
+  }
+
+  getActiveMemberForSession(memberId: string): { member: WorkshopMember | null; hasActiveOwner: (ownerId: string) => boolean } {
+    if (!this.cachedSessionLookup || this.cachedSessionLookup.version !== this.stateVersion) {
+      const members = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers());
+      const byId = new Map<string, WorkshopMember>();
+      for (const m of members) {
+        if (m.active) {
+          const { pinCode: _omit, ...rest } = m;
+          void _omit;
+          byId.set(m.id, rest as WorkshopMember);
+        }
+      }
+      this.cachedSessionLookup = { version: this.stateVersion, byId };
+    }
+    const byId = this.cachedSessionLookup.byId;
+    return {
+      member: byId.get(memberId) ?? null,
+      hasActiveOwner: (ownerId: string) => {
+        const owner = byId.get(ownerId);
+        return Boolean(owner && owner.role === 'OWNER' && owner.active);
+      },
+    };
   }
 
   getAppBuildTag(): string {
@@ -756,11 +789,15 @@ export class ProductionQueueEngine {
 
   private runTx<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
+    const prevVersion = this.stateVersion;
+    this.stateVersion += 1;
     try {
       const result = fn();
       this.db.exec('COMMIT');
+      this.cachedSessionLookup = null;
       return result;
     } catch (err) {
+      this.stateVersion = prevVersion;
       try {
         this.db.exec('ROLLBACK');
       } catch {
@@ -1172,6 +1209,7 @@ export class ProductionQueueEngine {
       queueOverrides,
       productionAuditLogs,
       serverTimestamp: now,
+      stateVersion: this.stateVersion,
     };
   }
 
@@ -1823,6 +1861,7 @@ export class ProductionQueueEngine {
   createOrderWithShoes(
     actorId: string | undefined,
     params: {
+      idempotencyKey?: string;
       customerName: string;
       customerPhone?: string;
       notes?: string;
@@ -1841,8 +1880,9 @@ export class ProductionQueueEngine {
         isPrimary?: boolean;
       }>;
     }
-  ): { order: Order; snapshot: ServerStateSnapshot } {
+  ): { order: Order; shoes: Shoe[]; snapshot: ServerStateSnapshot; deduplicated?: boolean } {
     const actor = this.requireManager(actorId);
+    const idempotencyKey = params.idempotencyKey?.trim() || undefined;
     if (!params.customerName.trim() || params.shoes.length === 0) {
       throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan / mitra dan minimal 1 pasang sepatu wajib diisi.');
     }
@@ -1878,6 +1918,35 @@ export class ProductionQueueEngine {
     };
 
     return this.runTx(() => {
+      if (idempotencyKey) {
+        const dup = this.db
+          .prepare('SELECT response_json FROM idempotency_keys WHERE key = ?')
+          .get(idempotencyKey) as { response_json: string } | undefined;
+        if (dup) {
+          const parsed = JSON.parse(dup.response_json) as { orderId?: string; order?: Order };
+          const existingOrderId = parsed.orderId ?? parsed.order?.id;
+          const existingOrderRow = existingOrderId
+            ? (this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(existingOrderId) as
+                | { data_json: string }
+                | undefined)
+            : undefined;
+          if (existingOrderRow) {
+            const existingOrder = JSON.parse(existingOrderRow.data_json) as Order;
+            const existingShoes = (
+              this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(existingOrder.id) as Array<{
+                data_json: string;
+              }>
+            ).map((r) => JSON.parse(r.data_json) as Shoe);
+            return {
+              order: existingOrder,
+              shoes: existingShoes,
+              snapshot: this.getFullSnapshot(),
+              deduplicated: true,
+            };
+          }
+        }
+      }
+
       const now = params.createdAtOverride ?? Date.now();
       const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
       const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
@@ -2303,8 +2372,50 @@ export class ProductionQueueEngine {
         `Order ${orderNumber} [${entityType}] masuk antrean (${createdShoes.length} pair, total Rp${totalBill.toLocaleString('id-ID')})`
       );
 
-      return { order: newOrder, snapshot: this.getFullSnapshot() };
+      if (idempotencyKey) {
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO idempotency_keys (key, action, actor_id, response_json, created_at) VALUES (?, ?, ?, ?, ?)'
+          )
+          .run(idempotencyKey, 'CREATE_ORDER', actor.id, JSON.stringify({ orderId: newOrder.id, orderNumber }), now);
+      }
+
+      return { order: newOrder, shoes: createdShoes, snapshot: this.getFullSnapshot(), deduplicated: false };
     });
+  }
+
+  findOrderByIdempotencyKey(
+    actorId: string | undefined,
+    idempotencyKey: string
+  ): { found: boolean; order?: Order; shoes?: Shoe[]; snapshot?: ServerStateSnapshot } {
+    this.requireActor(actorId);
+    const cleanKey = idempotencyKey.trim();
+    if (!cleanKey) return { found: false };
+    const row = this.db
+      .prepare('SELECT response_json FROM idempotency_keys WHERE key = ? AND action = ?')
+      .get(cleanKey, 'CREATE_ORDER') as { response_json: string } | undefined;
+    if (!row) return { found: false };
+    try {
+      const parsed = JSON.parse(row.response_json) as { orderId?: string; order?: Order };
+      const orderId = parsed.orderId ?? parsed.order?.id;
+      if (!orderId) return { found: false };
+      const orderRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(orderId) as
+        | { data_json: string }
+        | undefined;
+      if (!orderRow) return { found: false };
+      const order = JSON.parse(orderRow.data_json) as Order;
+      const shoes = (
+        this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(order.id) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as Shoe);
+      return {
+        found: true,
+        order,
+        shoes,
+        snapshot: this.getFullSnapshot(),
+      };
+    } catch {
+      return { found: false };
+    }
   }
 
   /**
@@ -4516,10 +4627,20 @@ export class ProductionQueueEngine {
     if (!template.stageConfigs?.length || activeStages.length === 0) {
       throw new QueueEngineError(400, 'INVALID_TEMPLATE', 'Template wajib memiliki minimal 1 tahapan aktif.');
     }
+    const cleanName = (template.name ?? '').trim();
+    if (!cleanName) {
+      throw new QueueEngineError(400, 'INVALID_TEMPLATE', 'Nama template alur kerja wajib diisi.');
+    }
 
     return this.runTx(() => {
       const now = Date.now();
       const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+      const cleanId =
+        (template.id ?? '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .slice(0, 64) || `tpl_custom_${now.toString(36)}`;
+      const existingTpl = templates.find((t) => t.id === cleanId);
       const seenCodes = new Set<string>();
       const normalizedStages = template.stageConfigs.map((st, idx) => {
         const rawBase = (st.stageCode || st.name)
@@ -4547,17 +4668,21 @@ export class ProductionQueueEngine {
 
       const nextTpl: ServiceTemplate = {
         ...template,
-        version: (template.version ?? 1) + 1,
+        id: cleanId,
+        name: cleanName,
+        description: template.description?.trim() ?? '',
+        version: existingTpl ? (existingTpl.version ?? 1) + 1 : 1,
         stageConfigs: normalizedStages,
+        createdAt: existingTpl?.createdAt ?? template.createdAt ?? now,
         updatedAt: now,
       };
-      const nextTemplates = templates.some((t) => t.id === nextTpl.id)
+      const nextTemplates = existingTpl
         ? templates.map((t) => (t.id === nextTpl.id ? nextTpl : t))
         : [...templates, nextTpl];
       this.setKv('templates', nextTemplates, now);
 
       let syncedCount = 0;
-      if (syncActiveRates) {
+      if (syncActiveRates && nextTpl.active) {
         const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
         const technicians = this.getKv<Technician[]>('technicians', []);
         const stageMap = new Map(normalizedStages.map((s) => [s.stageCode, s]));

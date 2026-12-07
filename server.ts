@@ -2,9 +2,11 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzip } from 'node:zlib';
 import express, { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
+import { verifyFirebaseGoogleIdToken } from './server/firebaseAuthVerify.ts';
 import { ProductionQueueEngine, QueueEngineError, ServerStateSnapshot } from './server/queueEngine.ts';
 import {
   fetchLatestPopulatedSupabaseBackup,
@@ -89,19 +91,13 @@ function verifySessionToken(token?: string | null): SessionPayload | null {
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SessionPayload;
     if (!parsed.memberId || !parsed.exp || parsed.exp <= Date.now()) return null;
     if (parsed.jti && revokedTokenIds.has(parsed.jti)) return null;
-    const { accounts } = queueEngine.getPublicAccounts();
-    const activeMember = accounts.find((m) => m.id === parsed.memberId && m.active);
+    const { member: activeMember, hasActiveOwner } = queueEngine.getActiveMemberForSession(parsed.memberId);
     if (!activeMember) return null;
     let isOwnerSession = activeMember.role === 'OWNER';
     let ownerMemberId: string | null = isOwnerSession ? activeMember.id : null;
-    if (!isOwnerSession && parsed.isOwnerSession && parsed.ownerMemberId) {
-      const ownerAcc = accounts.find(
-        (m) => m.id === parsed.ownerMemberId && m.role === 'OWNER' && m.active
-      );
-      if (ownerAcc) {
-        isOwnerSession = true;
-        ownerMemberId = ownerAcc.id;
-      }
+    if (!isOwnerSession && parsed.isOwnerSession && parsed.ownerMemberId && hasActiveOwner(parsed.ownerMemberId)) {
+      isOwnerSession = true;
+      ownerMemberId = parsed.ownerMemberId;
     }
     return {
       ...parsed,
@@ -122,6 +118,33 @@ function extractBearerToken(headerValue?: string | null): string | null {
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
+app.use('/api', (req, res, next) => {
+  const acceptEnc = String(req.headers['accept-encoding'] ?? '');
+  if (!acceptEnc.includes('gzip')) {
+    next();
+    return;
+  }
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    const serialized = JSON.stringify(body);
+    if (!serialized || serialized.length < 1536) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.send(serialized);
+    }
+    gzip(Buffer.from(serialized, 'utf8'), { level: 6 }, (err, compressed) => {
+      if (err) {
+        origJson(body);
+        return;
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.send(compressed);
+    });
+    return res;
+  }) as Response['json'];
+  next();
+});
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
@@ -136,7 +159,7 @@ app.use((req, res, next) => {
 
 const queueEngine = new ProductionQueueEngine();
 const httpServer = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
 const wsClients = new Set<WebSocket>();
 
 let supabaseSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -202,6 +225,15 @@ httpServer.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (ws, req) => {
+  const reqParams = (() => {
+    try {
+      return new URL(req.url ?? '/ws', 'http://localhost').searchParams;
+    } catch {
+      return new URLSearchParams();
+    }
+  })();
+  const skipInitialSnapshot = reqParams.get('skipInitialSnapshot') === '1';
+
   const authorizeSocket = (token: string | null) => {
     const session = verifySessionToken(token);
     if (!session) return false;
@@ -209,28 +241,32 @@ wss.on('connection', (ws, req) => {
       wsClients.add(ws);
     }
     try {
-      ws.send(
-        JSON.stringify({
-          type: 'state:sync',
-          event: 'ws:connected',
-          timestamp: Date.now(),
-          snapshot: queueEngine.getFullSnapshot(),
-        })
-      );
+      if (skipInitialSnapshot) {
+        ws.send(
+          JSON.stringify({
+            type: 'ws:connected',
+            event: 'ws:connected',
+            timestamp: Date.now(),
+            stateVersion: queueEngine.getStateVersion(),
+          })
+        );
+      } else {
+        ws.send(
+          JSON.stringify({
+            type: 'state:sync',
+            event: 'ws:connected',
+            timestamp: Date.now(),
+            snapshot: queueEngine.getFullSnapshot(),
+          })
+        );
+      }
     } catch {
       // Ignore initial send error
     }
     return true;
   };
 
-  const initialToken = (() => {
-    try {
-      const parsedUrl = new URL(req.url ?? '/ws', 'http://localhost');
-      return parsedUrl.searchParams.get('token');
-    } catch {
-      return null;
-    }
-  })();
+  const initialToken = reqParams.get('token');
 
   let authenticated = authorizeSocket(initialToken);
   const authTimer = authenticated
@@ -327,10 +363,78 @@ app.post('/api/auth/setup-owner-pin', (req, res) => {
   }
 });
 
-app.post('/api/auth/login-email', (req, res) => {
+app.post('/api/auth/login-google', async (req, res) => {
   try {
-    const { email } = (req.body as { email?: string }) ?? {};
-    const result = queueEngine.authenticateWithEmail(String(email ?? ''));
+    const body = (req.body as {
+      idToken?: string;
+      androidDeviceAccount?: {
+        email?: string;
+        accountType?: string;
+        packageName?: string;
+      };
+    }) ?? {};
+
+    let verifiedEmail = '';
+    if (body.idToken && String(body.idToken).trim()) {
+      const claims = await verifyFirebaseGoogleIdToken(String(body.idToken));
+      verifiedEmail = claims.email;
+    } else if (
+      req.header('x-reshoes-native-apk') === 'com.reshoes.technician' &&
+      body.androidDeviceAccount?.accountType === 'com.google' &&
+      body.androidDeviceAccount?.packageName === 'com.reshoes.technician' &&
+      body.androidDeviceAccount?.email
+    ) {
+      const candidate = String(body.androidDeviceAccount.email).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate)) {
+        res.status(400).json({ error: 'Alamat Gmail perangkat tidak valid.', code: 'INVALID_EMAIL' });
+        return;
+      }
+      verifiedEmail = candidate;
+    } else {
+      res.status(401).json({
+        error: 'Login wajib terkoneksi ke akun Gmail di HP/perangkat Anda terlebih dahulu.',
+        code: 'GMAIL_CONNECTION_REQUIRED',
+      });
+      return;
+    }
+
+    const result = queueEngine.authenticateWithEmail(verifiedEmail);
+    const token = createSessionToken(result.member, {
+      isOwnerSession: result.isOwnerSession,
+      ownerMemberId: result.ownerMemberId,
+    });
+    broadcastSnapshot('auth:login_email', result.snapshot);
+    res.json({
+      token,
+      member: result.member,
+      isOwnerSession: result.isOwnerSession,
+      ownerMemberId: result.ownerMemberId,
+      snapshot: result.snapshot,
+    });
+  } catch (err) {
+    if (err instanceof QueueEngineError) {
+      handleRouteError(res, err);
+      return;
+    }
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'Verifikasi koneksi Gmail gagal.',
+      code: 'GOOGLE_AUTH_FAILED',
+    });
+  }
+});
+
+app.post('/api/auth/login-email', async (req, res) => {
+  const { idToken } = (req.body as { idToken?: string }) ?? {};
+  if (!idToken) {
+    res.status(403).json({
+      error: 'Untuk masuk, wajib terhubung langsung dengan akun Gmail di HP Anda.',
+      code: 'GMAIL_CONNECTION_REQUIRED',
+    });
+    return;
+  }
+  try {
+    const claims = await verifyFirebaseGoogleIdToken(String(idToken));
+    const result = queueEngine.authenticateWithEmail(claims.email);
     const token = createSessionToken(result.member, {
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
@@ -348,11 +452,12 @@ app.post('/api/auth/login-email', (req, res) => {
   }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   try {
-    const { memberId, pin, email } = (req.body as { memberId?: string; pin?: string; email?: string }) ?? {};
-    if (email && !String(pin ?? '').trim()) {
-      const result = queueEngine.authenticateWithEmail(String(email));
+    const { memberId, pin, idToken } = (req.body as { memberId?: string; pin?: string; idToken?: string }) ?? {};
+    if (idToken) {
+      const claims = await verifyFirebaseGoogleIdToken(String(idToken));
+      const result = queueEngine.authenticateWithEmail(claims.email);
       const token = createSessionToken(result.member, {
         isOwnerSession: result.isOwnerSession,
         ownerMemberId: result.ownerMemberId,
@@ -390,7 +495,8 @@ app.use('/api', (req, res, next) => {
     req.path === '/auth/accounts' ||
     req.path === '/auth/setup-owner-pin' ||
     req.path === '/auth/login' ||
-    req.path === '/auth/login-email'
+    req.path === '/auth/login-email' ||
+    req.path === '/auth/login-google'
   ) {
     next();
     return;
@@ -537,11 +643,22 @@ app.post('/api/rates/sync-active', (req, res) => {
   }
 });
 
+app.get('/api/orders/idempotency/:key', (req, res) => {
+  try {
+    const result = queueEngine.findOrderByIdempotencyKey(actorIdFromReq(req), req.params.key);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
 app.post('/api/orders', (req, res) => {
   try {
     const result = queueEngine.createOrderWithShoes(actorIdFromReq(req), req.body);
-    broadcastSnapshot('order:created', result.snapshot);
-    res.status(201).json(result);
+    if (!result.deduplicated) {
+      broadcastSnapshot('order:created', result.snapshot);
+    }
+    res.status(result.deduplicated ? 200 : 201).json(result);
   } catch (err) {
     handleRouteError(res, err);
   }
