@@ -330,6 +330,7 @@ export const DashboardScreen: React.FC = () => {
           src="/images/hero-workshop.jpg"
           alt="Workshop ReShoes Banjarbaru"
           loading="lazy"
+          decoding="async"
           className="absolute inset-0 h-full w-full object-cover opacity-15"
         />
         <div className="relative z-10 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">

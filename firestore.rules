@@ -1,0 +1,982 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Master Gate: Default-deny catch-all rule
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PHASE 3: PRIMITIVE & IDENTITY HELPERS
+    // =========================================================================
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isReqStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isNum(val) {
+      return val is int || val is float;
+    }
+
+    function isOptNum(val) {
+      return val == null || (val is int || val is float);
+    }
+
+    function isValidEmailStr(val) {
+      return val is string && val.size() >= 3 && val.size() <= 200 && val.matches('^[^@ ]+@[^@ ]+[.][^@ ]+$');
+    }
+
+    function isBootstrappedOwner() {
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        request.auth.token.email == 'shoesre7@gmail.com';
+    }
+
+    function workshopExists(workshopId) {
+      return exists(/databases/$(database)/documents/workshops/$(workshopId));
+    }
+
+    function hasStaffGrant(workshopId) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.active == true;
+    }
+
+    function staffRole(workshopId) {
+      return get(/databases/$(database)/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.role;
+    }
+
+    function isWorkshopOwner(workshopId) {
+      return isBootstrappedOwner() ||
+        (hasStaffGrant(workshopId) && staffRole(workshopId) == 'OWNER') ||
+        (isVerifiedUser() &&
+          workshopExists(workshopId) &&
+          get(/databases/$(database)/documents/workshops/$(workshopId)).data.ownerUid == request.auth.uid);
+    }
+
+    function isWorkshopAdmin(workshopId) {
+      return isWorkshopOwner(workshopId) ||
+        (hasStaffGrant(workshopId) &&
+          (staffRole(workshopId) == 'ADMIN' || staffRole(workshopId) == 'QC_INSPECTOR'));
+    }
+
+    function isWorkshopTechnician(workshopId) {
+      return hasStaffGrant(workshopId) && staffRole(workshopId) == 'TECHNICIAN';
+    }
+
+    function isWorkshopStaff(workshopId) {
+      return isWorkshopAdmin(workshopId) || isWorkshopTechnician(workshopId);
+    }
+
+    // =========================================================================
+    // ENTITY VALIDATION BLUEPRINTS (PILLAR 2)
+    // =========================================================================
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'photoUrl', 'role', 'workshopId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoUrl', 'role', 'workshopId', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        isValidEmailStr(data.email) &&
+        isReqStr(data.displayName, 1, 160) &&
+        isOptStr(data.photoUrl, 500) &&
+        data.role == 'USER' &&
+        isValidId(data.workshopId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkshopMeta(data, workshopId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'ownerEmail', 'shopName', 'schemaVersion', 'cloudRevision',
+          'ordersCount', 'shoesCount', 'assignmentsCount', 'customersCount', 'photosCount',
+          'lastSyncedByUid', 'lastSyncedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'ownerEmail', 'shopName', 'schemaVersion', 'cloudRevision',
+          'ordersCount', 'shoesCount', 'assignmentsCount', 'customersCount', 'photosCount',
+          'lastSyncedByUid', 'lastSyncedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == workshopId &&
+        isValidId(data.ownerUid) &&
+        isValidEmailStr(data.ownerEmail) &&
+        isReqStr(data.shopName, 1, 160) &&
+        isNum(data.schemaVersion) &&
+        isNum(data.cloudRevision) &&
+        isNum(data.ordersCount) && data.ordersCount >= 0 &&
+        isNum(data.shoesCount) && data.shoesCount >= 0 &&
+        isNum(data.assignmentsCount) && data.assignmentsCount >= 0 &&
+        isNum(data.customersCount) && data.customersCount >= 0 &&
+        isNum(data.photosCount) && data.photosCount >= 0 &&
+        isValidId(data.lastSyncedByUid) &&
+        isReqStr(data.lastSyncedByName, 1, 160) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStaffAccess(data, workshopId, staffUid) {
+      return data.keys().hasAll([
+          'uid', 'workshopId', 'memberId', 'email', 'role', 'active', 'grantedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'workshopId', 'memberId', 'email', 'role', 'active', 'grantedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == staffUid &&
+        data.workshopId == workshopId &&
+        isValidId(data.memberId) &&
+        isValidEmailStr(data.email) &&
+        data.role in ['OWNER', 'ADMIN', 'QC_INSPECTOR', 'TECHNICIAN'] &&
+        data.active is bool &&
+        isValidId(data.grantedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMemberRecord(data, workshopId, memberId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'uid', 'email', 'displayName', 'role', 'slotCode',
+          'linkedTechnicianId', 'hasPin', 'pinUpdatedAt', 'active',
+          'recordCreatedAt', 'recordUpdatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'uid', 'email', 'displayName', 'role', 'slotCode',
+          'linkedTechnicianId', 'hasPin', 'pinUpdatedAt', 'active',
+          'recordCreatedAt', 'recordUpdatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == memberId &&
+        data.workshopId == workshopId &&
+        isReqStr(data.uid, 1, 128) &&
+        isValidEmailStr(data.email) &&
+        isReqStr(data.displayName, 1, 160) &&
+        data.role in ['OWNER', 'ADMIN', 'QC_INSPECTOR', 'TECHNICIAN'] &&
+        isReqStr(data.slotCode, 1, 40) &&
+        isOptStr(data.linkedTechnicianId, 128) &&
+        data.hasPin is bool &&
+        isOptNum(data.pinUpdatedAt) &&
+        data.active is bool &&
+        isNum(data.recordCreatedAt) &&
+        isNum(data.recordUpdatedAt) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCustomerRecord(data, workshopId, customerId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'customerCode', 'name', 'phone', 'address',
+          'firstTxAt', 'lastTxAt', 'totalOrders', 'totalPairs', 'totalSpentRp',
+          'segment', 'notes', 'recordCreatedAt', 'recordUpdatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'customerCode', 'name', 'phone', 'address',
+          'firstTxAt', 'lastTxAt', 'totalOrders', 'totalPairs', 'totalSpentRp',
+          'segment', 'notes', 'recordCreatedAt', 'recordUpdatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == customerId &&
+        data.workshopId == workshopId &&
+        isReqStr(data.customerCode, 1, 80) &&
+        isReqStr(data.name, 1, 160) &&
+        isOptStr(data.phone, 60) &&
+        isOptStr(data.address, 400) &&
+        isOptNum(data.firstTxAt) &&
+        isOptNum(data.lastTxAt) &&
+        isNum(data.totalOrders) &&
+        isNum(data.totalPairs) &&
+        isNum(data.totalSpentRp) &&
+        data.segment in ['NEW', 'REPEAT', 'VIP', 'B2B_PARTNER'] &&
+        isOptStr(data.notes, 1000) &&
+        isNum(data.recordCreatedAt) &&
+        isNum(data.recordUpdatedAt) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrderRecord(data, workshopId, orderId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'orderNumber', 'entityType', 'customerId', 'partnerId',
+          'partnerName', 'partnerOrderNumber', 'customerName', 'customerPhone', 'notes',
+          'status', 'totalShoes', 'archived', 'archiveBatchId', 'deadlineMillis',
+          'recordCreatedAt', 'recordUpdatedAt', 'posSubtotalRp', 'expressFeeRp',
+          'deliveryFeeRp', 'discountRp', 'otherDirectCostRp', 'totalBillRp',
+          'downPaymentRp', 'amountPaidRp', 'paymentStatus', 'paymentMethod',
+          'orderSource', 'recognizedAtMillis', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'orderNumber', 'entityType', 'customerId', 'partnerId',
+          'partnerName', 'partnerOrderNumber', 'customerName', 'customerPhone', 'notes',
+          'status', 'totalShoes', 'archived', 'archiveBatchId', 'deadlineMillis',
+          'recordCreatedAt', 'recordUpdatedAt', 'posSubtotalRp', 'expressFeeRp',
+          'deliveryFeeRp', 'discountRp', 'otherDirectCostRp', 'totalBillRp',
+          'downPaymentRp', 'amountPaidRp', 'paymentStatus', 'paymentMethod',
+          'orderSource', 'recognizedAtMillis', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == orderId &&
+        data.workshopId == workshopId &&
+        isReqStr(data.orderNumber, 1, 80) &&
+        data.entityType in ['CUSTOMER', 'PARTNER'] &&
+        isOptStr(data.customerId, 128) &&
+        isOptStr(data.partnerId, 128) &&
+        isOptStr(data.partnerName, 160) &&
+        isOptStr(data.partnerOrderNumber, 100) &&
+        isReqStr(data.customerName, 1, 160) &&
+        isOptStr(data.customerPhone, 60) &&
+        isOptStr(data.notes, 1500) &&
+        data.status in ['OPEN', 'IN_PROGRESS', 'COMPLETED', 'ARCHIVED'] &&
+        isNum(data.totalShoes) && data.totalShoes >= 0 &&
+        data.archived is bool &&
+        isOptStr(data.archiveBatchId, 128) &&
+        isNum(data.deadlineMillis) &&
+        isNum(data.recordCreatedAt) &&
+        isNum(data.recordUpdatedAt) &&
+        isNum(data.posSubtotalRp) &&
+        isNum(data.expressFeeRp) &&
+        isNum(data.deliveryFeeRp) &&
+        isNum(data.discountRp) &&
+        isNum(data.otherDirectCostRp) &&
+        isNum(data.totalBillRp) &&
+        isNum(data.downPaymentRp) &&
+        isNum(data.amountPaidRp) &&
+        data.paymentStatus in ['UNPAID', 'DP', 'PARTIAL', 'PAID', 'REFUNDED', 'CANCELLED'] &&
+        isOptStr(data.paymentMethod, 80) &&
+        data.orderSource in ['POS_COUNTER', 'WHATSAPP', 'B2B', 'RESELLER'] &&
+        isOptNum(data.recognizedAtMillis) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidShoeRecord(data, workshopId, shoeId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'orderId', 'orderNumber', 'shoeCode', 'queueCode',
+          'entityType', 'customerId', 'partnerId', 'partnerName', 'customerName',
+          'brand', 'model', 'color', 'material', 'serviceCode', 'serviceName',
+          'serviceLines', 'templateId', 'templateVersion', 'initialConditionNotes',
+          'qrPayload', 'status', 'currentStageIndex', 'totalStages', 'archived',
+          'archiveBatchId', 'deadlineMillis', 'recordCreatedAt', 'recordUpdatedAt',
+          'serviceCatalogCode', 'financialCategory', 'posPriceRp', 'directMaterialCostRp',
+          'otherDirectCostRp', 'recognizedRevenueAtMillis', 'globalQueueSeq',
+          'queueStatus', 'holdReason', 'heldById', 'heldAtMillis',
+          'stageTransitionFlag', 'lastStageTransitionAtMillis', 'isExpressPriority',
+          'priorityReason', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'orderId', 'orderNumber', 'shoeCode', 'queueCode',
+          'entityType', 'customerId', 'partnerId', 'partnerName', 'customerName',
+          'brand', 'model', 'color', 'material', 'serviceCode', 'serviceName',
+          'serviceLines', 'templateId', 'templateVersion', 'initialConditionNotes',
+          'qrPayload', 'status', 'currentStageIndex', 'totalStages', 'archived',
+          'archiveBatchId', 'deadlineMillis', 'recordCreatedAt', 'recordUpdatedAt',
+          'serviceCatalogCode', 'financialCategory', 'posPriceRp', 'directMaterialCostRp',
+          'otherDirectCostRp', 'recognizedRevenueAtMillis', 'globalQueueSeq',
+          'queueStatus', 'holdReason', 'heldById', 'heldAtMillis',
+          'stageTransitionFlag', 'lastStageTransitionAtMillis', 'isExpressPriority',
+          'priorityReason', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == shoeId &&
+        data.workshopId == workshopId &&
+        isValidId(data.orderId) &&
+        isReqStr(data.orderNumber, 1, 80) &&
+        isReqStr(data.shoeCode, 1, 80) &&
+        isOptStr(data.queueCode, 80) &&
+        data.entityType in ['CUSTOMER', 'PARTNER'] &&
+        isOptStr(data.customerId, 128) &&
+        isOptStr(data.partnerId, 128) &&
+        isOptStr(data.partnerName, 160) &&
+        isReqStr(data.customerName, 1, 160) &&
+        isReqStr(data.brand, 1, 120) &&
+        isOptStr(data.model, 120) &&
+        isOptStr(data.color, 80) &&
+        isOptStr(data.material, 100) &&
+        data.serviceCode in ['REGLUE', 'DEEP_CLEAN', 'REPAINT', 'UNYELLOWING', 'SWAP_SOLE'] &&
+        isReqStr(data.serviceName, 1, 120) &&
+        data.serviceLines is list &&
+        data.serviceLines.size() <= 20 &&
+        (data.serviceLines.size() == 0 || data.serviceLines[0] is map) &&
+        isReqStr(data.templateId, 1, 128) &&
+        isNum(data.templateVersion) &&
+        isOptStr(data.initialConditionNotes, 1500) &&
+        isOptStr(data.qrPayload, 400) &&
+        data.status in ['WAITING', 'IN_PROGRESS', 'PENDING_QC', 'REWORK', 'COMPLETED', 'ARCHIVED'] &&
+        isNum(data.currentStageIndex) &&
+        isNum(data.totalStages) &&
+        data.archived is bool &&
+        isOptStr(data.archiveBatchId, 128) &&
+        isNum(data.deadlineMillis) &&
+        isNum(data.recordCreatedAt) &&
+        isNum(data.recordUpdatedAt) &&
+        isOptStr(data.serviceCatalogCode, 120) &&
+        isOptStr(data.financialCategory, 80) &&
+        isNum(data.posPriceRp) &&
+        isNum(data.directMaterialCostRp) &&
+        isNum(data.otherDirectCostRp) &&
+        isOptNum(data.recognizedRevenueAtMillis) &&
+        isOptNum(data.globalQueueSeq) &&
+        data.queueStatus in ['ACTIVE', 'HOLD', 'BLOCKED', 'COMPLETED'] &&
+        isOptStr(data.holdReason, 500) &&
+        isOptStr(data.heldById, 128) &&
+        isOptNum(data.heldAtMillis) &&
+        data.stageTransitionFlag is bool &&
+        isOptNum(data.lastStageTransitionAtMillis) &&
+        data.isExpressPriority is bool &&
+        isOptStr(data.priorityReason, 300) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAssignmentRecord(data, workshopId, assignmentId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'orderId', 'orderNumber', 'shoeId', 'shoeCode',
+          'shoeSummary', 'serviceCode', 'serviceName', 'stageCode', 'stageName',
+          'stageOrder', 'requiredSkill', 'estimatedMinutes', 'wageSnapshotRp',
+          'requireQc', 'requirePhotoBefore', 'requirePhotoProcess', 'requirePhotoAfter',
+          'status', 'technicianId', 'technicianName', 'assignedToAccountId',
+          'workNotes', 'qcRejectionReason', 'reworkCount', 'photoCount', 'archived',
+          'archiveBatchId', 'deadlineMillis', 'queueNumber', 'stageQueueKey',
+          'claimedAtMillis', 'startedAtMillis', 'completedAtMillis', 'approvedAtMillis',
+          'recordCreatedAt', 'recordUpdatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'orderId', 'orderNumber', 'shoeId', 'shoeCode',
+          'shoeSummary', 'serviceCode', 'serviceName', 'stageCode', 'stageName',
+          'stageOrder', 'requiredSkill', 'estimatedMinutes', 'wageSnapshotRp',
+          'requireQc', 'requirePhotoBefore', 'requirePhotoProcess', 'requirePhotoAfter',
+          'status', 'technicianId', 'technicianName', 'assignedToAccountId',
+          'workNotes', 'qcRejectionReason', 'reworkCount', 'photoCount', 'archived',
+          'archiveBatchId', 'deadlineMillis', 'queueNumber', 'stageQueueKey',
+          'claimedAtMillis', 'startedAtMillis', 'completedAtMillis', 'approvedAtMillis',
+          'recordCreatedAt', 'recordUpdatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == assignmentId &&
+        data.workshopId == workshopId &&
+        isValidId(data.orderId) &&
+        isReqStr(data.orderNumber, 1, 80) &&
+        isValidId(data.shoeId) &&
+        isReqStr(data.shoeCode, 1, 80) &&
+        isOptStr(data.shoeSummary, 240) &&
+        data.serviceCode in ['REGLUE', 'DEEP_CLEAN', 'REPAINT', 'UNYELLOWING', 'SWAP_SOLE'] &&
+        isReqStr(data.serviceName, 1, 120) &&
+        isReqStr(data.stageCode, 1, 80) &&
+        isReqStr(data.stageName, 1, 120) &&
+        isNum(data.stageOrder) &&
+        data.requiredSkill in ['REGLUE', 'DEEP_CLEAN', 'REPAINT', 'UNYELLOWING', 'SWAP_SOLE'] &&
+        isNum(data.estimatedMinutes) &&
+        isNum(data.wageSnapshotRp) &&
+        data.requireQc is bool &&
+        data.requirePhotoBefore is bool &&
+        data.requirePhotoProcess is bool &&
+        data.requirePhotoAfter is bool &&
+        data.status in [
+          'LOCKED', 'WAITING', 'READY', 'CLAIMED', 'IN_PROGRESS',
+          'PENDING_QC', 'APPROVED', 'REWORK', 'ARCHIVED'
+        ] &&
+        isOptStr(data.technicianId, 128) &&
+        isOptStr(data.technicianName, 160) &&
+        isOptStr(data.assignedToAccountId, 128) &&
+        isOptStr(data.workNotes, 1500) &&
+        isOptStr(data.qcRejectionReason, 1000) &&
+        isNum(data.reworkCount) &&
+        isNum(data.photoCount) &&
+        data.archived is bool &&
+        isOptStr(data.archiveBatchId, 128) &&
+        isNum(data.deadlineMillis) &&
+        isOptNum(data.queueNumber) &&
+        isOptStr(data.stageQueueKey, 120) &&
+        isOptNum(data.claimedAtMillis) &&
+        isOptNum(data.startedAtMillis) &&
+        isOptNum(data.completedAtMillis) &&
+        isOptNum(data.approvedAtMillis) &&
+        isNum(data.recordCreatedAt) &&
+        isNum(data.recordUpdatedAt) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPhotoRecord(data, workshopId, photoId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'kind', 'assignmentId', 'orderId', 'shoeId',
+          'shoeCode', 'photoType', 'docType', 'isPrimary', 'imageDataUrl',
+          'caption', 'uploadedById', 'uploadedByName', 'fileSizeBytes',
+          'recordCreatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'kind', 'assignmentId', 'orderId', 'shoeId',
+          'shoeCode', 'photoType', 'docType', 'isPrimary', 'imageDataUrl',
+          'caption', 'uploadedById', 'uploadedByName', 'fileSizeBytes',
+          'recordCreatedAt', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == photoId &&
+        data.workshopId == workshopId &&
+        data.kind in ['WORK', 'ORDER'] &&
+        isOptStr(data.assignmentId, 128) &&
+        isOptStr(data.orderId, 128) &&
+        isOptStr(data.shoeId, 128) &&
+        isOptStr(data.shoeCode, 80) &&
+        isOptStr(data.photoType, 40) &&
+        isOptStr(data.docType, 40) &&
+        data.isPrimary is bool &&
+        isReqStr(data.imageDataUrl, 1, 850000) &&
+        isOptStr(data.caption, 500) &&
+        isReqStr(data.uploadedById, 1, 128) &&
+        isReqStr(data.uploadedByName, 1, 160) &&
+        isNum(data.fileSizeBytes) &&
+        isNum(data.recordCreatedAt) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConfigDocRecord(data, workshopId, docId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'docKind', 'dataMap', 'itemsList', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'docKind', 'dataMap', 'itemsList', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        data.workshopId == workshopId &&
+        data.docKind in [
+          'settings', 'ownerTarget', 'printerSettings', 'templates', 'catalogItems',
+          'inventoryItems', 'technicians', 'whatsappTemplates', 'partners', 'invites', 'ownerPinRecords'
+        ] &&
+        data.docKind == docId &&
+        (data.dataMap == null || data.dataMap is map) &&
+        data.itemsList is list &&
+        data.itemsList.size() <= 250 &&
+        (data.itemsList.size() == 0 || data.itemsList[0] is map) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerRecord(data, workshopId, recordId) {
+      return data.keys().hasAll([
+          'id', 'workshopId', 'recordKind', 'entityId', 'periodMonth',
+          'recordCreatedAt', 'payload', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'workshopId', 'recordKind', 'entityId', 'periodMonth',
+          'recordCreatedAt', 'payload', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == recordId &&
+        data.workshopId == workshopId &&
+        data.recordKind in [
+          'EARNING', 'PAYROLL', 'PAYROLL_PAYMENT', 'ADJUSTMENT', 'QC',
+          'STAGE_HISTORY', 'NOTIFICATION', 'QUEUE_OVERRIDE', 'PROD_AUDIT', 'AUDIT',
+          'OPEX', 'OTHER_FIN', 'FIN_SNAPSHOT', 'HOLD_REQUEST', 'REWORK',
+          'INV_MOVEMENT', 'PAIR_USAGE', 'PAYMENT_TX', 'ARCHIVE_BATCH', 'WA_LOG', 'GOOGLE_SYNC'
+        ] &&
+        isReqStr(data.entityId, 1, 128) &&
+        isOptStr(data.periodMonth, 32) &&
+        isNum(data.recordCreatedAt) &&
+        data.payload is map &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isSensitiveFinanceKind(kind) {
+      return kind in [
+        'OPEX', 'OTHER_FIN', 'FIN_SNAPSHOT', 'PAYROLL', 'PAYROLL_PAYMENT',
+        'ADJUSTMENT', 'PAYMENT_TX', 'WA_LOG'
+      ];
+    }
+
+    // =========================================================================
+    // COLLECTION MATCH BLOCKS (ORDER: AUTH -> STATIC SCHEMA -> RELATIONAL DB)
+    // =========================================================================
+
+    match /test/{docId} {
+      allow get: if isVerifiedUser() && isValidId(docId) && docId == 'connection';
+    }
+
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) &&
+        (request.auth.uid == userId || isBootstrappedOwner());
+      allow list: if isVerifiedUser() &&
+        (isBootstrappedOwner() || existing().uid == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'displayName', 'photoUrl', 'workshopId', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /workshops/{workshopId} {
+      allow get: if isVerifiedUser() && isValidId(workshopId) &&
+        (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+      allow list: if isVerifiedUser() &&
+        (isBootstrappedOwner() ||
+          existing().ownerUid == request.auth.uid ||
+          existing().ownerEmail == request.auth.token.email);
+      allow create: if isVerifiedUser() &&
+        isValidId(workshopId) &&
+        isValidWorkshopMeta(incoming(), workshopId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().ownerEmail == request.auth.token.email &&
+        incoming().lastSyncedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isBootstrappedOwner();
+      allow update: if isVerifiedUser() &&
+        isValidId(workshopId) &&
+        isValidWorkshopMeta(incoming(), workshopId) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (isWorkshopOwner(workshopId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'shopName', 'schemaVersion', 'cloudRevision', 'ordersCount', 'shoesCount',
+            'assignmentsCount', 'customersCount', 'photosCount',
+            'lastSyncedByUid', 'lastSyncedByName', 'updatedAt'
+          ])) ||
+          (isWorkshopAdmin(workshopId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'cloudRevision', 'ordersCount', 'shoesCount', 'assignmentsCount',
+            'customersCount', 'photosCount', 'lastSyncedByUid', 'lastSyncedByName', 'updatedAt'
+          ]))
+        );
+      allow delete: if false;
+
+      match /staffAccess/{staffUid} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(staffUid) &&
+          (request.auth.uid == staffUid || isWorkshopOwner(workshopId));
+        allow list: if isVerifiedUser() &&
+          (existing().uid == request.auth.uid || isWorkshopOwner(workshopId));
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(staffUid) &&
+          isValidStaffAccess(incoming(), workshopId, staffUid) &&
+          incoming().grantedByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          isWorkshopOwner(workshopId);
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(staffUid) &&
+          isValidStaffAccess(incoming(), workshopId, staffUid) &&
+          incoming().uid == existing().uid &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'memberId', 'email', 'role', 'active', 'grantedByUid', 'updatedAt'
+          ]) &&
+          isWorkshopOwner(workshopId);
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(staffUid) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /members/{memberId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(memberId) &&
+          (existing().email == request.auth.token.email ||
+            isWorkshopOwner(workshopId) ||
+            isWorkshopAdmin(workshopId));
+        allow list: if isVerifiedUser() &&
+          (existing().email == request.auth.token.email ||
+            isWorkshopOwner(workshopId) ||
+            isWorkshopAdmin(workshopId));
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(memberId) &&
+          isValidMemberRecord(incoming(), workshopId, memberId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          isWorkshopOwner(workshopId);
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(memberId) &&
+          isValidMemberRecord(incoming(), workshopId, memberId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'uid', 'email', 'displayName', 'role', 'slotCode', 'linkedTechnicianId',
+            'hasPin', 'pinUpdatedAt', 'active', 'recordUpdatedAt', 'updatedAt'
+          ]) &&
+          isWorkshopOwner(workshopId);
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(memberId) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /customers/{customerId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(customerId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
+        allow list: if isVerifiedUser() &&
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(customerId) &&
+          isValidCustomerRecord(incoming(), workshopId, customerId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(customerId) &&
+          isValidCustomerRecord(incoming(), workshopId, customerId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerCode', 'name', 'phone', 'address', 'firstTxAt', 'lastTxAt',
+            'totalOrders', 'totalPairs', 'totalSpentRp', 'segment', 'notes',
+            'recordUpdatedAt', 'updatedAt'
+          ]) &&
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(customerId) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /orders/{orderId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(orderId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow list: if isVerifiedUser() &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(orderId) &&
+          isValidOrderRecord(incoming(), workshopId, orderId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(orderId) &&
+          isValidOrderRecord(incoming(), workshopId, orderId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isWorkshopOwner(workshopId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'orderNumber', 'entityType', 'customerId', 'partnerId', 'partnerName',
+                'partnerOrderNumber', 'customerName', 'customerPhone', 'notes', 'status',
+                'totalShoes', 'archived', 'archiveBatchId', 'deadlineMillis', 'recordUpdatedAt',
+                'posSubtotalRp', 'expressFeeRp', 'deliveryFeeRp', 'discountRp',
+                'otherDirectCostRp', 'totalBillRp', 'downPaymentRp', 'amountPaidRp',
+                'paymentStatus', 'paymentMethod', 'orderSource', 'recognizedAtMillis', 'updatedAt'
+              ])) ||
+            (isWorkshopAdmin(workshopId) &&
+              existing().status != 'ARCHIVED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'orderNumber', 'entityType', 'customerId', 'partnerId', 'partnerName',
+                'partnerOrderNumber', 'customerName', 'customerPhone', 'notes', 'status',
+                'totalShoes', 'archived', 'archiveBatchId', 'deadlineMillis', 'recordUpdatedAt',
+                'posSubtotalRp', 'expressFeeRp', 'deliveryFeeRp', 'discountRp',
+                'otherDirectCostRp', 'totalBillRp', 'downPaymentRp', 'amountPaidRp',
+                'paymentStatus', 'paymentMethod', 'orderSource', 'recognizedAtMillis', 'updatedAt'
+              ])) ||
+            (isWorkshopTechnician(workshopId) &&
+              existing().status != 'ARCHIVED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'recordUpdatedAt', 'updatedAt'
+              ]))
+          );
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(orderId) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /shoes/{shoeId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(shoeId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow list: if isVerifiedUser() &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(shoeId) &&
+          isValidShoeRecord(incoming(), workshopId, shoeId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(shoeId) &&
+          isValidShoeRecord(incoming(), workshopId, shoeId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isWorkshopOwner(workshopId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'orderId', 'orderNumber', 'shoeCode', 'queueCode', 'entityType', 'customerId',
+                'partnerId', 'partnerName', 'customerName', 'brand', 'model', 'color', 'material',
+                'serviceCode', 'serviceName', 'serviceLines', 'templateId', 'templateVersion',
+                'initialConditionNotes', 'qrPayload', 'status', 'currentStageIndex', 'totalStages',
+                'archived', 'archiveBatchId', 'deadlineMillis', 'recordUpdatedAt',
+                'serviceCatalogCode', 'financialCategory', 'posPriceRp', 'directMaterialCostRp',
+                'otherDirectCostRp', 'recognizedRevenueAtMillis', 'globalQueueSeq', 'queueStatus',
+                'holdReason', 'heldById', 'heldAtMillis', 'stageTransitionFlag',
+                'lastStageTransitionAtMillis', 'isExpressPriority', 'priorityReason', 'updatedAt'
+              ])) ||
+            (isWorkshopAdmin(workshopId) &&
+              existing().status != 'ARCHIVED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'orderId', 'orderNumber', 'shoeCode', 'queueCode', 'entityType', 'customerId',
+                'partnerId', 'partnerName', 'customerName', 'brand', 'model', 'color', 'material',
+                'serviceCode', 'serviceName', 'serviceLines', 'templateId', 'templateVersion',
+                'initialConditionNotes', 'qrPayload', 'status', 'currentStageIndex', 'totalStages',
+                'archived', 'archiveBatchId', 'deadlineMillis', 'recordUpdatedAt',
+                'serviceCatalogCode', 'financialCategory', 'posPriceRp', 'directMaterialCostRp',
+                'otherDirectCostRp', 'recognizedRevenueAtMillis', 'globalQueueSeq', 'queueStatus',
+                'holdReason', 'heldById', 'heldAtMillis', 'stageTransitionFlag',
+                'lastStageTransitionAtMillis', 'isExpressPriority', 'priorityReason', 'updatedAt'
+              ])) ||
+            (isWorkshopTechnician(workshopId) &&
+              existing().status != 'ARCHIVED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'currentStageIndex', 'queueStatus', 'stageTransitionFlag',
+                'lastStageTransitionAtMillis', 'recordUpdatedAt', 'updatedAt'
+              ]))
+          );
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(shoeId) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /assignments/{assignmentId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(assignmentId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow list: if isVerifiedUser() &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(assignmentId) &&
+          isValidAssignmentRecord(incoming(), workshopId, assignmentId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(assignmentId) &&
+          isValidAssignmentRecord(incoming(), workshopId, assignmentId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isWorkshopOwner(workshopId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'orderId', 'orderNumber', 'shoeId', 'shoeCode', 'shoeSummary', 'serviceCode',
+                'serviceName', 'stageCode', 'stageName', 'stageOrder', 'requiredSkill',
+                'estimatedMinutes', 'wageSnapshotRp', 'requireQc', 'requirePhotoBefore',
+                'requirePhotoProcess', 'requirePhotoAfter', 'status', 'technicianId',
+                'technicianName', 'assignedToAccountId', 'workNotes', 'qcRejectionReason',
+                'reworkCount', 'photoCount', 'archived', 'archiveBatchId', 'deadlineMillis',
+                'queueNumber', 'stageQueueKey', 'claimedAtMillis', 'startedAtMillis',
+                'completedAtMillis', 'approvedAtMillis', 'recordUpdatedAt', 'updatedAt'
+              ])) ||
+            (isWorkshopAdmin(workshopId) &&
+              existing().status != 'ARCHIVED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'orderId', 'orderNumber', 'shoeId', 'shoeCode', 'shoeSummary', 'serviceCode',
+                'serviceName', 'stageCode', 'stageName', 'stageOrder', 'requiredSkill',
+                'estimatedMinutes', 'wageSnapshotRp', 'requireQc', 'requirePhotoBefore',
+                'requirePhotoProcess', 'requirePhotoAfter', 'status', 'technicianId',
+                'technicianName', 'assignedToAccountId', 'workNotes', 'qcRejectionReason',
+                'reworkCount', 'photoCount', 'archived', 'archiveBatchId', 'deadlineMillis',
+                'queueNumber', 'stageQueueKey', 'claimedAtMillis', 'startedAtMillis',
+                'completedAtMillis', 'approvedAtMillis', 'recordUpdatedAt', 'updatedAt'
+              ])) ||
+            (isWorkshopTechnician(workshopId) &&
+              existing().status != 'ARCHIVED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'technicianId', 'technicianName', 'assignedToAccountId',
+                'workNotes', 'photoCount', 'claimedAtMillis', 'startedAtMillis',
+                'completedAtMillis', 'approvedAtMillis', 'recordUpdatedAt', 'updatedAt'
+              ]))
+          );
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(assignmentId) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /photos/{photoId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(photoId) &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow list: if isVerifiedUser() &&
+          (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId));
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(photoId) &&
+          isValidPhotoRecord(incoming(), workshopId, photoId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          isWorkshopStaff(workshopId);
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(photoId) &&
+          isValidPhotoRecord(incoming(), workshopId, photoId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'caption', 'isPrimary', 'updatedAt'
+          ]) &&
+          isWorkshopOwner(workshopId);
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(photoId) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /configDocs/{docId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(docId) && (
+          docId == 'ownerPinRecords'
+            ? isWorkshopOwner(workshopId)
+            : (docId in ['invites', 'partners']
+                ? (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId))
+                : (isWorkshopOwner(workshopId) || isWorkshopStaff(workshopId)))
+        );
+        allow list: if isVerifiedUser() && isWorkshopOwner(workshopId);
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(docId) &&
+          isValidConfigDocRecord(incoming(), workshopId, docId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) && (
+            docId == 'ownerPinRecords'
+              ? isWorkshopOwner(workshopId)
+              : (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId))
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(docId) &&
+          isValidConfigDocRecord(incoming(), workshopId, docId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().docKind == existing().docKind &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['dataMap', 'itemsList', 'updatedAt']) && (
+            docId == 'ownerPinRecords'
+              ? isWorkshopOwner(workshopId)
+              : (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId))
+          );
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(docId) &&
+          isWorkshopOwner(workshopId);
+      }
+
+      match /ledgerRecords/{recordId} {
+        allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(recordId) && (
+          isWorkshopOwner(workshopId) ||
+          isWorkshopAdmin(workshopId) ||
+          (isWorkshopTechnician(workshopId) && !isSensitiveFinanceKind(existing().recordKind))
+        );
+        allow list: if isVerifiedUser() && (
+          isWorkshopOwner(workshopId) ||
+          isWorkshopAdmin(workshopId) ||
+          (isWorkshopTechnician(workshopId) && !isSensitiveFinanceKind(existing().recordKind))
+        );
+        allow create: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(recordId) &&
+          isValidLedgerRecord(incoming(), workshopId, recordId) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          workshopExists(workshopId) &&
+          isWorkshopStaff(workshopId) && (
+            isWorkshopOwner(workshopId) ||
+            isWorkshopAdmin(workshopId) ||
+            !isSensitiveFinanceKind(incoming().recordKind)
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(workshopId) &&
+          isValidId(recordId) &&
+          isValidLedgerRecord(incoming(), workshopId, recordId) &&
+          incoming().id == existing().id &&
+          incoming().workshopId == existing().workshopId &&
+          incoming().recordKind == existing().recordKind &&
+          incoming().entityId == existing().entityId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'periodMonth', 'recordCreatedAt', 'payload', 'updatedAt'
+          ]) && (
+            isWorkshopOwner(workshopId) ||
+            isWorkshopAdmin(workshopId) ||
+            !isSensitiveFinanceKind(existing().recordKind)
+          );
+        allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(recordId) &&
+          isWorkshopOwner(workshopId);
+      }
+    }
+  }
+}

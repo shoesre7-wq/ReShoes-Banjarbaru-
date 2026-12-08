@@ -32,4 +32,6 @@ app/google-services.json
 *.db-shm
 /backups
 1111111*
+/audit-engine/data/
+/audit-engine/artifacts/
 

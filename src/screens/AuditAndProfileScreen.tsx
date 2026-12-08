@@ -7,6 +7,7 @@ import {
   Database,
   Download,
   Edit3,
+  GitBranch,
   History,
   LogOut,
   Monitor,
@@ -80,7 +81,12 @@ export const AuditAndProfileScreen: React.FC = () => {
     resetServerUrlToDefault,
     testServerConnection,
     connectionStatus,
+    setCurrentScreen,
     showToast,
+    firestoreSyncStatus,
+    syncNowToFirestore,
+    restoreFromFirestoreCloud,
+    refreshFirestoreSummary,
   } = useReShoes();
 
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
@@ -112,14 +118,18 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [supabaseSqlModalOpen, setSupabaseSqlModalOpen] = useState(false);
   const [pendingSupabaseRestore, setPendingSupabaseRestore] = useState<SupabaseBackupSummary | null>(null);
   const [restoringSupabase, setRestoringSupabase] = useState(false);
+  const [firestoreRestoreModalOpen, setFirestoreRestoreModalOpen] = useState(false);
+  const [firestoreActionPending, setFirestoreActionPending] = useState<'sync' | 'restore' | null>(null);
 
   const [pendingRestorePayload, setPendingRestorePayload] = useState<{
     fileName: string;
     ordersCount: number;
     shoesCount: number;
+    fileSizeMb?: string;
     raw: unknown;
   } | null>(null);
   const [restoringDb, setRestoringDb] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [driveBackingUp, setDriveBackingUp] = useState(false);
   const [driveBackupModalOpen, setDriveBackupModalOpen] = useState(false);
   const [driveBackups, setDriveBackups] = useState<DriveBackupFileEntry[]>([]);
@@ -134,6 +144,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     googleSheetId?: string;
     slaIncludeHoldTime?: boolean;
     autoBackupSupabase?: boolean;
+    autoSyncFirestore?: boolean;
     deadlineWarningDays?: number;
     deadlineCriticalDays?: number;
     wagePolicyMethod?: WagePolicyMethod;
@@ -145,6 +156,7 @@ export const AuditAndProfileScreen: React.FC = () => {
   const googleSheetId = settingsDraft.googleSheetId ?? state.settings.googleSheetId ?? '';
   const slaIncludeHoldTime = settingsDraft.slaIncludeHoldTime ?? state.settings.slaIncludeHoldTime ?? false;
   const autoBackupSupabase = settingsDraft.autoBackupSupabase ?? state.settings.autoBackupSupabase ?? true;
+  const autoSyncFirestore = settingsDraft.autoSyncFirestore ?? state.settings.autoSyncFirestore ?? true;
   const deadlineWarningDays =
     settingsDraft.deadlineWarningDays ??
     Math.max(0.5, Math.round(((state.settings.deadlineWarningHours ?? 24) / 24) * 10) / 10);
@@ -207,7 +219,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     }
     if (isOwner) {
       setLoadingSupabase(true);
-      const supaRes = await getSupabaseBackupStatus();
+      const [supaRes] = await Promise.all([getSupabaseBackupStatus(), refreshFirestoreSummary()]);
       setLoadingSupabase(false);
       if (supaRes.ok && supaRes.status) {
         setSupabaseStatus(supaRes.status);
@@ -306,22 +318,76 @@ export const AuditAndProfileScreen: React.FC = () => {
     }
   };
 
+  const extractBackupEnvelope = (raw: unknown): {
+    normalized: { snapshot: { orders: unknown[]; shoes: unknown[]; [key: string]: unknown }; pinRecords?: unknown[] };
+    ordersCount: number;
+    shoesCount: number;
+  } | null => {
+    let candidate: unknown = raw;
+    if (Array.isArray(candidate) && candidate.length > 0) {
+      candidate = candidate[0];
+    }
+    for (let depth = 0; depth < 4 && candidate && typeof candidate === 'object'; depth++) {
+      const obj = candidate as Record<string, unknown>;
+      if (obj.snapshot && typeof obj.snapshot === 'object' && !Array.isArray(obj.snapshot)) {
+        const snap = obj.snapshot as Record<string, unknown>;
+        if (Array.isArray(snap.orders)) {
+          const shoes = Array.isArray(snap.shoes) ? snap.shoes : [];
+          return {
+            normalized: {
+              ...obj,
+              snapshot: { ...snap, orders: snap.orders, shoes },
+              pinRecords: Array.isArray(obj.pinRecords) ? obj.pinRecords : undefined,
+            },
+            ordersCount: snap.orders.length,
+            shoesCount: shoes.length,
+          };
+        }
+      }
+      if (Array.isArray(obj.orders)) {
+        const shoes = Array.isArray(obj.shoes) ? obj.shoes : [];
+        return {
+          normalized: {
+            snapshot: { ...obj, orders: obj.orders, shoes },
+            pinRecords: Array.isArray(obj.pinRecords) ? obj.pinRecords : undefined,
+          },
+          ordersCount: obj.orders.length,
+          shoesCount: shoes.length,
+        };
+      }
+      if (obj.payload_json && typeof obj.payload_json === 'object') {
+        candidate = obj.payload_json;
+        continue;
+      }
+      if (obj.backup && typeof obj.backup === 'object') {
+        candidate = obj.backup;
+        continue;
+      }
+      if (obj.data && typeof obj.data === 'object') {
+        candidate = obj.data;
+        continue;
+      }
+      break;
+    }
+    return null;
+  };
+
   const handlePickDriveBackup = async (entry: DriveBackupFileEntry) => {
     setLoadingDriveBackups(true);
     try {
-      const parsed = (await downloadBackupFromGoogleDrive(entry.id)) as {
-        snapshot?: { orders?: unknown[]; shoes?: unknown[] };
-      };
-      if (!parsed?.snapshot || !Array.isArray(parsed.snapshot.orders) || !Array.isArray(parsed.snapshot.shoes)) {
-        showToast('File backup Google Drive tidak valid.', 'error');
+      const parsed = await downloadBackupFromGoogleDrive(entry.id);
+      const extracted = extractBackupEnvelope(parsed);
+      if (!extracted) {
+        showToast('File backup Google Drive tidak valid (struktur snapshot/orders tidak ditemukan).', 'error');
         return;
       }
       setDriveBackupModalOpen(false);
+      setRestoreError(null);
       setPendingRestorePayload({
         fileName: entry.name,
-        ordersCount: parsed.snapshot.orders.length,
-        shoesCount: parsed.snapshot.shoes.length,
-        raw: parsed,
+        ordersCount: extracted.ordersCount,
+        shoesCount: extracted.shoesCount,
+        raw: extracted.normalized,
       });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal mengunduh backup dari Google Drive.', 'error');
@@ -335,22 +401,29 @@ export const AuditAndProfileScreen: React.FC = () => {
     e.target.value = '';
     if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as {
-        snapshot?: { orders?: unknown[]; shoes?: unknown[] };
-      };
-      if (!parsed?.snapshot || !Array.isArray(parsed.snapshot.orders) || !Array.isArray(parsed.snapshot.shoes)) {
-        showToast('File JSON bukan backup ReShoes yang valid.', 'error');
+      const rawText = await file.text();
+      const cleanedText = rawText.replace(/^\uFEFF/, '').trim();
+      const parsed = JSON.parse(cleanedText) as unknown;
+      const extracted = extractBackupEnvelope(parsed);
+      if (!extracted) {
+        showToast('File JSON bukan backup ReShoes yang valid (array orders tidak ditemukan).', 'error');
         return;
       }
+      setRestoreError(null);
       setPendingRestorePayload({
         fileName: file.name,
-        ordersCount: parsed.snapshot.orders.length,
-        shoesCount: parsed.snapshot.shoes.length,
-        raw: parsed,
+        ordersCount: extracted.ordersCount,
+        shoesCount: extracted.shoesCount,
+        fileSizeMb: `${(file.size / (1024 * 1024)).toFixed(2)} MB`,
+        raw: extracted.normalized,
       });
-    } catch {
-      showToast('Gagal membaca file JSON backup.', 'error');
+    } catch (err) {
+      showToast(
+        err instanceof SyntaxError
+          ? 'File JSON rusak atau bukan format JSON yang valid.'
+          : 'Gagal membaca file JSON backup.',
+        'error'
+      );
     }
   };
 
@@ -390,6 +463,7 @@ export const AuditAndProfileScreen: React.FC = () => {
       googleSheetId: googleSheetId.trim() || null,
       slaIncludeHoldTime,
       autoBackupSupabase,
+      autoSyncFirestore,
       deadlineWarningHours: Math.max(6, Math.round((deadlineWarningDays || 1) * 24)),
       deadlineCriticalHours: Math.max(3, Math.round((deadlineCriticalDays || 0.5) * 24)),
       wagePolicyMethod,
@@ -795,6 +869,14 @@ export const AuditAndProfileScreen: React.FC = () => {
               <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
                 <input
                   type="checkbox"
+                  checked={autoSyncFirestore}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, autoSyncFirestore: e.target.checked }))}
+                />
+                <span>Sinkronisasi otomatis Cloud Firestore secara real-time (anti-reset data saat server restart)</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
+                <input
+                  type="checkbox"
                   checked={autoBackupSupabase}
                   onChange={(e) => setSettingsDraft((prev) => ({ ...prev, autoBackupSupabase: e.target.checked }))}
                 />
@@ -822,9 +904,19 @@ export const AuditAndProfileScreen: React.FC = () => {
             Sistem Manajemen Produksi, Antrean FIFO, Quality Control, HPP Persediaan, Mitra B2B, &amp; Keuangan Eksekutif.
           </p>
         </div>
-        <div className="text-right">
-          <div className="font-mono-num font-bold text-[var(--brand-gold)]">Versi 1.0.0</div>
-          <div className="text-[11px] text-[var(--text-muted)]">Created by Rio Pratama</div>
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setCurrentScreen('system_architecture')}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--brand-gold)]"
+          >
+            <GitBranch className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
+            <span>Diagram Workflow &amp; Framework</span>
+          </button>
+          <div className="text-right">
+            <div className="font-mono-num font-bold text-[var(--brand-gold)]">Versi 1.0.0</div>
+            <div className="text-[11px] text-[var(--text-muted)]">Created by Rio Pratama</div>
+          </div>
         </div>
       </ReShoesCard>
 
@@ -1001,6 +1093,99 @@ export const AuditAndProfileScreen: React.FC = () => {
 
             {isOwner && (
               <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
+                {/* Cloud Firestore Persistent Backend Block */}
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-extrabold text-[var(--text-primary)]">
+                          Backend Cloud Firestore (Anti-Reset Otomatis)
+                        </span>
+                        <StatusBadge
+                          label={
+                            firestoreSyncStatus.status === 'synced'
+                              ? 'Tersinkron'
+                              : firestoreSyncStatus.status === 'syncing'
+                                ? 'Menyinkronkan...'
+                                : firestoreSyncStatus.status === 'auth_required'
+                                  ? 'Perlu Login Gmail'
+                                  : firestoreSyncStatus.status === 'offline'
+                                    ? 'Offline'
+                                    : firestoreSyncStatus.status === 'error'
+                                      ? 'Gangguan'
+                                      : 'Siap'
+                          }
+                          tone={
+                            firestoreSyncStatus.status === 'synced'
+                              ? 'success'
+                              : firestoreSyncStatus.status === 'error'
+                                ? 'error'
+                                : 'warning'
+                          }
+                        />
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        Revisi Cloud <span className="font-mono-num font-bold">v{firestoreSyncStatus.cloudRevision}</span> ·{' '}
+                        <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudOrdersCount}</span> order /{' '}
+                        <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudShoesCount}</span> sepatu tersimpan permanen
+                        {firestoreSyncStatus.lastSyncedAt
+                          ? ` · Terakhir ${formatDateTime(firestoreSyncStatus.lastSyncedAt)}`
+                          : ''}
+                        .
+                      </p>
+                      {Boolean(firestoreSyncStatus.skippedPhotosCount) && (
+                        <p className="text-[11px] text-[var(--warning)]">
+                          {firestoreSyncStatus.skippedPhotosCount} foto beresolusi terlalu besar (&gt;850KB) dilewati di cloud agar dokumen tetap aman.
+                        </p>
+                      )}
+                      {firestoreSyncStatus.error && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[var(--error)]">
+                          <span>{firestoreSyncStatus.error}</span>
+                          {firestoreSyncStatus.quotaUrl && (
+                            <a
+                              href={firestoreSyncStatus.quotaUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline"
+                            >
+                              Buka Firebase Console
+                            </a>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={firestoreActionPending !== null}
+                        onClick={async () => {
+                          setFirestoreActionPending('sync');
+                          const res = await syncNowToFirestore(true);
+                          setFirestoreActionPending(null);
+                          if (res.ok) {
+                            showToast('Seluruh data workshop berhasil disinkronkan ke Cloud Firestore.', 'success');
+                          } else if (res.error) {
+                            showToast(res.error, 'error');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-60"
+                      >
+                        <Cloud className="h-3.5 w-3.5" />
+                        {firestoreActionPending === 'sync' ? 'Menyinkronkan...' : 'Sinkronkan ke Firestore Sekarang'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={firestoreActionPending !== null}
+                        onClick={() => setFirestoreRestoreModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold disabled:opacity-60"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        Pulihkan dari Firestore
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
                 {/* Supabase Pre-Update Cloud Backup Block */}
                 <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1438,22 +1623,37 @@ export const AuditAndProfileScreen: React.FC = () => {
       {/* Restore Backup Confirmation Modal */}
       <ModalDialog
         open={Boolean(pendingRestorePayload)}
-        onClose={() => setPendingRestorePayload(null)}
+        onClose={() => {
+          if (!restoringDb) {
+            setPendingRestorePayload(null);
+            setRestoreError(null);
+          }
+        }}
         title="Konfirmasi Pulihkan Backup Database"
         maxWidthClass="max-w-sm"
       >
         {pendingRestorePayload && (
           <div className="space-y-3 text-xs">
             <p className="text-[var(--text-secondary)]">
-              File <span className="font-bold text-[var(--text-primary)]">{pendingRestorePayload.fileName}</span> berisi{' '}
+              File <span className="font-bold text-[var(--text-primary)]">{pendingRestorePayload.fileName}</span>
+              {pendingRestorePayload.fileSizeMb ? ` (${pendingRestorePayload.fileSizeMb})` : ''} berisi{' '}
               <span className="font-mono-num font-bold">{pendingRestorePayload.ordersCount} order</span> dan{' '}
               <span className="font-mono-num font-bold">{pendingRestorePayload.shoesCount} sepatu</span>. Server akan membuat backup pengaman otomatis sebelum memulihkan data ini.
             </p>
+            {restoreError && (
+              <div className="rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-2 text-[11px] font-semibold text-[var(--error)]">
+                {restoreError}
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setPendingRestorePayload(null)}
-                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+                disabled={restoringDb}
+                onClick={() => {
+                  setPendingRestorePayload(null);
+                  setRestoreError(null);
+                }}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold disabled:opacity-50"
               >
                 Batal
               </button>
@@ -1461,12 +1661,16 @@ export const AuditAndProfileScreen: React.FC = () => {
                 type="button"
                 disabled={restoringDb}
                 onClick={async () => {
+                  setRestoreError(null);
                   setRestoringDb(true);
                   const res = await restoreDatabaseBackup(pendingRestorePayload.raw);
                   setRestoringDb(false);
                   if (res.ok) {
                     setPendingRestorePayload(null);
+                    setRestoreError(null);
                     void handleRefreshDbInfo();
+                  } else {
+                    setRestoreError(res.error || 'Gagal memulihkan backup database.');
                   }
                 }}
                 className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
@@ -1704,6 +1908,53 @@ export const AuditAndProfileScreen: React.FC = () => {
               className="rounded-xl bg-[#E5B339] px-4 py-2 font-extrabold text-[#101C28] disabled:opacity-60"
             >
               {demoConfirmMode === 'month' ? 'Backup & Muat 30 Hari' : 'Backup & Muat Demo'}
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Cloud Firestore Restore Confirmation Modal */}
+      <ModalDialog
+        open={firestoreRestoreModalOpen}
+        onClose={() => !firestoreActionPending && setFirestoreRestoreModalOpen(false)}
+        title="Pulihkan Database dari Cloud Firestore?"
+        subtitle="Seluruh data order, sepatu, customer, stok, keuangan, dan akun workshop akan diambil dari Cloud Firestore dan menimpa database server lokal."
+        maxWidthClass="max-w-sm"
+      >
+        <div className="space-y-3 text-xs">
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
+            <div>
+              Revisi Cloud: <span className="font-mono-num font-bold">v{firestoreSyncStatus.cloudRevision}</span>
+            </div>
+            <div className="mt-1">
+              Data Cloud: <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudOrdersCount} order</span> ·{' '}
+              <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudShoesCount} sepatu</span>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={firestoreActionPending === 'restore'}
+              onClick={() => setFirestoreRestoreModalOpen(false)}
+              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={firestoreActionPending === 'restore'}
+              onClick={async () => {
+                setFirestoreActionPending('restore');
+                const res = await restoreFromFirestoreCloud();
+                setFirestoreActionPending(null);
+                if (res.ok) {
+                  setFirestoreRestoreModalOpen(false);
+                  void handleRefreshDbInfo();
+                }
+              }}
+              className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+            >
+              {firestoreActionPending === 'restore' ? 'Memulihkan...' : 'Pulihkan Sekarang'}
             </button>
           </div>
         </div>

@@ -810,5 +810,207 @@ test('Anti-double-input order creation: 5x duplicate clicks, cross-user idempote
   }
 });
 
+test('Production JSON backup restore: handles envelopes, duplicate codes, orphan FKs, missing defaults, and Owner session continuity', () => {
+  const sourceEngine = new ProductionQueueEngine(':memory:');
+  const targetEngine = new ProductionQueueEngine(':memory:');
+  try {
+    const created = sourceEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Customer Backup Prod',
+      deadlineHours: 36,
+      shoes: [makeShoe('REGLUE', 'Nike Jordan'), makeShoe('DEEP_CLEAN', 'Vans Old Skool')],
+      billing: makeBilling({ amountPaidRp: 120_000 }),
+    });
+    assert.equal(created.snapshot.orders.length, 1);
+    assert.equal(created.snapshot.shoes.length, 2);
 
+    const exported = sourceEngine.exportPortableBackup('acc_owner');
 
+    // 1. Standard round-trip restore
+    const restoredStd = targetEngine.restorePortableBackupWithSession('acc_owner', exported);
+    assert.equal(restoredStd.snapshot.orders.length, 1);
+    assert.equal(restoredStd.snapshot.shoes.length, 2);
+    assert.equal(restoredStd.sessionMember.role, 'OWNER');
+
+    // 2. Raw snapshot JSON (no { snapshot } envelope) + duplicate orderNumber/shoeCode + orphan FKs + missing deadlineMillis + foreign Owner ID
+    const mutatedSnapshot = structuredClone(exported.snapshot);
+    const firstOrder = mutatedSnapshot.orders[0]!;
+    mutatedSnapshot.orders.push({
+      ...firstOrder,
+      id: 'ord_dup_num',
+      orderNumber: firstOrder.orderNumber, // duplicate order_number!
+    });
+    const firstShoe = mutatedSnapshot.shoes[0]!;
+    mutatedSnapshot.shoes.push({
+      ...firstShoe,
+      id: 'shoe_dup_code',
+      shoeCode: firstShoe.shoeCode, // duplicate shoe_code!
+    });
+    mutatedSnapshot.shoes.push({
+      ...firstShoe,
+      id: 'shoe_orphan_1',
+      orderId: 'ord_deleted_legacy', // orphan FK!
+      shoeCode: 'ORPHAN-999',
+    });
+    const firstAsg = mutatedSnapshot.assignments[0]!;
+    mutatedSnapshot.assignments.push({
+      ...firstAsg,
+      id: 'asg_orphan_1',
+      shoeId: 'shoe_deleted_legacy', // orphan FK!
+    });
+    // Legacy assignment missing deadlineMillis & stageQueueKey
+    const legacyAsg = { ...mutatedSnapshot.assignments[0]! } as Record<string, unknown>;
+    delete legacyAsg.deadlineMillis;
+    delete legacyAsg.stageQueueKey;
+    mutatedSnapshot.assignments[0] = legacyAsg as typeof mutatedSnapshot.assignments[number];
+
+    // Different Owner member ID from another production server with matching email
+    mutatedSnapshot.members = mutatedSnapshot.members.map((m) =>
+      m.role === 'OWNER' ? { ...m, id: 'acc_owner_remote_prod' } : m
+    );
+
+    // Wrapped inside Supabase export array [{ payload_json: rawSnapshot }]
+    const messyProductionExport = [{ payload_json: mutatedSnapshot }];
+    const restoredMessy = targetEngine.restorePortableBackupWithSession('acc_owner', messyProductionExport);
+    assert.equal(restoredMessy.snapshot.orders.length, 2);
+    assert.equal(restoredMessy.snapshot.shoes.length, 3, 'Orphan shoe skipped cleanly while valid duplicate-code shoe disambiguated');
+    assert.equal(restoredMessy.sessionMember.id, 'acc_owner_remote_prod');
+    assert.equal(restoredMessy.sessionMember.role, 'OWNER');
+    assert.ok(
+      targetEngine.getActiveMemberForSession(restoredMessy.sessionMember.id).member,
+      'Restored Owner session member must remain valid immediately after restore'
+    );
+  } finally {
+    sourceEngine.close();
+    targetEngine.close();
+  }
+});
+
+test('TEST 28: QUEUE_DELTA emits tiny row-level patches on claim/start/photo/complete/QC/notifications and handles idempotency retry', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const tech = engine.getFullSnapshot().members.find((m) => m.active && m.role === 'TECHNICIAN')!;
+    const largeDummyPhoto = `data:image/jpeg;base64,${'A'.repeat(120_000)}`;
+
+    for (let i = 0; i < 12; i++) {
+      engine.createOrderWithShoes('acc_admin', {
+        customerName: `Delta Cust ${i}`,
+        deadlineHours: 48,
+        shoes: [makeShoe('REGLUE', `Brand-${i}`)],
+        billing: makeBilling(),
+        initialPhotos: [{ docType: 'BEFORE', dataUrl: largeDummyPhoto, sizeBytes: 120_000 }],
+      });
+    }
+
+    const fullSnap = engine.getFullSnapshot();
+    const fullBytes = Buffer.byteLength(JSON.stringify(fullSnap), 'utf8');
+    assert.ok(fullBytes > 1_000_000, `Full snapshot should exceed 1MB with base64 photos, got ${fullBytes}`);
+
+    const firstReady = fullSnap.assignments.find(
+      (a) => a.status === 'READY' && a.requiredSkill === 'REGLUE'
+    )!;
+    assert.ok(firstReady);
+
+    const claimRes = engine.claimStageTask({
+      actorId: tech.id,
+      assignmentId: firstReady.id,
+      idempotencyKey: 'delta_claim_1',
+      snapshotMode: 'QUEUE_DELTA',
+    });
+    const claimSnap = claimRes.snapshot as unknown as Record<string, unknown>;
+    assert.equal(claimSnap.isRowPatchSnapshot, true);
+    assert.equal(typeof claimSnap.baseStateVersion, 'number');
+    assert.equal((claimSnap.assignmentsPatch as unknown[]).length >= 1, true);
+    assert.equal(claimSnap.workPhotos, undefined, 'Claim delta must not re-send workPhotos');
+    assert.equal(claimSnap.orderPhotos, undefined, 'Claim delta must not re-send orderPhotos');
+    const claimBytes = Buffer.byteLength(JSON.stringify(claimSnap), 'utf8');
+    assert.ok(claimBytes < 30_000, `Claim row-patch must stay under 30KB, got ${claimBytes}`);
+
+    // Idempotent retry fallback returns complete queue tables (still without base64 photos)
+    const retryRes = engine.claimStageTask({
+      actorId: tech.id,
+      assignmentId: firstReady.id,
+      idempotencyKey: 'delta_claim_1',
+      snapshotMode: 'QUEUE_DELTA',
+    });
+    const retrySnap = retryRes.snapshot as unknown as Record<string, unknown>;
+    assert.equal(retrySnap.isPartialSnapshot, true);
+    assert.equal(retrySnap.isRowPatchSnapshot, undefined);
+    assert.ok(Array.isArray(retrySnap.assignments));
+    assert.equal(retrySnap.orderPhotos, undefined);
+
+    const startRes = engine.startStageTask({
+      actorId: tech.id,
+      assignmentId: firstReady.id,
+      snapshotMode: 'QUEUE_DELTA',
+    });
+    const startSnap = startRes.snapshot as unknown as Record<string, unknown>;
+    assert.equal(startSnap.isRowPatchSnapshot, true);
+    assert.equal((startSnap.assignmentsPatch as Array<{ status: string }>)[0]?.status, 'IN_PROGRESS');
+
+    const photoSnap = engine.uploadWorkPhoto({
+      actorId: tech.id,
+      assignmentId: firstReady.id,
+      photoType: 'BEFORE',
+      imageDataUrl: SAMPLE_PHOTO,
+      fileSizeBytes: 128,
+      snapshotMode: 'QUEUE_DELTA',
+    }) as unknown as Record<string, unknown>;
+    assert.equal(photoSnap.isRowPatchSnapshot, true);
+    assert.ok(photoSnap.addedWorkPhoto);
+    assert.equal(photoSnap.workPhotos, undefined);
+
+    // Upload remaining required photos so stage can complete
+    const targetAsg = engine.getFullSnapshot().assignments.find((a) => a.id === firstReady.id)!;
+    if (targetAsg.requirePhotoProcess) {
+      engine.uploadWorkPhoto({
+        actorId: tech.id,
+        assignmentId: firstReady.id,
+        photoType: 'PROCESS',
+        imageDataUrl: SAMPLE_PHOTO,
+        fileSizeBytes: 128,
+        snapshotMode: 'QUEUE_DELTA',
+      });
+    }
+    if (targetAsg.requirePhotoAfter) {
+      engine.uploadWorkPhoto({
+        actorId: tech.id,
+        assignmentId: firstReady.id,
+        photoType: 'AFTER',
+        imageDataUrl: SAMPLE_PHOTO,
+        fileSizeBytes: 128,
+        snapshotMode: 'QUEUE_DELTA',
+      });
+    }
+
+    const completeRes = engine.completeStageTask({
+      actorId: tech.id,
+      assignmentId: firstReady.id,
+      workNotes: 'Selesai tepat waktu',
+      idempotencyKey: 'delta_comp_1',
+      snapshotMode: 'QUEUE_DELTA',
+    });
+    const compSnap = completeRes.snapshot as unknown as Record<string, unknown>;
+    assert.equal(compSnap.isRowPatchSnapshot, true);
+    assert.ok((compSnap.assignmentsPatch as Array<{ id: string }>).some((a) => a.id === firstReady.id));
+
+    if (targetAsg.requireQc) {
+      const qcSnap = engine.qcDecision({
+        actorId: 'acc_owner',
+        assignmentId: firstReady.id,
+        approved: true,
+        notes: 'QC bagus',
+        snapshotMode: 'QUEUE_DELTA',
+      }) as unknown as Record<string, unknown>;
+      assert.equal(qcSnap.isRowPatchSnapshot, true);
+      assert.ok((qcSnap.qcInspectionsPatch as unknown[]).length >= 1);
+      assert.ok((qcSnap.earningsPatch as unknown[]).length >= 1);
+    }
+
+    const notifSnap = engine.markNotificationsRead('acc_owner', undefined, 'QUEUE_DELTA') as unknown as Record<string, unknown>;
+    assert.equal(notifSnap.isRowPatchSnapshot, true);
+    assert.ok(Array.isArray(notifSnap.notificationsPatch));
+    assert.equal(notifSnap.assignmentsPatch, undefined);
+  } finally {
+    engine.close();
+  }
+});

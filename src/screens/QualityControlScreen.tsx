@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
+import { CheckCircle2, Loader2, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
 import {
   EmptyStateCard,
   FullScreenPhotoModal,
@@ -13,7 +13,9 @@ import { useReShoes } from '../store/ReShoesContext';
 import {
   REWORK_DEFECT_LABELS,
   ReworkDefectCategory,
+  Shoe,
   WorkAssignment,
+  WorkPhoto,
 } from '../types/models';
 import { formatDateTime, formatRupiah } from '../utils/formatters';
 
@@ -25,7 +27,24 @@ export const QualityControlScreen: React.FC = () => {
   const [defectCategory, setDefectCategory] = useState<ReworkDefectCategory>('WORKMANSHIP');
   const [extraMaterialCostRp, setExtraMaterialCostRp] = useState(0);
   const [extraLaborCostRp, setExtraLaborCostRp] = useState(0);
+  const [busyQcAction, setBusyQcAction] = useState<'APPROVE' | 'REJECT' | null>(null);
   const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
+
+  const shoesById = useMemo(() => {
+    const map = new Map<string, Shoe>();
+    state.shoes.forEach((s) => map.set(s.id, s));
+    return map;
+  }, [state.shoes]);
+
+  const workPhotosByAssignmentId = useMemo(() => {
+    const map = new Map<string, WorkPhoto[]>();
+    state.workPhotos.forEach((p) => {
+      const list = map.get(p.assignmentId) ?? [];
+      list.push(p);
+      map.set(p.assignmentId, list);
+    });
+    return map;
+  }, [state.workPhotos]);
 
   const pendingQc = useMemo(
     () => state.assignments.filter((a) => !a.archived && a.status === 'PENDING_QC'),
@@ -69,8 +88,8 @@ export const QualityControlScreen: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {pendingQc.map((asg) => {
-            const photos = state.workPhotos.filter((p) => p.assignmentId === asg.id);
-            const shoe = state.shoes.find((s) => s.id === asg.shoeId);
+            const photos = workPhotosByAssignmentId.get(asg.id) ?? [];
+            const shoe = shoesById.get(asg.shoeId);
             return (
               <ReShoesCard key={asg.id} className="space-y-3">
                 <div className="flex items-start justify-between gap-2">
@@ -272,37 +291,59 @@ export const QualityControlScreen: React.FC = () => {
             <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
               <button
                 type="button"
-                onClick={() => {
-                  void processQcInspection({
-                    assignmentId: inspectTarget.id,
-                    approved: false,
-                    notes: qcNotes,
-                    rejectionReason: rejectReason || 'Perlu perbaikan detail QC.',
-                    defectCategory,
-                    additionalMaterialCostRp: extraMaterialCostRp,
-                    additionalLaborCostRp: extraLaborCostRp,
-                  });
-                  setInspectTarget(null);
+                disabled={busyQcAction !== null}
+                onClick={async () => {
+                  if (busyQcAction) return;
+                  setBusyQcAction('REJECT');
+                  try {
+                    const res = await processQcInspection({
+                      assignmentId: inspectTarget.id,
+                      approved: false,
+                      notes: qcNotes,
+                      rejectionReason: rejectReason || 'Perlu perbaikan detail QC.',
+                      defectCategory,
+                      additionalMaterialCostRp: extraMaterialCostRp,
+                      additionalLaborCostRp: extraLaborCostRp,
+                    });
+                    if (res.ok) setInspectTarget(null);
+                  } finally {
+                    setBusyQcAction(null);
+                  }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-4 py-2 text-xs font-bold text-[var(--error)]"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-4 py-2 text-xs font-bold text-[var(--error)] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <XCircle className="h-4 w-4" />
-                Tolak & Rework
+                {busyQcAction === 'REJECT' ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <XCircle className="h-4 w-4" />
+                )}
+                {busyQcAction === 'REJECT' ? 'Memproses...' : 'Tolak & Rework'}
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  void processQcInspection({
-                    assignmentId: inspectTarget.id,
-                    approved: true,
-                    notes: qcNotes,
-                  });
-                  setInspectTarget(null);
+                disabled={busyQcAction !== null}
+                onClick={async () => {
+                  if (busyQcAction) return;
+                  setBusyQcAction('APPROVE');
+                  try {
+                    const res = await processQcInspection({
+                      assignmentId: inspectTarget.id,
+                      approved: true,
+                      notes: qcNotes,
+                    });
+                    if (res.ok) setInspectTarget(null);
+                  } finally {
+                    setBusyQcAction(null);
+                  }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#167942] px-4 py-2 text-xs font-bold text-white"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#167942] px-4 py-2 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <CheckCircle2 className="h-4 w-4" />
-                Setujui & Terbitkan Upah
+                {busyQcAction === 'APPROVE' ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4" />
+                )}
+                {busyQcAction === 'APPROVE' ? 'Menyetujui...' : 'Setujui & Terbitkan Upah'}
               </button>
             </div>
           </div>

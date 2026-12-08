@@ -6,20 +6,23 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "lint": "tsc --noEmit && eslint src server server.ts",
-    "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts tests/addendum.integration.test.ts",
+    "lint": "tsc --noEmit && eslint src server server.ts audit-engine",
+    "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts tests/addendum.integration.test.ts tests/uwsae.test.ts tests/firestoreRules.test.ts",
+    "audit:uwsae": "tsx audit-engine/cli.ts",
     "build:apk": "node scripts/build-android-apk.mjs",
-    "start": "NODE_ENV=production tsx server.ts"
+    "start": "node server.ts"
   },
   "dependencies": {
     "@eslint/js": "^10.0.1",
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.5",
+    "@types/compression": "^1.8.1",
     "@types/express": "^5.0.6",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.3.1",
+    "compression": "^1.8.2",
     "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "express": "^5.3.0",
@@ -36,6 +39,7 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.1"
+    "@electric-sql/pglite": "^0.6.1",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2"
   }
 }

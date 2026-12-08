@@ -1,5 +1,6 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -15,8 +16,8 @@ import {
   RESHOES_MASTER_CATALOG,
   WORKSHOP_CLOUD_CONSTANTS,
 } from '../src/data/masterData.ts';
-import {
-  APP_ROLE_LABELS,
+import { APP_ROLE_LABELS } from '../src/types/models.ts';
+import type {
   AppRole,
   ArchiveBatch,
   AssignmentStatus,
@@ -126,6 +127,46 @@ export interface ServerStateSnapshot {
   stateVersion?: number;
 }
 
+export type PartialStateSnapshot = Partial<ServerStateSnapshot> & {
+  serverTimestamp: number;
+  stateVersion: number;
+  isPartialSnapshot?: boolean;
+  isRowPatchSnapshot?: boolean;
+  baseStateVersion?: number;
+  ordersPatch?: Order[];
+  shoesPatch?: Shoe[];
+  assignmentsPatch?: WorkAssignment[];
+  notificationsPatch?: ProductionNotification[];
+  stageHistoryPatch?: StageProgressHistory[];
+  queueOverridesPatch?: ProductionQueueOverride[];
+  productionAuditLogsPatch?: ProductionAuditLog[];
+  auditLogsPatch?: AuditLog[];
+  qcInspectionsPatch?: QcInspection[];
+  earningsPatch?: TechnicianEarning[];
+  reworkRecordsPatch?: ReworkRecord[];
+  holdRequestsPatch?: HoldRequest[];
+  addedWorkPhoto?: WorkPhoto;
+  addedOrderPhotos?: OrderPhoto[];
+};
+
+interface TxDeltaBucket {
+  baseStateVersion: number;
+  orders: Map<string, Order>;
+  shoes: Map<string, Shoe>;
+  assignments: Map<string, WorkAssignment>;
+  notifications: Map<string, ProductionNotification>;
+  stageHistory: StageProgressHistory[];
+  queueOverrides: ProductionQueueOverride[];
+  productionAuditLogs: ProductionAuditLog[];
+  auditLogs: AuditLog[];
+  qcInspections: QcInspection[];
+  earnings: TechnicianEarning[];
+  reworkRecords: ReworkRecord[];
+  holdRequests: HoldRequest[];
+}
+
+export type SnapshotResponseMode = 'FULL' | 'QUEUE_DELTA';
+
 export class QueueEngineError extends Error {
   statusCode: number;
   code: string;
@@ -149,24 +190,45 @@ export class ProductionQueueEngine {
   private dbFilePath: string;
   private stateVersion = 1;
   private cachedSessionLookup: { version: number; byId: Map<string, WorkshopMember> } | null = null;
+  private kvCache = new Map<string, unknown>();
+  private txDelta: TxDeltaBucket | null = null;
   public readonly freshDatabaseOnBoot: boolean;
   public readonly upgradedOnBoot: boolean;
+  private needsCloudRestore: boolean;
 
   constructor(dbFilePath?: string) {
     const envPath = process.env.RESHOES_DB_PATH?.trim();
     const targetPath =
       dbFilePath ??
       (envPath || path.join(process.cwd(), 'data', 'reshoes_production.db'));
-    this.dbFilePath = targetPath;
-    if (targetPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      if (!dbFilePath && !envPath && !fs.existsSync(targetPath)) {
-        this.adoptLegacyDatabaseIfPresent(targetPath);
+    const fallbackPath = path.join(os.tmpdir(), 'reshoes_data', 'reshoes_production.db');
+    let activePath = targetPath;
+    let openedDb: DatabaseSync;
+    try {
+      if (activePath !== ':memory:') {
+        fs.mkdirSync(path.dirname(activePath), { recursive: true });
+        if (!dbFilePath && !envPath && !fs.existsSync(activePath)) {
+          this.adoptLegacyDatabaseIfPresent(activePath);
+        }
       }
+      openedDb = new DatabaseSync(activePath);
+    } catch (err) {
+      if (activePath === ':memory:' || dbFilePath) {
+        throw err;
+      }
+      console.warn(
+        `[ReShoes DB] Fallback ke ${fallbackPath} karena gagal membuka ${activePath}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      activePath = fallbackPath;
+      fs.mkdirSync(path.dirname(activePath), { recursive: true });
+      openedDb = new DatabaseSync(activePath);
     }
-    this.db = new DatabaseSync(targetPath);
-    if (targetPath !== ':memory:' && !this.isDatabaseHealthy(this.db)) {
-      this.recoverCorruptDatabase(targetPath);
+    this.dbFilePath = activePath;
+    this.db = openedDb;
+    if (activePath !== ':memory:' && !this.isDatabaseHealthy(this.db)) {
+      this.recoverCorruptDatabase(activePath);
     }
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
@@ -178,9 +240,19 @@ export class ProductionQueueEngine {
     const hasAnyOrders = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c > 0;
     const hasAnyPins = (this.db.prepare('SELECT COUNT(*) AS c FROM member_pins').get() as { c: number }).c > 0;
     this.freshDatabaseOnBoot = !hasSettingsRow && !hasAnyOrders && !hasAnyPins;
+    this.needsCloudRestore = this.freshDatabaseOnBoot;
     this.upgradedOnBoot = this.createPreUpdateBackupIfNeeded();
     this.seedDefaultsIfEmpty();
     this.migrateLegacyPinsAndBootstrap();
+  }
+
+  getNeedsCloudRestore(): boolean {
+    return this.needsCloudRestore;
+  }
+
+  markCloudRestoreResolved(actorId: string | undefined): void {
+    this.requireManager(actorId);
+    this.needsCloudRestore = false;
   }
 
   getStateVersion(): number {
@@ -561,18 +633,25 @@ export class ProductionQueueEngine {
   }
 
   private getKv<T>(key: string, fallback: T): T {
+    if (this.kvCache.has(key)) {
+      const cached = this.kvCache.get(key);
+      return (Array.isArray(cached) ? cached.slice() : cached) as T;
+    }
     const row = this.db.prepare('SELECT value_json FROM app_kv WHERE key = ?').get(key) as
       | { value_json: string }
       | undefined;
     if (!row) return fallback;
     try {
-      return JSON.parse(row.value_json) as T;
+      const parsed = JSON.parse(row.value_json) as T;
+      this.kvCache.set(key, parsed);
+      return (Array.isArray(parsed) ? parsed.slice() : parsed) as T;
     } catch {
       return fallback;
     }
   }
 
   private setKv(key: string, value: unknown, now = Date.now()): void {
+    this.kvCache.set(key, value);
     this.db
       .prepare(
         `INSERT INTO app_kv (key, value_json, updated_at)
@@ -583,12 +662,28 @@ export class ProductionQueueEngine {
   }
 
   private setKvIfMissing(key: string, value: unknown, now = Date.now()): void {
+    if (this.kvCache.has(key)) return;
     this.db
       .prepare(
         `INSERT OR IGNORE INTO app_kv (key, value_json, updated_at)
          VALUES (?, ?, ?)`
       )
       .run(key, JSON.stringify(value), now);
+    const row = this.db.prepare('SELECT value_json FROM app_kv WHERE key = ?').get(key) as
+      | { value_json: string }
+      | undefined;
+    if (row) {
+      try {
+        this.kvCache.set(key, JSON.parse(row.value_json));
+      } catch {
+        // Ignore cache prime error
+      }
+    }
+  }
+
+  isAutoBackupSupabaseEnabled(): boolean {
+    const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings());
+    return settings.autoBackupSupabase !== false;
   }
 
   private getBackupDir(): string | null {
@@ -791,6 +886,21 @@ export class ProductionQueueEngine {
     this.db.exec('BEGIN IMMEDIATE');
     const prevVersion = this.stateVersion;
     this.stateVersion += 1;
+    this.txDelta = {
+      baseStateVersion: prevVersion,
+      orders: new Map(),
+      shoes: new Map(),
+      assignments: new Map(),
+      notifications: new Map(),
+      stageHistory: [],
+      queueOverrides: [],
+      productionAuditLogs: [],
+      auditLogs: [],
+      qcInspections: [],
+      earnings: [],
+      reworkRecords: [],
+      holdRequests: [],
+    };
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -798,12 +908,15 @@ export class ProductionQueueEngine {
       return result;
     } catch (err) {
       this.stateVersion = prevVersion;
+      this.kvCache.clear();
       try {
         this.db.exec('ROLLBACK');
       } catch {
         // Ignore rollback failure
       }
       throw err;
+    } finally {
+      this.txDelta = null;
     }
   }
 
@@ -860,6 +973,7 @@ export class ProductionQueueEngine {
            data_json = excluded.data_json`
       )
       .run(order.id, order.orderNumber, order.createdAt, order.status, order.archived ? 1 : 0, JSON.stringify(order));
+    this.txDelta?.orders.set(order.id, order);
   }
 
   private saveShoe(shoe: Shoe): void {
@@ -884,6 +998,7 @@ export class ProductionQueueEngine {
         shoe.createdAt,
         JSON.stringify(shoe)
       );
+    this.txDelta?.shoes.set(shoe.id, shoe);
   }
 
   private saveAssignment(asg: WorkAssignment): void {
@@ -923,6 +1038,7 @@ export class ProductionQueueEngine {
         enriched.createdAt,
         JSON.stringify(enriched)
       );
+    this.txDelta?.assignments.set(enriched.id, enriched);
   }
 
   private insertStageHistory(entry: StageProgressHistory): void {
@@ -932,6 +1048,7 @@ export class ProductionQueueEngine {
          VALUES (?, ?, ?, ?, ?, ?)`
       )
       .run(entry.id, entry.orderId, entry.shoeId, entry.assignmentId, entry.createdAt, JSON.stringify(entry));
+    this.txDelta?.stageHistory.unshift(entry);
   }
 
   private insertAuditLog(actor: WorkshopMember, action: string, entityType: string, entityId: string, details: string, extra?: {
@@ -963,6 +1080,7 @@ export class ProductionQueueEngine {
          VALUES (?, ?, ?, ?, ?, ?)`
       )
       .run(pLog.id, pLog.actorId, pLog.action, pLog.entityId, pLog.createdAt, JSON.stringify(pLog));
+    this.txDelta?.productionAuditLogs.unshift(pLog);
 
     const existing = this.getKv<AuditLog[]>('auditLogs', []);
     const legacyLog: AuditLog = {
@@ -977,6 +1095,7 @@ export class ProductionQueueEngine {
       createdAt: now,
     };
     this.setKv('auditLogs', [legacyLog, ...existing].slice(0, 500), now);
+    this.txDelta?.auditLogs.unshift(legacyLog);
   }
 
   private compactText(raw: string, maxLen = 64): string {
@@ -1009,12 +1128,15 @@ export class ProductionQueueEngine {
       deepLinkScreen: params.deepLinkScreen ?? 'production_queue',
       createdAt: now,
     };
-    this.db
+    const res = this.db
       .prepare(
         `INSERT OR IGNORE INTO notifications (id, user_id, work_order_id, notification_type, is_read, idempotency_key, created_at, data_json)
          VALUES (?, ?, ?, ?, 0, ?, ?, ?)`
       )
       .run(notif.id, notif.userId, notif.workOrderId, notif.notificationType, notif.idempotencyKey, notif.createdAt, JSON.stringify(notif));
+    if (Number(res.changes) > 0) {
+      this.txDelta?.notifications.set(notif.id, notif);
+    }
   }
 
   private notifyManagers(params: Omit<Parameters<ProductionQueueEngine['emitNotification']>[0], 'userId' | 'idempotencyKey'> & { keyPrefix: string }): void {
@@ -1061,16 +1183,56 @@ export class ProductionQueueEngine {
    */
   private recomputeAllStageQueues(targetStageQueueKey?: string): void {
     const now = Date.now();
-    const shoes = this.getAllShoes();
+    const shoeRows = targetStageQueueKey
+      ? (this.db
+          .prepare(
+            `SELECT DISTINCT s.data_json FROM shoes s
+             JOIN work_assignments a ON a.shoe_id = s.id
+             WHERE a.archived = 0 AND a.stage_queue_key = ? AND s.archived = 0`
+          )
+          .all(targetStageQueueKey) as Array<{ data_json: string }>)
+      : (this.db
+          .prepare('SELECT data_json FROM shoes WHERE archived = 0 ORDER BY global_queue_seq ASC, created_at ASC')
+          .all() as Array<{ data_json: string }>);
+    const shoes = shoeRows.map((r) => JSON.parse(r.data_json) as Shoe);
     const shoeMap = new Map(shoes.map((s) => [s.id, s]));
-    const assignments = this.getAllAssignments();
 
-    const byShoe = new Map<string, WorkAssignment[]>();
-    assignments.forEach((a) => {
-      const list = byShoe.get(a.shoeId) ?? [];
-      list.push(a);
-      byShoe.set(a.shoeId, list);
-    });
+    const assignmentRows = targetStageQueueKey
+      ? (this.db
+          .prepare(
+            `SELECT data_json FROM work_assignments
+             WHERE archived = 0 AND stage_queue_key = ?
+             ORDER BY queue_number ASC, stage_order ASC, created_at ASC`
+          )
+          .all(targetStageQueueKey) as Array<{ data_json: string }>)
+      : (this.db
+          .prepare(
+            `SELECT data_json FROM work_assignments
+             WHERE archived = 0
+             ORDER BY queue_number ASC, stage_order ASC, created_at ASC`
+          )
+          .all() as Array<{ data_json: string }>);
+    const assignments = assignmentRows.map((r) => JSON.parse(r.data_json) as WorkAssignment);
+
+    const byShoe = targetStageQueueKey
+      ? null
+      : (() => {
+          const map = new Map<string, WorkAssignment[]>();
+          assignments.forEach((a) => {
+            const list = map.get(a.shoeId) ?? [];
+            list.push(a);
+            map.set(a.shoeId, list);
+          });
+          return map;
+        })();
+
+    const priorStmt = targetStageQueueKey
+      ? this.db.prepare(
+          `SELECT 1 FROM work_assignments
+           WHERE shoe_id = ? AND stage_order < ? AND status != 'APPROVED' AND archived = 0
+           LIMIT 1`
+        )
+      : null;
 
     const stageGroups = new Map<string, WorkAssignment[]>();
     assignments.forEach((a) => {
@@ -1096,8 +1258,9 @@ export class ProductionQueueEngine {
           }
           continue;
         }
-        const shoeTasks = (byShoe.get(task.shoeId) ?? []).sort((x, y) => x.stageOrder - y.stageOrder);
-        const priorIncomplete = shoeTasks.some((p) => p.stageOrder < task.stageOrder && p.status !== 'APPROVED');
+        const priorIncomplete = priorStmt
+          ? Boolean(priorStmt.get(task.shoeId, task.stageOrder))
+          : (byShoe?.get(task.shoeId) ?? []).some((p) => p.stageOrder < task.stageOrder && p.status !== 'APPROVED');
         if (priorIncomplete) {
           this.saveAssignment({ ...task, status: 'LOCKED', updatedAt: now });
           continue;
@@ -1140,6 +1303,148 @@ export class ProductionQueueEngine {
         }
       });
     });
+  }
+
+  getQueueSyncSnapshot(options?: {
+    includeQcAndEarnings?: boolean;
+    includeRework?: boolean;
+    includeHoldRequests?: boolean;
+    includeInventory?: boolean;
+    notificationsOnly?: boolean;
+    forceFullQueueTables?: boolean;
+    addedWorkPhoto?: WorkPhoto;
+    addedOrderPhotos?: OrderPhoto[];
+  }): PartialStateSnapshot {
+    const now = Date.now();
+    if (this.txDelta && !options?.forceFullQueueTables) {
+      const tx = this.txDelta;
+      if (options?.notificationsOnly) {
+        return {
+          isPartialSnapshot: true,
+          isRowPatchSnapshot: true,
+          baseStateVersion: tx.baseStateVersion,
+          notificationsPatch: Array.from(tx.notifications.values()),
+          serverTimestamp: now,
+          stateVersion: this.stateVersion,
+        };
+      }
+      const patch: PartialStateSnapshot = {
+        isPartialSnapshot: true,
+        isRowPatchSnapshot: true,
+        baseStateVersion: tx.baseStateVersion,
+        ordersPatch: Array.from(tx.orders.values()),
+        shoesPatch: Array.from(tx.shoes.values()),
+        assignmentsPatch: Array.from(tx.assignments.values()),
+        notificationsPatch: Array.from(tx.notifications.values()),
+        stageHistoryPatch: tx.stageHistory,
+        queueOverridesPatch: tx.queueOverrides,
+        productionAuditLogsPatch: tx.productionAuditLogs,
+        auditLogsPatch: tx.auditLogs,
+        serverTimestamp: now,
+        stateVersion: this.stateVersion,
+      };
+      if (options?.includeQcAndEarnings) {
+        patch.qcInspectionsPatch = tx.qcInspections;
+        patch.earningsPatch = tx.earnings;
+      }
+      if (options?.includeRework) {
+        patch.reworkRecordsPatch = tx.reworkRecords;
+      }
+      if (options?.includeHoldRequests) {
+        patch.holdRequestsPatch = tx.holdRequests;
+      }
+      if (options?.includeInventory) {
+        patch.pairInventoryUsage = this.getKv<PairInventoryUsage[]>('pairInventoryUsage', []);
+        patch.inventoryItems = this.getKv<InventoryItem[]>('inventoryItems', []);
+        patch.inventoryMovements = this.getKv<InventoryMovement[]>('inventoryMovements', []).slice(0, 250);
+      }
+      if (options?.addedWorkPhoto) {
+        patch.addedWorkPhoto = options.addedWorkPhoto;
+      }
+      if (options?.addedOrderPhotos && options.addedOrderPhotos.length > 0) {
+        patch.addedOrderPhotos = options.addedOrderPhotos;
+      }
+      return patch;
+    }
+
+    const notifications = (
+      this.db.prepare('SELECT data_json FROM notifications ORDER BY created_at DESC LIMIT 300').all() as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as ProductionNotification);
+
+    if (options?.notificationsOnly) {
+      return {
+        isPartialSnapshot: true,
+        notifications,
+        serverTimestamp: now,
+        stateVersion: this.stateVersion,
+      };
+    }
+
+    const orders = (this.db.prepare('SELECT data_json FROM orders ORDER BY created_at DESC').all() as Array<{ data_json: string }>).map(
+      (r) => JSON.parse(r.data_json) as Order
+    );
+    const shoes = this.getAllShoes();
+    const assignments = this.getAllAssignments();
+    const stageHistory = (
+      this.db.prepare('SELECT data_json FROM production_stage_history ORDER BY created_at DESC LIMIT 400').all() as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as StageProgressHistory);
+    const queueOverrides = (
+      this.db.prepare('SELECT data_json FROM production_queue_overrides ORDER BY created_at DESC LIMIT 200').all() as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as ProductionQueueOverride);
+    const productionAuditLogs = (
+      this.db.prepare('SELECT data_json FROM production_audit_logs ORDER BY created_at DESC LIMIT 300').all() as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as ProductionAuditLog);
+
+    const delta: PartialStateSnapshot = {
+      isPartialSnapshot: true,
+      orders,
+      shoes,
+      assignments,
+      stageHistory,
+      notifications,
+      queueOverrides,
+      productionAuditLogs,
+      auditLogs: this.getKv<AuditLog[]>('auditLogs', []).slice(0, 150),
+      serverTimestamp: now,
+      stateVersion: this.stateVersion,
+    };
+
+    if (options?.includeQcAndEarnings) {
+      delta.qcInspections = (
+        this.db.prepare('SELECT data_json FROM qc_inspections ORDER BY created_at DESC LIMIT 400').all() as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as QcInspection);
+      delta.earnings = (
+        this.db.prepare('SELECT data_json FROM technician_earnings ORDER BY created_at DESC').all() as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as TechnicianEarning);
+    }
+    if (options?.includeRework) {
+      delta.reworkRecords = this.getKv<ReworkRecord[]>('reworkRecords', []);
+    }
+    if (options?.includeHoldRequests) {
+      delta.holdRequests = this.getKv<HoldRequest[]>('holdRequests', []);
+    }
+    if (options?.includeInventory) {
+      delta.pairInventoryUsage = this.getKv<PairInventoryUsage[]>('pairInventoryUsage', []);
+      delta.inventoryItems = this.getKv<InventoryItem[]>('inventoryItems', []);
+      delta.inventoryMovements = this.getKv<InventoryMovement[]>('inventoryMovements', []).slice(0, 250);
+    }
+    if (options?.addedWorkPhoto) {
+      delta.addedWorkPhoto = options.addedWorkPhoto;
+    }
+    if (options?.addedOrderPhotos && options.addedOrderPhotos.length > 0) {
+      delta.addedOrderPhotos = options.addedOrderPhotos;
+    }
+    return delta;
+  }
+
+  private resolveSnapshotForMode(
+    mode: SnapshotResponseMode | undefined,
+    deltaOptions?: Parameters<ProductionQueueEngine['getQueueSyncSnapshot']>[0]
+  ): ServerStateSnapshot {
+    if (mode === 'QUEUE_DELTA') {
+      return this.getQueueSyncSnapshot(deltaOptions) as unknown as ServerStateSnapshot;
+    }
+    return this.getFullSnapshot();
   }
 
   getFullSnapshot(): ServerStateSnapshot {
@@ -1219,6 +1524,7 @@ export class ProductionQueueEngine {
     ownerInitialized: boolean;
     invitesCount: number;
     ownerEmail: string;
+    needsCloudRestore: boolean;
   } {
     const members = this.sanitizeMembers(this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers()));
     const invites = this.getKv<WorkshopInvite[]>('invites', []);
@@ -1230,16 +1536,18 @@ export class ProductionQueueEngine {
       ownerInitialized: Boolean(owner?.hasPin),
       invitesCount: pendingInvites.length,
       ownerEmail: owner?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL,
+      needsCloudRestore: this.needsCloudRestore,
     };
   }
 
-  authenticateWithEmail(rawEmail: string): {
+  authenticateWithEmail(rawEmail: string, firebaseUid?: string): {
     member: WorkshopMember;
     isOwnerSession: boolean;
     ownerMemberId: string | null;
     snapshot: ServerStateSnapshot;
   } {
     const cleanedEmail = (rawEmail ?? '').trim().toLowerCase();
+    const cleanUid = (firebaseUid ?? '').trim() || null;
     if (!cleanedEmail || !cleanedEmail.includes('@')) {
       throw new QueueEngineError(400, 'INVALID_EMAIL', 'Alamat email yang valid wajib diisi untuk masuk.');
     }
@@ -1257,11 +1565,20 @@ export class ProductionQueueEngine {
             'Akun email ini sedang dinonaktifkan. Hubungi Owner untuk mengaktifkan kembali.'
           );
         }
-        if (!existingMember.active && existingMember.role === 'OWNER') {
-          const reactivated = members.map((m) =>
-            m.id === existingMember.id ? { ...m, active: true, updatedAt: now } : m
+        const shouldReactivate = !existingMember.active && existingMember.role === 'OWNER';
+        const shouldBindUid = Boolean(cleanUid && existingMember.firebaseUid !== cleanUid);
+        if (shouldReactivate || shouldBindUid) {
+          const updatedMembers = members.map((m) =>
+            m.id === existingMember.id
+              ? {
+                  ...m,
+                  active: shouldReactivate ? true : m.active,
+                  firebaseUid: cleanUid ?? m.firebaseUid ?? null,
+                  updatedAt: now,
+                }
+              : m
           );
-          this.setKv('members', reactivated, now);
+          this.setKv('members', updatedMembers, now);
         }
         const snapshot = this.getFullSnapshot();
         const sanitized = snapshot.members.find((m) => m.id === existingMember.id)!;
@@ -1307,6 +1624,7 @@ export class ProductionQueueEngine {
       const newMember: WorkshopMember = {
         id: newMemberId,
         uid: newMemberId,
+        firebaseUid: cleanUid,
         email: cleanedEmail,
         displayName: invite.displayName,
         role: invite.role,
@@ -1743,6 +2061,7 @@ export class ProductionQueueEngine {
       const nextMember: WorkshopMember = {
         id: memberId,
         uid: existing?.uid ?? memberId,
+        firebaseUid: existing?.firebaseUid ?? null,
         email,
         displayName,
         role: input.role,
@@ -2380,6 +2699,7 @@ export class ProductionQueueEngine {
           .run(idempotencyKey, 'CREATE_ORDER', actor.id, JSON.stringify({ orderId: newOrder.id, orderNumber }), now);
       }
 
+      this.needsCloudRestore = false;
       return { order: newOrder, shoes: createdShoes, snapshot: this.getFullSnapshot(), deduplicated: false };
     });
   }
@@ -2426,6 +2746,7 @@ export class ProductionQueueEngine {
     assignmentId: string;
     technicianId?: string;
     idempotencyKey?: string;
+    snapshotMode?: SnapshotResponseMode;
   }): { assignment: WorkAssignment; snapshot: ServerStateSnapshot } {
     const actor = this.requireActor(params.actorId);
     const technicians = this.getKv<Technician[]>('technicians', []);
@@ -2438,7 +2759,10 @@ export class ProductionQueueEngine {
           .get(params.idempotencyKey) as { response_json: string } | undefined;
         if (dup) {
           const prevAsg = JSON.parse(dup.response_json) as WorkAssignment;
-          return { assignment: prevAsg, snapshot: this.getFullSnapshot() };
+          return {
+            assignment: prevAsg,
+            snapshot: this.resolveSnapshotForMode(params.snapshotMode, { forceFullQueueTables: true }),
+          };
         }
       }
 
@@ -2613,13 +2937,14 @@ export class ProductionQueueEngine {
           .run(params.idempotencyKey, 'CLAIM', actor.id, JSON.stringify(claimed), now);
       }
 
-      return { assignment: claimed, snapshot: this.getFullSnapshot() };
+      return { assignment: claimed, snapshot: this.resolveSnapshotForMode(params.snapshotMode) };
     });
   }
 
   startStageTask(params: {
     actorId: string;
     assignmentId: string;
+    snapshotMode?: SnapshotResponseMode;
   }): { assignment: WorkAssignment; snapshot: ServerStateSnapshot } {
     const actor = this.requireActor(params.actorId);
     return this.runTx(() => {
@@ -2676,7 +3001,7 @@ export class ProductionQueueEngine {
         createdAt: now,
       });
 
-      return { assignment: started, snapshot: this.getFullSnapshot() };
+      return { assignment: started, snapshot: this.resolveSnapshotForMode(params.snapshotMode) };
     });
   }
 
@@ -2687,6 +3012,7 @@ export class ProductionQueueEngine {
     imageDataUrl: string;
     fileSizeBytes: number;
     caption?: string;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const actor = this.requireActor(params.actorId);
     return this.runTx(() => {
@@ -2714,7 +3040,7 @@ export class ProductionQueueEngine {
       this.setKv('workPhotos', [photo, ...workPhotos], now);
       this.saveAssignment({ ...task, photoCount: task.photoCount + 1, updatedAt: now });
 
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode, { addedWorkPhoto: photo });
     });
   }
 
@@ -2723,6 +3049,7 @@ export class ProductionQueueEngine {
     assignmentId: string;
     workNotes: string;
     idempotencyKey?: string;
+    snapshotMode?: SnapshotResponseMode;
   }): { autoApproved: boolean; assignment: WorkAssignment; snapshot: ServerStateSnapshot } {
     const actor = this.requireActor(params.actorId);
 
@@ -2733,7 +3060,13 @@ export class ProductionQueueEngine {
           .get(params.idempotencyKey) as { response_json: string } | undefined;
         if (dup) {
           const parsed = JSON.parse(dup.response_json) as { autoApproved: boolean; assignment: WorkAssignment };
-          return { ...parsed, snapshot: this.getFullSnapshot() };
+          return {
+            ...parsed,
+            snapshot: this.resolveSnapshotForMode(params.snapshotMode, {
+              includeQcAndEarnings: parsed.autoApproved,
+              forceFullQueueTables: true,
+            }),
+          };
         }
       }
 
@@ -2839,7 +3172,11 @@ export class ProductionQueueEngine {
           .run(params.idempotencyKey, 'COMPLETE', actor.id, JSON.stringify({ autoApproved, assignment: finalAsg }), now);
       }
 
-      return { autoApproved, assignment: finalAsg, snapshot: this.getFullSnapshot() };
+      return {
+        autoApproved,
+        assignment: finalAsg,
+        snapshot: this.resolveSnapshotForMode(params.snapshotMode, { includeQcAndEarnings: autoApproved }),
+      };
     });
   }
 
@@ -2899,6 +3236,7 @@ export class ProductionQueueEngine {
     this.db
       .prepare('INSERT INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
       .run(qcRecord.id, qcRecord.assignmentId, qcRecord.shoeId, qcRecord.createdAt, JSON.stringify(qcRecord));
+    this.txDelta?.qcInspections.unshift(qcRecord);
 
     // TEST 11: Single earning per assignment_id enforced by UNIQUE constraint (zero double counting)
     const earningRecord: TechnicianEarning = {
@@ -2921,7 +3259,7 @@ export class ProductionQueueEngine {
       earnedAtMillis: now,
       createdAt: now,
     };
-    this.db
+    const earnRes = this.db
       .prepare(
         `INSERT OR IGNORE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json)
          VALUES (?, ?, ?, ?, ?, ?)`
@@ -2934,6 +3272,9 @@ export class ProductionQueueEngine {
         earningRecord.createdAt,
         JSON.stringify(earningRecord)
       );
+    if (Number(earnRes.changes) > 0) {
+      this.txDelta?.earnings.unshift(earningRecord);
+    }
 
     const approvedAsg: WorkAssignment = {
       ...asg,
@@ -3051,6 +3392,7 @@ export class ProductionQueueEngine {
     defectCategory?: ReworkDefectCategory;
     additionalMaterialCostRp?: number;
     additionalLaborCostRp?: number;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const inspector = this.requireManager(params.actorId);
     return this.runTx(() => {
@@ -3063,10 +3405,13 @@ export class ProductionQueueEngine {
 
       if (params.approved) {
         if (target.status === 'APPROVED') {
-          return this.getFullSnapshot();
+          return this.resolveSnapshotForMode(params.snapshotMode, {
+            includeQcAndEarnings: true,
+            forceFullQueueTables: true,
+          });
         }
         this.applyApprovalInternal(target, inspector, params.notes ?? '', false, now);
-        return this.getFullSnapshot();
+        return this.resolveSnapshotForMode(params.snapshotMode, { includeQcAndEarnings: true });
       }
 
       const reason = params.rejectionReason?.trim() || 'Hasil belum memenuhi standar QC ReShoes Banjarbaru.';
@@ -3089,6 +3434,7 @@ export class ProductionQueueEngine {
       this.db
         .prepare('INSERT INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
         .run(qcRecord.id, qcRecord.assignmentId, qcRecord.shoeId, qcRecord.createdAt, JSON.stringify(qcRecord));
+      this.txDelta?.qcInspections.unshift(qcRecord);
 
       const reworkTargetId = params.targetStageId || target.id;
       const shoeAssignments = (
@@ -3147,6 +3493,7 @@ export class ProductionQueueEngine {
         createdAt: now,
       };
       this.setKv('reworkRecords', [newRework, ...reworkRecords], now);
+      this.txDelta?.reworkRecords.unshift(newRework);
 
       this.insertStageHistory({
         id: generateId('hist'),
@@ -3193,7 +3540,7 @@ export class ProductionQueueEngine {
         });
       }
 
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode, { includeQcAndEarnings: true, includeRework: true });
     });
   }
 
@@ -3202,6 +3549,7 @@ export class ProductionQueueEngine {
     assignmentId: string;
     newQueueNumber: number;
     reason: string;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const supervisor = this.requireManager(params.actorId);
     const reason = (params.reason || '').trim();
@@ -3263,6 +3611,7 @@ export class ProductionQueueEngine {
           overrideRecord.createdAt,
           JSON.stringify(overrideRecord)
         );
+      this.txDelta?.queueOverrides.unshift(overrideRecord);
 
       this.insertAuditLog(
         supervisor,
@@ -3280,7 +3629,7 @@ export class ProductionQueueEngine {
       );
 
       this.recomputeAllStageQueues(stageQueueKey);
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode);
     });
   }
 
@@ -3289,6 +3638,7 @@ export class ProductionQueueEngine {
     shoeId: string;
     queueStatus: ShoeQueueStatus;
     reason: string;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const supervisor = this.requireManager(params.actorId);
     const reason = (params.reason || '').trim();
@@ -3340,7 +3690,7 @@ export class ProductionQueueEngine {
       }
 
       this.recomputeAllStageQueues();
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode, { includeHoldRequests: true });
     });
   }
 
@@ -3349,6 +3699,7 @@ export class ProductionQueueEngine {
     assignmentId: string;
     technicianId: string;
     reason?: string;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const supervisor = this.requireManager(params.actorId);
     const technicians = this.getKv<Technician[]>('technicians', []);
@@ -3393,13 +3744,17 @@ export class ProductionQueueEngine {
       );
 
       this.recomputeAllStageQueues(task.stageQueueKey ?? `${task.serviceCode}:${task.stageCode}`);
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode);
     });
   }
 
-  markNotificationsRead(actorId: string | undefined, notificationIds?: string[]): ServerStateSnapshot {
+  markNotificationsRead(
+    actorId: string | undefined,
+    notificationIds?: string[],
+    snapshotMode?: SnapshotResponseMode
+  ): ServerStateSnapshot {
     const actor = this.requireActor(actorId);
-    this.runTx(() => {
+    return this.runTx(() => {
       if (notificationIds && notificationIds.length > 0) {
         const placeholders = notificationIds.map(() => '?').join(',');
         const rows = this.db
@@ -3407,9 +3762,11 @@ export class ProductionQueueEngine {
           .all(actor.id, ...notificationIds) as Array<{ id: string; data_json: string }>;
         rows.forEach((r) => {
           const n = JSON.parse(r.data_json) as ProductionNotification;
+          const updatedNotif = { ...n, isRead: true };
           this.db
             .prepare('UPDATE notifications SET is_read = 1, data_json = ? WHERE id = ?')
-            .run(JSON.stringify({ ...n, isRead: true }), r.id);
+            .run(JSON.stringify(updatedNotif), r.id);
+          this.txDelta?.notifications.set(r.id, updatedNotif);
         });
       } else {
         const rows = this.db
@@ -3417,27 +3774,30 @@ export class ProductionQueueEngine {
           .all(actor.id) as Array<{ id: string; data_json: string }>;
         rows.forEach((r) => {
           const n = JSON.parse(r.data_json) as ProductionNotification;
+          const updatedNotif = { ...n, isRead: true };
           this.db
             .prepare('UPDATE notifications SET is_read = 1, data_json = ? WHERE id = ?')
-            .run(JSON.stringify({ ...n, isRead: true }), r.id);
+            .run(JSON.stringify(updatedNotif), r.id);
+          this.txDelta?.notifications.set(r.id, updatedNotif);
         });
       }
+      return this.resolveSnapshotForMode(snapshotMode, { notificationsOnly: true });
     });
-    return this.getFullSnapshot();
   }
 
-  scanOverdueAndReminders(): { createdCount: number; snapshot: ServerStateSnapshot } {
+  scanOverdueAndReminders(snapshotMode?: SnapshotResponseMode): { createdCount: number; snapshot: ServerStateSnapshot } {
     const now = Date.now();
-    let createdCount = 0;
-    this.runTx(() => {
-      const assignments = this.getAllAssignments();
+    return this.runTx(() => {
+      const beforeCount = this.txDelta?.notifications.size ?? 0;
+      const assignments = (
+        this.db
+          .prepare("SELECT data_json FROM work_assignments WHERE archived = 0 AND status NOT IN ('APPROVED', 'LOCKED')")
+          .all() as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
       const hourBucket = Math.floor(now / 3_600_000);
       assignments.forEach((asg) => {
-        if (asg.archived || asg.status === 'APPROVED' || asg.status === 'LOCKED') return;
-
         // D. PENGINGAT: Claimed >= 30 minutes without pressing Start
         if (asg.status === 'CLAIMED' && asg.claimedAtMillis && now - asg.claimedAtMillis >= 30 * 60_000 && asg.assignedToAccountId) {
-          const before = (this.db.prepare('SELECT COUNT(*) AS c FROM notifications').get() as { c: number }).c;
           this.emitNotification({
             userId: asg.assignedToAccountId,
             workOrderId: asg.shoeId,
@@ -3448,13 +3808,10 @@ export class ProductionQueueEngine {
             idempotencyKey: `reminder:${asg.id}:${hourBucket}`,
             deepLinkScreen: 'production_queue',
           });
-          const after = (this.db.prepare('SELECT COUNT(*) AS c FROM notifications').get() as { c: number }).c;
-          if (after > before) createdCount += 1;
         }
 
         // E. KETERLAMBATAN: Passed estimated deadline
         if (asg.deadlineMillis > 0 && now > asg.deadlineMillis) {
-          const before = (this.db.prepare('SELECT COUNT(*) AS c FROM notifications').get() as { c: number }).c;
           this.notifyManagers({
             workOrderId: asg.shoeId,
             shoeCode: asg.shoeCode,
@@ -3464,12 +3821,14 @@ export class ProductionQueueEngine {
             keyPrefix: `overdue:${asg.shoeId}:${hourBucket}`,
             deepLinkScreen: 'production_control_center',
           });
-          const after = (this.db.prepare('SELECT COUNT(*) AS c FROM notifications').get() as { c: number }).c;
-          if (after > before) createdCount += 1;
         }
       });
+      const createdCount = (this.txDelta?.notifications.size ?? 0) - beforeCount;
+      return {
+        createdCount,
+        snapshot: this.resolveSnapshotForMode(snapshotMode, { notificationsOnly: true }),
+      };
     });
-    return { createdCount, snapshot: this.getFullSnapshot() };
   }
 
   recordPosPayment(
@@ -3790,6 +4149,7 @@ export class ProductionQueueEngine {
     unit?: string;
     status?: PairInventoryUsageStatus;
     notes?: string;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const actor = this.requireActor(params.actorId);
     const qty = Number(params.quantityUsed) || 0;
@@ -3894,7 +4254,7 @@ export class ProductionQueueEngine {
         shoe.id,
         `Pair ${shoe.shoeCode} memakai ${qty} ${usage.unit} ${item.name} (${status}) -> ${totalCostRp.toLocaleString('id-ID')}`
       );
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode, { includeInventory: true });
     });
   }
 
@@ -3903,6 +4263,7 @@ export class ProductionQueueEngine {
     usageId: string;
     status: PairInventoryUsageStatus;
     notes?: string;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const actor = this.requireActor(params.actorId);
     return this.runTx(() => {
@@ -3910,7 +4271,7 @@ export class ProductionQueueEngine {
       const uIdx = usages.findIndex((u) => u.id === params.usageId);
       if (uIdx < 0) throw new QueueEngineError(404, 'USAGE_NOT_FOUND', 'Catatan pemakaian bahan tidak ditemukan.');
       const cur = usages[uIdx];
-      if (cur.status === params.status) return this.getFullSnapshot();
+      if (cur.status === params.status) return this.resolveSnapshotForMode(params.snapshotMode, { includeInventory: true });
 
       const wasDeducted = cur.status === 'ISSUED' || cur.status === 'CONSUMED';
       const willDeduct = params.status === 'ISSUED' || params.status === 'CONSUMED';
@@ -4024,7 +4385,7 @@ export class ProductionQueueEngine {
         cur.shoeId,
         `${cur.shoeCode} ${cur.inventoryItemName}: ${cur.status} -> ${params.status}`
       );
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode, { includeInventory: true });
     });
   }
 
@@ -4033,6 +4394,7 @@ export class ProductionQueueEngine {
     shoeId: string;
     reason: string;
     requestedDurationMinutes: number;
+    snapshotMode?: SnapshotResponseMode;
   }): { request: HoldRequest; snapshot: ServerStateSnapshot } {
     const actor = this.requireActor(params.actorId);
     const reason = (params.reason || '').trim();
@@ -4072,6 +4434,7 @@ export class ProductionQueueEngine {
       };
       const existing = this.getKv<HoldRequest[]>('holdRequests', []);
       this.setKv('holdRequests', [reqRecord, ...existing], now);
+      this.txDelta?.holdRequests.unshift(reqRecord);
 
       this.notifyManagers({
         workOrderId: shoe.id,
@@ -4090,7 +4453,7 @@ export class ProductionQueueEngine {
         reqRecord.id,
         `${reqRecord.technicianName} mengajukan Hold ${shoe.shoeCode} (${duration} mnt): ${reason}`
       );
-      return { request: reqRecord, snapshot: this.getFullSnapshot() };
+      return { request: reqRecord, snapshot: this.resolveSnapshotForMode(params.snapshotMode, { includeHoldRequests: true }) };
     });
   }
 
@@ -4099,6 +4462,7 @@ export class ProductionQueueEngine {
     requestId: string;
     decision: 'APPROVED' | 'REJECTED';
     reviewNotes?: string;
+    snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const reviewer = this.requireAdminOrOwner(params.actorId);
     return this.runTx(() => {
@@ -4130,6 +4494,7 @@ export class ProductionQueueEngine {
         requests.map((r, i) => (i === idx ? updatedReq : r)),
         now
       );
+      this.txDelta?.holdRequests.unshift(updatedReq);
 
       if (params.decision === 'APPROVED') {
         const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(req.shoeId) as { data_json: string } | undefined;
@@ -4165,7 +4530,7 @@ export class ProductionQueueEngine {
         req.id,
         `${reviewer.displayName} ${params.decision} Hold ${req.shoeCode}: ${notes}`
       );
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(params.snapshotMode, { includeHoldRequests: true });
     });
   }
 
@@ -4770,7 +5135,8 @@ export class ProductionQueueEngine {
   addOrderPhotos(
     actorId: string | undefined,
     orderId: string,
-    photos: Array<{ dataUrl: string; sizeBytes: number; docType: OrderPhotoDocType; caption?: string; shoeId?: string | null }>
+    photos: Array<{ dataUrl: string; sizeBytes: number; docType: OrderPhotoDocType; caption?: string; shoeId?: string | null }>,
+    snapshotMode?: SnapshotResponseMode
   ): ServerStateSnapshot {
     const actor = this.requireActor(actorId);
     return this.runTx(() => {
@@ -4790,7 +5156,7 @@ export class ProductionQueueEngine {
         createdAt: now,
       }));
       this.setKv('orderPhotos', [...items, ...existing], now);
-      return this.getFullSnapshot();
+      return this.resolveSnapshotForMode(snapshotMode, { addedOrderPhotos: items });
     });
   }
 
@@ -5039,6 +5405,7 @@ export class ProductionQueueEngine {
       );
     }
 
+    this.needsCloudRestore = false;
     this.insertAuditLog(actor, 'LOAD_DEMO_DATA', 'System', 'demo', `${APP_ROLE_LABELS[actor.role]} memuat skenario antrean FIFO workshop`);
     return this.getFullSnapshot();
   }
@@ -6122,6 +6489,7 @@ export class ProductionQueueEngine {
     }
     this.createSafetyBackup('pre_clear_operational');
     return this.runTx(() => {
+      this.kvCache.clear();
       this.db.exec(`
         DELETE FROM qc_inspections;
         DELETE FROM technician_earnings;
@@ -6695,6 +7063,7 @@ export class ProductionQueueEngine {
     engine: string;
     schemaVersion: number;
     persistentFile: boolean;
+    needsCloudRestore: boolean;
     backupsCount: number;
     lastBackupAt: number | null;
     counts: {
@@ -6724,6 +7093,7 @@ export class ProductionQueueEngine {
       engine: 'SQLite WAL (Non-Destructive Additive Migration)',
       schemaVersion: this.getKv<number>('schema_version', CURRENT_APP_SCHEMA_VERSION),
       persistentFile: this.dbFilePath !== ':memory:',
+      needsCloudRestore: this.needsCloudRestore,
       backupsCount,
       lastBackupAt,
       counts: {
@@ -6787,6 +7157,56 @@ export class ProductionQueueEngine {
     return this.exportSystemBackupPayload();
   }
 
+  private normalizeBackupPayload(rawPayload: unknown): {
+    snapshot: Partial<ServerStateSnapshot>;
+    pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+  } {
+    let candidate: unknown = rawPayload;
+    if (Array.isArray(candidate) && candidate.length > 0) {
+      candidate = candidate[0];
+    }
+    for (let depth = 0; depth < 4 && candidate && typeof candidate === 'object'; depth++) {
+      const obj = candidate as Record<string, unknown>;
+      if (obj.snapshot && typeof obj.snapshot === 'object' && !Array.isArray(obj.snapshot)) {
+        const snap = obj.snapshot as Partial<ServerStateSnapshot>;
+        if (Array.isArray(snap.orders)) {
+          return {
+            snapshot: snap,
+            pinRecords: Array.isArray(obj.pinRecords)
+              ? (obj.pinRecords as Array<{ memberId: string; pinHash: string; updatedAt?: number }>)
+              : undefined,
+          };
+        }
+      }
+      if (Array.isArray(obj.orders)) {
+        return {
+          snapshot: obj as Partial<ServerStateSnapshot>,
+          pinRecords: Array.isArray(obj.pinRecords)
+            ? (obj.pinRecords as Array<{ memberId: string; pinHash: string; updatedAt?: number }>)
+            : undefined,
+        };
+      }
+      if (obj.payload_json && typeof obj.payload_json === 'object') {
+        candidate = obj.payload_json;
+        continue;
+      }
+      if (obj.backup && typeof obj.backup === 'object') {
+        candidate = obj.backup;
+        continue;
+      }
+      if (obj.data && typeof obj.data === 'object') {
+        candidate = obj.data;
+        continue;
+      }
+      break;
+    }
+    throw new QueueEngineError(
+      400,
+      'INVALID_BACKUP_FILE',
+      'Format file backup JSON tidak valid: struktur snapshot/orders tidak ditemukan.'
+    );
+  }
+
   restoreSystemBackupPayload(
     payload: {
       snapshot: Partial<ServerStateSnapshot>;
@@ -6794,16 +7214,23 @@ export class ProductionQueueEngine {
     },
     sourceLabel = 'Supabase Auto-Restore'
   ): ServerStateSnapshot {
-    return this.restoreBackupInternal(null, payload, sourceLabel);
+    return this.restoreBackupInternal(null, payload, sourceLabel).snapshot;
   }
 
   restorePortableBackup(
     actorId: string | undefined,
-    payload: {
-      snapshot: Partial<ServerStateSnapshot>;
-      pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
-    }
+    payload: unknown
   ): ServerStateSnapshot {
+    return this.restorePortableBackupWithSession(actorId, payload).snapshot;
+  }
+
+  restorePortableBackupWithSession(
+    actorId: string | undefined,
+    payload: unknown
+  ): {
+    snapshot: ServerStateSnapshot;
+    sessionMember: WorkshopMember;
+  } {
     const actor = this.requireActor(actorId);
     if (actor.role !== 'OWNER') {
       throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat memulihkan backup database.');
@@ -6813,20 +7240,27 @@ export class ProductionQueueEngine {
 
   private restoreBackupInternal(
     actor: WorkshopMember | null,
-    payload: {
-      snapshot: Partial<ServerStateSnapshot>;
-      pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
-    },
+    rawPayload: unknown,
     auditPrefix: string
-  ): ServerStateSnapshot {
-    if (!payload?.snapshot || !Array.isArray(payload.snapshot.orders) || !Array.isArray(payload.snapshot.shoes)) {
+  ): {
+    snapshot: ServerStateSnapshot;
+    sessionMember: WorkshopMember;
+  } {
+    const payload = this.normalizeBackupPayload(rawPayload);
+    const s = payload.snapshot;
+    if (!s || !Array.isArray(s.orders)) {
       throw new QueueEngineError(400, 'INVALID_BACKUP_FILE', 'Format file backup database tidak valid.');
     }
 
-    this.createSafetyBackup('pre_restore');
-    return this.runTx(() => {
+    try {
+      this.createSafetyBackup('pre_restore');
+    } catch {
+      // Best-effort safety checkpoint; do not block restore if checkpoint directory is restricted
+    }
+
+    const result = this.runTx(() => {
       const now = Date.now();
-      const s = payload.snapshot;
+      this.kvCache.clear();
       this.db.exec(`
         DELETE FROM qc_inspections;
         DELETE FROM technician_earnings;
@@ -6840,9 +7274,24 @@ export class ProductionQueueEngine {
         DELETE FROM idempotency_keys;
       `);
 
-      const kvKeys: Array<keyof ServerStateSnapshot> = [
-        'settings',
-        'members',
+      const defaultSettings = createDefaultSystemSettings(now);
+      if (s.settings && typeof s.settings === 'object') {
+        this.setKv('settings', { ...defaultSettings, ...s.settings, updatedAt: s.settings.updatedAt ?? now }, now);
+      } else {
+        this.setKv('settings', defaultSettings, now);
+      }
+
+      const defaultPrinter = createDefaultPrinterSettings(now);
+      if (s.printerSettings && typeof s.printerSettings === 'object') {
+        this.setKv('printerSettings', { ...defaultPrinter, ...s.printerSettings }, now);
+      }
+
+      const defaultTarget = createDefaultOwnerTarget(now);
+      if (s.ownerTarget && typeof s.ownerTarget === 'object') {
+        this.setKv('ownerTarget', { ...defaultTarget, ...s.ownerTarget }, now);
+      }
+
+      const arrayKvKeys: Array<keyof ServerStateSnapshot> = [
         'invites',
         'technicians',
         'templates',
@@ -6865,57 +7314,261 @@ export class ProductionQueueEngine {
         'auditLogs',
         'operatingExpenses',
         'otherFinancialEntries',
-        'ownerTarget',
         'financialSnapshots',
-        'printerSettings',
         'whatsappTemplates',
         'whatsappLogs',
       ];
-      kvKeys.forEach((k) => {
-        if (s[k] !== undefined) {
-          this.setKv(k, s[k], now);
+      arrayKvKeys.forEach((k) => {
+        const val = s[k];
+        if (Array.isArray(val)) {
+          this.setKv(k, val, now);
         }
       });
 
-      (s.orders ?? []).forEach((o) => this.saveOrder(o));
-      (s.shoes ?? []).forEach((sh) => this.saveShoe(sh));
-      (s.assignments ?? []).forEach((a) => this.saveAssignment(a));
-      (s.stageHistory ?? []).forEach((h) => this.insertStageHistory(h));
-      (s.qcInspections ?? []).forEach((q) => {
+      // Preserve/restore members cleanly and guarantee active Owner continuity
+      const existingMembers = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
+      let nextMembers: WorkshopMember[] = Array.isArray(s.members) && s.members.length > 0 ? [...s.members] : [...existingMembers];
+      let sessionMember: WorkshopMember = actor ?? nextMembers.find((m) => m.role === 'OWNER' && m.active) ?? createDefaultWorkshopMembers(now)[0];
+
+      if (actor) {
+        const actorEmail = (actor.email ?? '').trim().toLowerCase();
+        const byId = nextMembers.find((m) => m.id === actor.id && m.active);
+        const byEmail = actorEmail
+          ? nextMembers.find((m) => (m.email ?? '').trim().toLowerCase() === actorEmail && m.active)
+          : undefined;
+        const anyActiveOwner = nextMembers.find((m) => m.role === 'OWNER' && m.active);
+
+        if (byId) {
+          sessionMember = byId;
+        } else if (byEmail) {
+          sessionMember = byEmail;
+        } else if (anyActiveOwner) {
+          sessionMember = anyActiveOwner;
+        } else {
+          // Backup has no active OWNER at all -> keep current Owner active so access is not locked out
+          const preservedOwner: WorkshopMember = { ...actor, active: true, updatedAt: now };
+          nextMembers = [preservedOwner, ...nextMembers.filter((m) => m.id !== preservedOwner.id)];
+          sessionMember = preservedOwner;
+        }
+      }
+      this.setKv('members', nextMembers, now);
+
+      // Sanitize & deduplicate orders before insertion
+      const seenOrderIds = new Set<string>();
+      const seenOrderNumbers = new Set<string>();
+      let restoredOrdersCount = 0;
+      const ordersList = Array.isArray(s.orders) ? s.orders : [];
+      for (let i = 0; i < ordersList.length; i++) {
+        const rawOrder = ordersList[i];
+        if (!rawOrder || typeof rawOrder !== 'object') continue;
+        const orderId = String(rawOrder.id || generateId('ord'));
+        if (seenOrderIds.has(orderId)) continue;
+        let orderNumber = String(rawOrder.orderNumber || `ORD-${orderId.slice(-6)}`).trim();
+        if (seenOrderNumbers.has(orderNumber)) {
+          orderNumber = `${orderNumber}-DUP${i + 1}`;
+        }
+        seenOrderIds.add(orderId);
+        seenOrderNumbers.add(orderNumber);
+        const sanitizedOrder: Order = {
+          ...rawOrder,
+          id: orderId,
+          orderNumber,
+          createdAt: Number.isFinite(rawOrder.createdAt) ? rawOrder.createdAt : now,
+          updatedAt: Number.isFinite(rawOrder.updatedAt) ? rawOrder.updatedAt : now,
+          status: rawOrder.status || 'OPEN',
+          archived: Boolean(rawOrder.archived),
+        };
+        this.saveOrder(sanitizedOrder);
+        restoredOrdersCount += 1;
+      }
+
+      // Sanitize & deduplicate shoes; skip orphaned shoes without valid orderId so FK stays intact
+      const seenShoeIds = new Set<string>();
+      const seenShoeCodes = new Set<string>();
+      let restoredShoesCount = 0;
+      const shoesList = Array.isArray(s.shoes) ? s.shoes : [];
+      for (let i = 0; i < shoesList.length; i++) {
+        const rawShoe = shoesList[i];
+        if (!rawShoe || typeof rawShoe !== 'object') continue;
+        const orderId = String(rawShoe.orderId || '');
+        if (!seenOrderIds.has(orderId)) continue;
+        const shoeId = String(rawShoe.id || generateId('shoe'));
+        if (seenShoeIds.has(shoeId)) continue;
+        let shoeCode = String(rawShoe.shoeCode || `WO-${shoeId.slice(-6)}`).trim();
+        if (seenShoeCodes.has(shoeCode)) {
+          shoeCode = `${shoeCode}-DUP${i + 1}`;
+        }
+        seenShoeIds.add(shoeId);
+        seenShoeCodes.add(shoeCode);
+        const sanitizedShoe: Shoe = {
+          ...rawShoe,
+          id: shoeId,
+          orderId,
+          shoeCode,
+          serviceCode: rawShoe.serviceCode || 'DEEP_CLEAN',
+          globalQueueSeq: Number.isFinite(rawShoe.globalQueueSeq) ? rawShoe.globalQueueSeq : i + 1,
+          queueStatus: rawShoe.queueStatus || 'ACTIVE',
+          archived: Boolean(rawShoe.archived),
+          createdAt: Number.isFinite(rawShoe.createdAt) ? rawShoe.createdAt : now,
+          updatedAt: Number.isFinite(rawShoe.updatedAt) ? rawShoe.updatedAt : now,
+        };
+        this.saveShoe(sanitizedShoe);
+        restoredShoesCount += 1;
+      }
+
+      // Sanitize assignments; skip orphaned assignments referencing non-existent order/shoe
+      const seenAssignmentIds = new Set<string>();
+      const assignmentsList = Array.isArray(s.assignments) ? s.assignments : [];
+      for (let i = 0; i < assignmentsList.length; i++) {
+        const rawAsg = assignmentsList[i];
+        if (!rawAsg || typeof rawAsg !== 'object') continue;
+        const orderId = String(rawAsg.orderId || '');
+        const shoeId = String(rawAsg.shoeId || '');
+        if (!seenOrderIds.has(orderId) || !seenShoeIds.has(shoeId)) continue;
+        const asgId = String(rawAsg.id || generateId('asg'));
+        if (seenAssignmentIds.has(asgId)) continue;
+        seenAssignmentIds.add(asgId);
+        const serviceCode = rawAsg.serviceCode || 'DEEP_CLEAN';
+        const stageCode = rawAsg.stageCode || 'STAGE_1';
+        const sanitizedAsg: WorkAssignment = {
+          ...rawAsg,
+          id: asgId,
+          orderId,
+          shoeId,
+          serviceCode,
+          stageCode,
+          stageQueueKey: rawAsg.stageQueueKey || `${serviceCode}:${stageCode}`,
+          stageOrder: Number.isFinite(rawAsg.stageOrder) ? rawAsg.stageOrder : 1,
+          queueNumber: Number.isFinite(rawAsg.queueNumber) ? rawAsg.queueNumber : i + 1,
+          status: rawAsg.status || 'AVAILABLE',
+          archived: Boolean(rawAsg.archived),
+          deadlineMillis: Number.isFinite(rawAsg.deadlineMillis) ? rawAsg.deadlineMillis : now + 3 * 86_400_000,
+          createdAt: Number.isFinite(rawAsg.createdAt) ? rawAsg.createdAt : now,
+          updatedAt: Number.isFinite(rawAsg.updatedAt) ? rawAsg.updatedAt : now,
+        };
+        this.saveAssignment(sanitizedAsg);
+      }
+
+      (Array.isArray(s.stageHistory) ? s.stageHistory : []).forEach((h) => {
+        if (!h || !h.id) return;
+        const entry: StageProgressHistory = {
+          ...h,
+          orderId: String(h.orderId || ''),
+          shoeId: String(h.shoeId || ''),
+          assignmentId: String(h.assignmentId || ''),
+          createdAt: Number.isFinite(h.createdAt) ? h.createdAt : now,
+        };
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO production_stage_history (id, order_id, shoe_id, assignment_id, created_at, data_json)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .run(entry.id, entry.orderId, entry.shoeId, entry.assignmentId, entry.createdAt, JSON.stringify(entry));
+      });
+
+      (Array.isArray(s.qcInspections) ? s.qcInspections : []).forEach((q) => {
+        if (!q || !q.id) return;
+        const qc: QcInspection = {
+          ...q,
+          assignmentId: String(q.assignmentId || ''),
+          shoeId: String(q.shoeId || ''),
+          createdAt: Number.isFinite(q.createdAt) ? q.createdAt : now,
+        };
         this.db
           .prepare('INSERT OR REPLACE INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
-          .run(q.id, q.assignmentId, q.shoeId, q.createdAt, JSON.stringify(q));
+          .run(qc.id, qc.assignmentId, qc.shoeId, qc.createdAt, JSON.stringify(qc));
       });
-      (s.earnings ?? []).forEach((e) => {
+
+      const seenEarningAssignmentIds = new Set<string>();
+      (Array.isArray(s.earnings) ? s.earnings : []).forEach((e) => {
+        if (!e || !e.id || !e.assignmentId) return;
+        if (seenEarningAssignmentIds.has(e.assignmentId)) return;
+        seenEarningAssignmentIds.add(e.assignmentId);
+        const earning: TechnicianEarning = {
+          ...e,
+          technicianId: String(e.technicianId || ''),
+          periodMonth: String(e.periodMonth || currentPeriodMonth(now)),
+          createdAt: Number.isFinite(e.createdAt) ? e.createdAt : now,
+        };
         this.db
           .prepare(
             'INSERT OR REPLACE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
           )
-          .run(e.id, e.assignmentId, e.technicianId, e.periodMonth, e.createdAt, JSON.stringify(e));
+          .run(earning.id, earning.assignmentId, earning.technicianId, earning.periodMonth, earning.createdAt, JSON.stringify(earning));
       });
-      (s.queueOverrides ?? []).forEach((ov) => {
+
+      (Array.isArray(s.queueOverrides) ? s.queueOverrides : []).forEach((ov) => {
+        if (!ov || !ov.id) return;
+        const cleanOv: ProductionQueueOverride = {
+          ...ov,
+          workOrderId: String(ov.workOrderId || ''),
+          stageId: String(ov.stageId || ''),
+          oldQueueNumber: Number.isFinite(ov.oldQueueNumber) ? ov.oldQueueNumber : 1,
+          newQueueNumber: Number.isFinite(ov.newQueueNumber) ? ov.newQueueNumber : 1,
+          supervisorId: String(ov.supervisorId || actor?.id || 'system'),
+          reason: String(ov.reason || 'Override'),
+          createdAt: Number.isFinite(ov.createdAt) ? ov.createdAt : now,
+        };
         this.db
           .prepare(
             'INSERT OR REPLACE INTO production_queue_overrides (id, work_order_id, stage_id, old_queue_number, new_queue_number, supervisor_id, reason, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
           )
-          .run(ov.id, ov.workOrderId, ov.stageId, ov.oldQueueNumber, ov.newQueueNumber, ov.supervisorId, ov.reason, ov.createdAt, JSON.stringify(ov));
+          .run(
+            cleanOv.id,
+            cleanOv.workOrderId,
+            cleanOv.stageId,
+            cleanOv.oldQueueNumber,
+            cleanOv.newQueueNumber,
+            cleanOv.supervisorId,
+            cleanOv.reason,
+            cleanOv.createdAt,
+            JSON.stringify(cleanOv)
+          );
       });
-      (s.notifications ?? []).forEach((n) => {
+
+      (Array.isArray(s.notifications) ? s.notifications : []).forEach((n, idx) => {
+        if (!n || !n.id) return;
+        const cleanNotif: ProductionNotification = {
+          ...n,
+          userId: String(n.userId || sessionMember.id),
+          workOrderId: String(n.workOrderId || ''),
+          notificationType: n.notificationType || 'QUEUE_TURN_READY',
+          idempotencyKey: String(n.idempotencyKey || `${n.id}_${idx}`),
+          createdAt: Number.isFinite(n.createdAt) ? n.createdAt : now,
+        };
         this.db
           .prepare(
             'INSERT OR IGNORE INTO notifications (id, user_id, work_order_id, notification_type, is_read, idempotency_key, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
           )
-          .run(n.id, n.userId, n.workOrderId, n.notificationType, n.isRead ? 1 : 0, n.idempotencyKey, n.createdAt, JSON.stringify(n));
+          .run(
+            cleanNotif.id,
+            cleanNotif.userId,
+            cleanNotif.workOrderId,
+            cleanNotif.notificationType,
+            cleanNotif.isRead ? 1 : 0,
+            cleanNotif.idempotencyKey,
+            cleanNotif.createdAt,
+            JSON.stringify(cleanNotif)
+          );
       });
-      (s.productionAuditLogs ?? []).forEach((pal) => {
+
+      (Array.isArray(s.productionAuditLogs) ? s.productionAuditLogs : []).forEach((pal) => {
+        if (!pal || !pal.id) return;
+        const cleanPal: ProductionAuditLog = {
+          ...pal,
+          actorId: String(pal.actorId || 'system'),
+          action: String(pal.action || 'LOG'),
+          entityId: String(pal.entityId || 'system'),
+          createdAt: Number.isFinite(pal.createdAt) ? pal.createdAt : now,
+        };
         this.db
           .prepare('INSERT OR REPLACE INTO production_audit_logs (id, actor_id, action, entity_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(pal.id, pal.actorId, pal.action, pal.entityId, pal.createdAt, JSON.stringify(pal));
+          .run(cleanPal.id, cleanPal.actorId, cleanPal.action, cleanPal.entityId, cleanPal.createdAt, JSON.stringify(cleanPal));
       });
 
       if (Array.isArray(payload.pinRecords) && payload.pinRecords.length > 0) {
         payload.pinRecords.forEach((pr) => {
-          if (pr.memberId && pr.pinHash && pr.pinHash.includes(':')) {
+          if (pr && pr.memberId && pr.pinHash && pr.pinHash.includes(':')) {
             this.db
               .prepare(
                 `INSERT INTO member_pins (member_id, pin_hash, updated_at)
@@ -6927,11 +7580,13 @@ export class ProductionQueueEngine {
         });
       }
 
+      this.migrateLegacyPinsAndBootstrap();
+
       this.setKv('schema_version', CURRENT_APP_SCHEMA_VERSION, now);
       this.setKv('app_build_tag', CURRENT_APP_BUILD_TAG, now);
-      const summaryText = `${auditPrefix} (${(s.orders ?? []).length} order, ${(s.shoes ?? []).length} sepatu)`;
+      const summaryText = `${auditPrefix} (${restoredOrdersCount} order, ${restoredShoesCount} sepatu)`;
       if (actor) {
-        this.insertAuditLog(actor, 'RESTORE_BACKUP', 'System', 'backup', summaryText);
+        this.insertAuditLog(sessionMember, 'RESTORE_BACKUP', 'System', 'backup', summaryText);
       } else {
         const systemActor: WorkshopMember = {
           id: 'system_recovery',
@@ -6946,7 +7601,32 @@ export class ProductionQueueEngine {
         };
         this.insertAuditLog(systemActor, 'SUPABASE_AUTO_RESTORE', 'System', 'backup', summaryText);
       }
-      return this.getFullSnapshot();
+
+      const refreshedMembers = this.sanitizeMembers(this.getKv<WorkshopMember[]>('members', []));
+      const finalSessionMember =
+        refreshedMembers.find((m) => m.id === sessionMember.id && m.active) ??
+        refreshedMembers.find((m) => m.role === 'OWNER' && m.active) ??
+        sessionMember;
+
+      return {
+        snapshot: this.getFullSnapshot(),
+        sessionMember: finalSessionMember,
+      };
     });
+
+    this.needsCloudRestore = false;
+    return result;
+  }
+
+  getHealthProbe(): { ok: boolean; queryMs: number; ordersCount: number; stateVersion: number } {
+    const start = performance.now();
+    const row = this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number } | undefined;
+    const queryMs = Math.round((performance.now() - start) * 100) / 100;
+    return {
+      ok: true,
+      queryMs,
+      ordersCount: Number(row?.c ?? 0),
+      stateVersion: this.stateVersion,
+    };
   }
 }

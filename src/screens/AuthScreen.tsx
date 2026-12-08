@@ -53,6 +53,7 @@ export const AuthScreen: React.FC = () => {
     resetServerUrlToDefault,
     testServerConnection,
     connectionStatus,
+    needsCloudRestore,
   } = useReShoes();
 
   const [submitting, setSubmitting] = useState(false);
@@ -95,6 +96,8 @@ export const AuthScreen: React.FC = () => {
           <img
             src="/images/hero-workshop.jpg"
             alt="Workshop ReShoes Banjarbaru"
+            loading="lazy"
+            decoding="async"
             className="absolute inset-0 h-full w-full object-cover opacity-25"
           />
           <div className="relative z-10 flex flex-col justify-between gap-4 p-5 sm:flex-row sm:items-center sm:p-7">
@@ -102,6 +105,7 @@ export const AuthScreen: React.FC = () => {
               <img
                 src="/images/reshoes-logo.png"
                 alt="ReShoes Banjarbaru Logo"
+                decoding="async"
                 className="h-14 w-14 rounded-2xl border border-white/15 bg-[#101C28] object-cover shadow-md sm:h-16 sm:w-16"
               />
               <div>
@@ -205,6 +209,16 @@ export const AuthScreen: React.FC = () => {
                 )}
               </div>
             </div>
+
+            {needsCloudRestore && (
+              <div className="rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--brand-gold)]/10 px-3 py-2.5 text-xs text-[var(--text-primary)]">
+                <div className="font-bold text-[var(--brand-gold)]">Pemulihan Cloud Siap Dijalankan</div>
+                <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                  Server baru dimulai ulang. Masuk menggunakan akun Gmail Owner (
+                  <span className="font-mono-num font-semibold">{ownerEmail}</span>) untuk memulihkan data workshop dari Cloud Firestore secara otomatis.
+                </p>
+              </div>
+            )}
 
             {formError && (
               <div className="rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2 text-xs font-semibold text-[var(--error)]">

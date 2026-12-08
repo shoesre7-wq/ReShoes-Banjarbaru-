@@ -10,12 +10,10 @@ import {
   INV_CUSTOM_SOLE_ORTUSEIGHT,
   INV_CUSTOM_SOLE_VIBRAM,
   INV_CUSTOM_TAPAK,
-} from '../data/masterData';
-import {
+} from '../data/masterData.ts';
+import type {
   MasterServiceItem,
   NewShoeInput,
-  ORDER_ENTITY_TYPE_LABELS,
-  ORDER_PAYMENT_STATUS_LABELS,
   Order,
   Partner,
   PaymentTransaction,
@@ -24,7 +22,11 @@ import {
   ShoeQueueStatus,
   WhatsAppTemplate,
   WhatsAppTemplateKey,
-} from '../types/models';
+} from '../types/models.ts';
+import {
+  ORDER_ENTITY_TYPE_LABELS,
+  ORDER_PAYMENT_STATUS_LABELS,
+} from '../types/models.ts';
 
 const MONTH_NAMES_ID = [
   'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',

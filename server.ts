@@ -1,13 +1,20 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzip } from 'node:zlib';
-import express, { NextFunction, Request, Response } from 'express';
+import compression from 'compression';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 import { verifyFirebaseGoogleIdToken } from './server/firebaseAuthVerify.ts';
-import { ProductionQueueEngine, QueueEngineError, ServerStateSnapshot } from './server/queueEngine.ts';
+import {
+  type PartialStateSnapshot,
+  ProductionQueueEngine,
+  QueueEngineError,
+  type ServerStateSnapshot,
+} from './server/queueEngine.ts';
+import { createUwsaeRouter } from './server/uwsaeRouter.ts';
 import {
   fetchLatestPopulatedSupabaseBackup,
   fetchSupabaseBackupById,
@@ -17,7 +24,7 @@ import {
   SUPABASE_BACKUP_MIGRATION_SQL,
 } from './server/supabaseBackup.ts';
 import { WORKSHOP_CLOUD_CONSTANTS } from './src/data/masterData.ts';
-import {
+import type {
   OrderPhotoDocType,
   OrderStatus,
   OrderUpdateInput,
@@ -117,35 +124,13 @@ function extractBearerToken(headerValue?: string | null): string | null {
 }
 
 const app = express();
-app.use(express.json({ limit: '10mb' }));
-app.use('/api', (req, res, next) => {
-  const acceptEnc = String(req.headers['accept-encoding'] ?? '');
-  if (!acceptEnc.includes('gzip')) {
-    next();
-    return;
-  }
-  const origJson = res.json.bind(res);
-  res.json = ((body: unknown) => {
-    const serialized = JSON.stringify(body);
-    if (!serialized || serialized.length < 1536) {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      return res.send(serialized);
-    }
-    gzip(Buffer.from(serialized, 'utf8'), { level: 6 }, (err, compressed) => {
-      if (err) {
-        origJson(body);
-        return;
-      }
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.send(compressed);
-    });
-    return res;
-  }) as Response['json'];
-  next();
-});
+app.use(compression({ threshold: 1024 }));
+app.use('/api/backup/restore', express.json({ limit: '150mb' }));
+app.use(express.json({ limit: '25mb' }));
 app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Content-Security-Policy', 'frame-ancestors *');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-actor-id, Authorization');
@@ -157,21 +142,54 @@ app.use((req, res, next) => {
   next();
 });
 
+const authRateWindowMs = 5 * 60_000;
+const authMaxAttempts = 40;
+const authRateMap = new Map<string, number[]>();
+function authRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  const key = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const recent = (authRateMap.get(key) ?? []).filter((ts) => now - ts < authRateWindowMs);
+  if (recent.length >= authMaxAttempts) {
+    res.status(429).json({
+      error: 'Terlalu banyak percobaan login. Silakan tunggu beberapa menit sebelum mencoba lagi.',
+      code: 'RATE_LIMITED',
+    });
+    return;
+  }
+  recent.push(now);
+  authRateMap.set(key, recent);
+  next();
+}
+app.use('/api/auth/login', authRateLimiter);
+app.use('/api/auth/login-google', authRateLimiter);
+app.use('/api/auth/login-email', authRateLimiter);
+app.use('/api/auth/setup-owner-pin', authRateLimiter);
+
 const queueEngine = new ProductionQueueEngine();
 const httpServer = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
+const wss = new WebSocketServer({
+  noServer: true,
+  perMessageDeflate: {
+    threshold: 2048,
+  },
+});
 const wsClients = new Set<WebSocket>();
 
 let supabaseSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSupabaseAutoSyncAt = 0;
 
-function scheduleSupabaseAutoBackup(snapshot: ServerStateSnapshot, event: string): void {
+function scheduleSupabaseAutoBackup(snapshot: PartialStateSnapshot | ServerStateSnapshot, event: string): void {
   if (!isSupabaseBackupConfigured()) return;
-  if (snapshot.settings.autoBackupSupabase === false) return;
+  const autoEnabled =
+    snapshot.settings && typeof snapshot.settings.autoBackupSupabase === 'boolean'
+      ? snapshot.settings.autoBackupSupabase
+      : queueEngine.isAutoBackupSupabaseEnabled();
+  if (!autoEnabled) return;
   if (event === 'alerts:scan' || event === 'notifications:read' || event === 'database:restored' || event === 'ws:connected') {
     return;
   }
-  const hasMeaningfulData = snapshot.orders.length > 0 || snapshot.customers.length > 0;
+  const hasMeaningfulData =
+    (snapshot.orders?.length ?? 0) > 0 || (snapshot.customers?.length ?? 0) > 0 || event.startsWith('queue:');
   if (!hasMeaningfulData && event !== 'member:pin_updated' && event !== 'state:patch') {
     return;
   }
@@ -198,7 +216,7 @@ function scheduleSupabaseAutoBackup(snapshot: ServerStateSnapshot, event: string
   }, delayMs);
 }
 
-function broadcastSnapshot(event: string, snapshot: ServerStateSnapshot): void {
+function broadcastSnapshot(event: string, snapshot: PartialStateSnapshot | ServerStateSnapshot): void {
   const payload = JSON.stringify({
     type: 'state:sync',
     event,
@@ -375,9 +393,11 @@ app.post('/api/auth/login-google', async (req, res) => {
     }) ?? {};
 
     let verifiedEmail = '';
+    let verifiedUid: string | undefined;
     if (body.idToken && String(body.idToken).trim()) {
       const claims = await verifyFirebaseGoogleIdToken(String(body.idToken));
       verifiedEmail = claims.email;
+      verifiedUid = claims.uid;
     } else if (
       req.header('x-reshoes-native-apk') === 'com.reshoes.technician' &&
       body.androidDeviceAccount?.accountType === 'com.google' &&
@@ -398,7 +418,7 @@ app.post('/api/auth/login-google', async (req, res) => {
       return;
     }
 
-    const result = queueEngine.authenticateWithEmail(verifiedEmail);
+    const result = queueEngine.authenticateWithEmail(verifiedEmail, verifiedUid);
     const token = createSessionToken(result.member, {
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
@@ -409,6 +429,7 @@ app.post('/api/auth/login-google', async (req, res) => {
       member: result.member,
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -434,7 +455,7 @@ app.post('/api/auth/login-email', async (req, res) => {
   }
   try {
     const claims = await verifyFirebaseGoogleIdToken(String(idToken));
-    const result = queueEngine.authenticateWithEmail(claims.email);
+    const result = queueEngine.authenticateWithEmail(claims.email, claims.uid);
     const token = createSessionToken(result.member, {
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
@@ -445,6 +466,7 @@ app.post('/api/auth/login-email', async (req, res) => {
       member: result.member,
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -457,7 +479,7 @@ app.post('/api/auth/login', async (req, res) => {
     const { memberId, pin, idToken } = (req.body as { memberId?: string; pin?: string; idToken?: string }) ?? {};
     if (idToken) {
       const claims = await verifyFirebaseGoogleIdToken(String(idToken));
-      const result = queueEngine.authenticateWithEmail(claims.email);
+      const result = queueEngine.authenticateWithEmail(claims.email, claims.uid);
       const token = createSessionToken(result.member, {
         isOwnerSession: result.isOwnerSession,
         ownerMemberId: result.ownerMemberId,
@@ -467,6 +489,7 @@ app.post('/api/auth/login', async (req, res) => {
         member: result.member,
         isOwnerSession: result.isOwnerSession,
         ownerMemberId: result.ownerMemberId,
+        needsCloudRestore: queueEngine.getNeedsCloudRestore(),
         snapshot: result.snapshot,
       });
       return;
@@ -504,6 +527,18 @@ app.use('/api', (req, res, next) => {
   requireAuth(req, res, next);
 });
 
+app.use(
+  '/api/uwsae',
+  createUwsaeRouter({
+    repoRoot: __dirname,
+    defaultPort: PORT,
+    getRuntimeProbe: () => ({
+      ...queueEngine.getHealthProbe(),
+      wsClients: wsClients.size,
+    }),
+  })
+);
+
 app.get('/api/auth/session', (req, res) => {
   try {
     const session = (req as AuthenticatedRequest).authSession;
@@ -516,7 +551,13 @@ app.get('/api/auth/session', (req, res) => {
     }
     const isOwnerSession = Boolean(session?.isOwnerSession || member.role === 'OWNER');
     const ownerMemberId = session?.ownerMemberId ?? (member.role === 'OWNER' ? member.id : null);
-    res.json({ member, isOwnerSession, ownerMemberId, snapshot });
+    res.json({
+      member,
+      isOwnerSession,
+      ownerMemberId,
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      snapshot,
+    });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -601,7 +642,10 @@ app.patch('/api/members/:id/pin', (req, res) => {
 
 app.get('/api/state', (_req, res) => {
   try {
-    res.json({ snapshot: queueEngine.getFullSnapshot() });
+    res.json({
+      snapshot: queueEngine.getFullSnapshot(),
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+    });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -697,7 +741,7 @@ app.post('/api/orders/:id/photos', (req, res) => {
     const { photos } = req.body as {
       photos: Array<{ dataUrl: string; sizeBytes: number; docType: OrderPhotoDocType; caption?: string; shoeId?: string | null }>;
     };
-    const snapshot = queueEngine.addOrderPhotos(actorIdFromReq(req), req.params.id, photos ?? []);
+    const snapshot = queueEngine.addOrderPhotos(actorIdFromReq(req), req.params.id, photos ?? [], 'QUEUE_DELTA');
     broadcastSnapshot('order:photos', snapshot);
     res.json({ snapshot });
   } catch (err) {
@@ -781,6 +825,7 @@ app.post('/api/shoes/:id/inventory', (req, res) => {
       unit,
       status,
       notes,
+      snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('shoe:inventory', snapshot);
     res.json({ snapshot });
@@ -797,6 +842,7 @@ app.patch('/api/inventory-usage/:id/status', (req, res) => {
       usageId: req.params.id,
       status,
       notes,
+      snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('inventory_usage:status', snapshot);
     res.json({ snapshot });
@@ -857,6 +903,7 @@ app.post('/api/hold-requests', (req, res) => {
       shoeId,
       reason,
       requestedDurationMinutes: Number(requestedDurationMinutes),
+      snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('hold_request:created', result.snapshot);
     res.status(201).json(result);
@@ -873,6 +920,7 @@ app.post('/api/hold-requests/:id/review', (req, res) => {
       requestId: req.params.id,
       decision,
       reviewNotes,
+      snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('hold_request:reviewed', snapshot);
     res.json({ snapshot });
@@ -909,7 +957,13 @@ app.post('/api/queue/claim', (req, res) => {
       technicianId?: string;
       idempotencyKey?: string;
     };
-    const result = queueEngine.claimStageTask({ actorId, assignmentId, technicianId, idempotencyKey });
+    const result = queueEngine.claimStageTask({
+      actorId,
+      assignmentId,
+      technicianId,
+      idempotencyKey,
+      snapshotMode: 'QUEUE_DELTA',
+    });
     broadcastSnapshot('queue:claimed', result.snapshot);
     res.json(result);
   } catch (err) {
@@ -921,7 +975,7 @@ app.post('/api/queue/start', (req, res) => {
   try {
     const actorId = actorIdFromReq(req) ?? '';
     const { assignmentId } = req.body as { assignmentId: string };
-    const result = queueEngine.startStageTask({ actorId, assignmentId });
+    const result = queueEngine.startStageTask({ actorId, assignmentId, snapshotMode: 'QUEUE_DELTA' });
     broadcastSnapshot('queue:started', result.snapshot);
     res.json(result);
   } catch (err) {
@@ -946,6 +1000,7 @@ app.post('/api/queue/photo', (req, res) => {
       imageDataUrl,
       fileSizeBytes: Number(fileSizeBytes),
       caption,
+      snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('queue:photo', snapshot);
     res.json({ snapshot });
@@ -962,7 +1017,13 @@ app.post('/api/queue/complete', (req, res) => {
       workNotes: string;
       idempotencyKey?: string;
     };
-    const result = queueEngine.completeStageTask({ actorId, assignmentId, workNotes, idempotencyKey });
+    const result = queueEngine.completeStageTask({
+      actorId,
+      assignmentId,
+      workNotes,
+      idempotencyKey,
+      snapshotMode: 'QUEUE_DELTA',
+    });
     broadcastSnapshot('queue:completed', result.snapshot);
     res.json(result);
   } catch (err) {
@@ -1002,6 +1063,7 @@ app.post('/api/queue/qc', (req, res) => {
       defectCategory,
       additionalMaterialCostRp: additionalMaterialCostRp !== undefined ? Number(additionalMaterialCostRp) : undefined,
       additionalLaborCostRp: additionalLaborCostRp !== undefined ? Number(additionalLaborCostRp) : undefined,
+      snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('queue:qc', snapshot);
     res.json({ snapshot });
@@ -1023,6 +1085,7 @@ app.post('/api/queue/supervisor/override', (req, res) => {
       assignmentId,
       newQueueNumber: Number(newQueueNumber),
       reason,
+      snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('supervisor:override', snapshot);
     res.json({ snapshot });
@@ -1039,7 +1102,13 @@ app.post('/api/queue/supervisor/hold', (req, res) => {
       queueStatus: ShoeQueueStatus;
       reason: string;
     };
-    const snapshot = queueEngine.supervisorHoldRelease({ actorId, shoeId, queueStatus, reason });
+    const snapshot = queueEngine.supervisorHoldRelease({
+      actorId,
+      shoeId,
+      queueStatus,
+      reason,
+      snapshotMode: 'QUEUE_DELTA',
+    });
     broadcastSnapshot('supervisor:hold', snapshot);
     res.json({ snapshot });
   } catch (err) {
@@ -1055,7 +1124,13 @@ app.post('/api/queue/supervisor/reassign', (req, res) => {
       technicianId: string;
       reason?: string;
     };
-    const snapshot = queueEngine.supervisorReassign({ actorId, assignmentId, technicianId, reason });
+    const snapshot = queueEngine.supervisorReassign({
+      actorId,
+      assignmentId,
+      technicianId,
+      reason,
+      snapshotMode: 'QUEUE_DELTA',
+    });
     broadcastSnapshot('supervisor:reassign', snapshot);
     res.json({ snapshot });
   } catch (err) {
@@ -1066,7 +1141,7 @@ app.post('/api/queue/supervisor/reassign', (req, res) => {
 app.post('/api/notifications/read', (req, res) => {
   try {
     const { notificationIds } = (req.body as { notificationIds?: string[] }) ?? {};
-    const snapshot = queueEngine.markNotificationsRead(actorIdFromReq(req), notificationIds);
+    const snapshot = queueEngine.markNotificationsRead(actorIdFromReq(req), notificationIds, 'QUEUE_DELTA');
     broadcastSnapshot('notifications:read', snapshot);
     res.json({ snapshot });
   } catch (err) {
@@ -1076,7 +1151,7 @@ app.post('/api/notifications/read', (req, res) => {
 
 app.post('/api/queue/scan-alerts', (_req, res) => {
   try {
-    const result = queueEngine.scanOverdueAndReminders();
+    const result = queueEngine.scanOverdueAndReminders('QUEUE_DELTA');
     if (result.createdCount > 0) {
       broadcastSnapshot('alerts:scan', result.snapshot);
     }
@@ -1148,9 +1223,36 @@ app.get('/api/backup/export', (req, res) => {
 
 app.post('/api/backup/restore', (req, res) => {
   try {
-    const snapshot = queueEngine.restorePortableBackup(actorIdFromReq(req), req.body);
-    broadcastSnapshot('database:restored', snapshot);
-    res.json({ snapshot });
+    const session = (req as AuthenticatedRequest).authSession;
+    const result = queueEngine.restorePortableBackupWithSession(actorIdFromReq(req), req.body);
+    const token = createSessionToken(result.sessionMember, {
+      isOwnerSession: true,
+      ownerMemberId:
+        result.sessionMember.role === 'OWNER'
+          ? result.sessionMember.id
+          : (session?.ownerMemberId ?? null),
+    });
+    broadcastSnapshot('database:restored', result.snapshot);
+    res.json({
+      snapshot: result.snapshot,
+      token,
+      member: result.sessionMember,
+      isOwnerSession: true,
+      ownerMemberId:
+        result.sessionMember.role === 'OWNER'
+          ? result.sessionMember.id
+          : (session?.ownerMemberId ?? null),
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/backup/cloud-checked', (req, res) => {
+  try {
+    queueEngine.markCloudRestoreResolved(actorIdFromReq(req));
+    res.json({ ok: true, needsCloudRestore: false });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -1391,6 +1493,29 @@ Susun narasi analisis keuangan eksekutif sesuai kerangka What Happened, So What,
   }
 });
 
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (!req.path.startsWith('/api')) {
+    next(err);
+    return;
+  }
+  const errObj = err as { type?: string; status?: number; statusCode?: number; message?: string };
+  if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+    res.status(413).json({
+      error: 'Ukuran file backup JSON melebihi batas maksimal server (150 MB).',
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+    return;
+  }
+  if (err instanceof SyntaxError && (errObj?.status === 400 || errObj?.type === 'entity.parse.failed')) {
+    res.status(400).json({
+      error: 'Struktur JSON tidak valid atau terpotong saat dikirim ke server.',
+      code: 'INVALID_JSON',
+    });
+    return;
+  }
+  handleRouteError(res, err);
+});
+
 async function runSupabaseStartupLifecycle(): Promise<void> {
   if (!isSupabaseBackupConfigured()) return;
   try {
@@ -1425,15 +1550,36 @@ async function runSupabaseStartupLifecycle(): Promise<void> {
 }
 
 async function startServer() {
-  await runSupabaseStartupLifecycle();
+  await Promise.race([
+    runSupabaseStartupLifecycle(),
+    new Promise<void>((resolve) => setTimeout(resolve, 8_000)),
+  ]);
 
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
+  const distDir = path.join(__dirname, 'dist');
+  const hasDistBuild = fs.existsSync(path.join(distDir, 'index.html'));
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    (process.env.NODE_ENV !== 'development' && hasDistBuild);
+
+  if (isProduction) {
+    app.use(
+      express.static(distDir, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.use('/api', (_req, res) => {
       res.status(404).json({ error: 'Endpoint API tidak ditemukan.', code: 'NOT_FOUND' });
     });
     app.get('/{*splat}', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
@@ -1448,7 +1594,7 @@ async function startServer() {
   // Periodic background overdue & reminder scanner (60s)
   setInterval(() => {
     try {
-      const result = queueEngine.scanOverdueAndReminders();
+      const result = queueEngine.scanOverdueAndReminders('QUEUE_DELTA');
       if (result.createdCount > 0) {
         broadcastSnapshot('alerts:scan', result.snapshot);
       }

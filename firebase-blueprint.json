@@ -1,0 +1,1348 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Firebase user profile bound to their verified email and auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "role": {
+          "type": "string",
+          "enum": ["USER"]
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "photoUrl",
+        "role",
+        "workshopId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkshopMeta": {
+      "title": "WorkshopMeta",
+      "description": "Top-level ReShoes workshop metadata, counters, and cloud sync checkpoint summary.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "shopName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "schemaVersion": {
+          "type": "number"
+        },
+        "cloudRevision": {
+          "type": "number"
+        },
+        "ordersCount": {
+          "type": "number"
+        },
+        "shoesCount": {
+          "type": "number"
+        },
+        "assignmentsCount": {
+          "type": "number"
+        },
+        "customersCount": {
+          "type": "number"
+        },
+        "photosCount": {
+          "type": "number"
+        },
+        "lastSyncedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastSyncedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "ownerEmail",
+        "shopName",
+        "schemaVersion",
+        "cloudRevision",
+        "ordersCount",
+        "shoesCount",
+        "assignmentsCount",
+        "customersCount",
+        "photosCount",
+        "lastSyncedByUid",
+        "lastSyncedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StaffAccess": {
+      "title": "StaffAccess",
+      "description": "Owner-managed Firebase UID role grants for workshop staff access control.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["OWNER", "ADMIN", "QC_INSPECTOR", "TECHNICIAN"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "grantedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "workshopId",
+        "memberId",
+        "email",
+        "role",
+        "active",
+        "grantedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkshopMemberRecord": {
+      "title": "WorkshopMemberRecord",
+      "description": "Workshop member account definition (PII email protected, never contains plaintext PINs).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["OWNER", "ADMIN", "QC_INSPECTOR", "TECHNICIAN"]
+        },
+        "slotCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "linkedTechnicianId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "hasPin": {
+          "type": "boolean"
+        },
+        "pinUpdatedAt": {
+          "type": "number"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "recordCreatedAt": {
+          "type": "number"
+        },
+        "recordUpdatedAt": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "uid",
+        "email",
+        "displayName",
+        "role",
+        "slotCode",
+        "linkedTechnicianId",
+        "hasPin",
+        "pinUpdatedAt",
+        "active",
+        "recordCreatedAt",
+        "recordUpdatedAt",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomerRecord": {
+      "title": "CustomerRecord",
+      "description": "CRM customer profile with PII phone and address restricted to Owner and Admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "firstTxAt": {
+          "type": "number"
+        },
+        "lastTxAt": {
+          "type": "number"
+        },
+        "totalOrders": {
+          "type": "number"
+        },
+        "totalPairs": {
+          "type": "number"
+        },
+        "totalSpentRp": {
+          "type": "number"
+        },
+        "segment": {
+          "type": "string",
+          "enum": ["NEW", "REPEAT", "VIP", "B2B_PARTNER"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "recordCreatedAt": {
+          "type": "number"
+        },
+        "recordUpdatedAt": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "customerCode",
+        "name",
+        "phone",
+        "address",
+        "firstTxAt",
+        "lastTxAt",
+        "totalOrders",
+        "totalPairs",
+        "totalSpentRp",
+        "segment",
+        "notes",
+        "recordCreatedAt",
+        "recordUpdatedAt",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "POS workshop order header with billing, payment status, and production state.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "entityType": {
+          "type": "string",
+          "enum": ["CUSTOMER", "PARTNER"]
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "partnerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "partnerName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "partnerOrderNumber": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "IN_PROGRESS", "COMPLETED", "ARCHIVED"]
+        },
+        "totalShoes": {
+          "type": "number"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "archiveBatchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deadlineMillis": {
+          "type": "number"
+        },
+        "recordCreatedAt": {
+          "type": "number"
+        },
+        "recordUpdatedAt": {
+          "type": "number"
+        },
+        "posSubtotalRp": {
+          "type": "number"
+        },
+        "expressFeeRp": {
+          "type": "number"
+        },
+        "deliveryFeeRp": {
+          "type": "number"
+        },
+        "discountRp": {
+          "type": "number"
+        },
+        "otherDirectCostRp": {
+          "type": "number"
+        },
+        "totalBillRp": {
+          "type": "number"
+        },
+        "downPaymentRp": {
+          "type": "number"
+        },
+        "amountPaidRp": {
+          "type": "number"
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["UNPAID", "DP", "PARTIAL", "PAID", "REFUNDED", "CANCELLED"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "orderSource": {
+          "type": "string",
+          "enum": ["POS_COUNTER", "WHATSAPP", "B2B", "RESELLER"]
+        },
+        "recognizedAtMillis": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "orderNumber",
+        "entityType",
+        "customerId",
+        "partnerId",
+        "partnerName",
+        "partnerOrderNumber",
+        "customerName",
+        "customerPhone",
+        "notes",
+        "status",
+        "totalShoes",
+        "archived",
+        "archiveBatchId",
+        "deadlineMillis",
+        "recordCreatedAt",
+        "recordUpdatedAt",
+        "posSubtotalRp",
+        "expressFeeRp",
+        "deliveryFeeRp",
+        "discountRp",
+        "otherDirectCostRp",
+        "totalBillRp",
+        "downPaymentRp",
+        "amountPaidRp",
+        "paymentStatus",
+        "paymentMethod",
+        "orderSource",
+        "recognizedAtMillis",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShoeRecord": {
+      "title": "ShoeRecord",
+      "description": "Individual shoe pair within a workshop order with FIFO queue state and service lines.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "shoeCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "queueCode": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "entityType": {
+          "type": "string",
+          "enum": ["CUSTOMER", "PARTNER"]
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "partnerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "partnerName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "color": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "material": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "serviceCode": {
+          "type": "string",
+          "enum": ["REGLUE", "DEEP_CLEAN", "REPAINT", "UNYELLOWING", "SWAP_SOLE"]
+        },
+        "serviceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "serviceLines": {
+          "type": "array"
+        },
+        "templateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "templateVersion": {
+          "type": "number"
+        },
+        "initialConditionNotes": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "qrPayload": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "enum": ["WAITING", "IN_PROGRESS", "PENDING_QC", "REWORK", "COMPLETED", "ARCHIVED"]
+        },
+        "currentStageIndex": {
+          "type": "number"
+        },
+        "totalStages": {
+          "type": "number"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "archiveBatchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deadlineMillis": {
+          "type": "number"
+        },
+        "recordCreatedAt": {
+          "type": "number"
+        },
+        "recordUpdatedAt": {
+          "type": "number"
+        },
+        "serviceCatalogCode": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "financialCategory": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "posPriceRp": {
+          "type": "number"
+        },
+        "directMaterialCostRp": {
+          "type": "number"
+        },
+        "otherDirectCostRp": {
+          "type": "number"
+        },
+        "recognizedRevenueAtMillis": {
+          "type": "number"
+        },
+        "globalQueueSeq": {
+          "type": "number"
+        },
+        "queueStatus": {
+          "type": "string",
+          "enum": ["ACTIVE", "HOLD", "BLOCKED", "COMPLETED"]
+        },
+        "holdReason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "heldById": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "heldAtMillis": {
+          "type": "number"
+        },
+        "stageTransitionFlag": {
+          "type": "boolean"
+        },
+        "lastStageTransitionAtMillis": {
+          "type": "number"
+        },
+        "isExpressPriority": {
+          "type": "boolean"
+        },
+        "priorityReason": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "orderId",
+        "orderNumber",
+        "shoeCode",
+        "queueCode",
+        "entityType",
+        "customerId",
+        "partnerId",
+        "partnerName",
+        "customerName",
+        "brand",
+        "model",
+        "color",
+        "material",
+        "serviceCode",
+        "serviceName",
+        "serviceLines",
+        "templateId",
+        "templateVersion",
+        "initialConditionNotes",
+        "qrPayload",
+        "status",
+        "currentStageIndex",
+        "totalStages",
+        "archived",
+        "archiveBatchId",
+        "deadlineMillis",
+        "recordCreatedAt",
+        "recordUpdatedAt",
+        "serviceCatalogCode",
+        "financialCategory",
+        "posPriceRp",
+        "directMaterialCostRp",
+        "otherDirectCostRp",
+        "recognizedRevenueAtMillis",
+        "globalQueueSeq",
+        "queueStatus",
+        "holdReason",
+        "heldById",
+        "heldAtMillis",
+        "stageTransitionFlag",
+        "lastStageTransitionAtMillis",
+        "isExpressPriority",
+        "priorityReason",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AssignmentRecord": {
+      "title": "AssignmentRecord",
+      "description": "Stage-level production work order task in FIFO queue.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "shoeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shoeCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "shoeSummary": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "serviceCode": {
+          "type": "string",
+          "enum": ["REGLUE", "DEEP_CLEAN", "REPAINT", "UNYELLOWING", "SWAP_SOLE"]
+        },
+        "serviceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "stageCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "stageName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "stageOrder": {
+          "type": "number"
+        },
+        "requiredSkill": {
+          "type": "string",
+          "enum": ["REGLUE", "DEEP_CLEAN", "REPAINT", "UNYELLOWING", "SWAP_SOLE"]
+        },
+        "estimatedMinutes": {
+          "type": "number"
+        },
+        "wageSnapshotRp": {
+          "type": "number"
+        },
+        "requireQc": {
+          "type": "boolean"
+        },
+        "requirePhotoBefore": {
+          "type": "boolean"
+        },
+        "requirePhotoProcess": {
+          "type": "boolean"
+        },
+        "requirePhotoAfter": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["LOCKED", "WAITING", "READY", "CLAIMED", "IN_PROGRESS", "PENDING_QC", "APPROVED", "REWORK", "ARCHIVED"]
+        },
+        "technicianId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "technicianName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "assignedToAccountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "workNotes": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "qcRejectionReason": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "reworkCount": {
+          "type": "number"
+        },
+        "photoCount": {
+          "type": "number"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "archiveBatchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deadlineMillis": {
+          "type": "number"
+        },
+        "queueNumber": {
+          "type": "number"
+        },
+        "stageQueueKey": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "claimedAtMillis": {
+          "type": "number"
+        },
+        "startedAtMillis": {
+          "type": "number"
+        },
+        "completedAtMillis": {
+          "type": "number"
+        },
+        "approvedAtMillis": {
+          "type": "number"
+        },
+        "recordCreatedAt": {
+          "type": "number"
+        },
+        "recordUpdatedAt": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "orderId",
+        "orderNumber",
+        "shoeId",
+        "shoeCode",
+        "shoeSummary",
+        "serviceCode",
+        "serviceName",
+        "stageCode",
+        "stageName",
+        "stageOrder",
+        "requiredSkill",
+        "estimatedMinutes",
+        "wageSnapshotRp",
+        "requireQc",
+        "requirePhotoBefore",
+        "requirePhotoProcess",
+        "requirePhotoAfter",
+        "status",
+        "technicianId",
+        "technicianName",
+        "assignedToAccountId",
+        "workNotes",
+        "qcRejectionReason",
+        "reworkCount",
+        "photoCount",
+        "archived",
+        "archiveBatchId",
+        "deadlineMillis",
+        "queueNumber",
+        "stageQueueKey",
+        "claimedAtMillis",
+        "startedAtMillis",
+        "completedAtMillis",
+        "approvedAtMillis",
+        "recordCreatedAt",
+        "recordUpdatedAt",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PhotoRecord": {
+      "title": "PhotoRecord",
+      "description": "Individual bounded work or order photo document (< 850KB data URL).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["WORK", "ORDER"]
+        },
+        "assignmentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "shoeId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "shoeCode": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "photoType": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "docType": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "isPrimary": {
+          "type": "boolean"
+        },
+        "imageDataUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 850000
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "uploadedById": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "uploadedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "fileSizeBytes": {
+          "type": "number"
+        },
+        "recordCreatedAt": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "kind",
+        "assignmentId",
+        "orderId",
+        "shoeId",
+        "shoeCode",
+        "photoType",
+        "docType",
+        "isPrimary",
+        "imageDataUrl",
+        "caption",
+        "uploadedById",
+        "uploadedByName",
+        "fileSizeBytes",
+        "recordCreatedAt",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConfigDocRecord": {
+      "title": "ConfigDocRecord",
+      "description": "Bounded configuration document stored as native Firestore maps or bounded lists (no JSON strings).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "docKind": {
+          "type": "string",
+          "enum": [
+            "settings",
+            "ownerTarget",
+            "printerSettings",
+            "templates",
+            "catalogItems",
+            "inventoryItems",
+            "technicians",
+            "whatsappTemplates",
+            "partners",
+            "invites",
+            "ownerPinRecords"
+          ]
+        },
+        "dataMap": {
+          "type": "object"
+        },
+        "itemsList": {
+          "type": "array"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "docKind",
+        "dataMap",
+        "itemsList",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LedgerRecord": {
+      "title": "LedgerRecord",
+      "description": "Normalized individual operational, payroll, finance, or audit ledger item.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workshopId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordKind": {
+          "type": "string",
+          "enum": [
+            "EARNING",
+            "PAYROLL",
+            "PAYROLL_PAYMENT",
+            "ADJUSTMENT",
+            "QC",
+            "STAGE_HISTORY",
+            "NOTIFICATION",
+            "QUEUE_OVERRIDE",
+            "PROD_AUDIT",
+            "AUDIT",
+            "OPEX",
+            "OTHER_FIN",
+            "FIN_SNAPSHOT",
+            "HOLD_REQUEST",
+            "REWORK",
+            "INV_MOVEMENT",
+            "PAIR_USAGE",
+            "PAYMENT_TX",
+            "ARCHIVE_BATCH",
+            "WA_LOG",
+            "GOOGLE_SYNC"
+          ]
+        },
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "periodMonth": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "recordCreatedAt": {
+          "type": "number"
+        },
+        "payload": {
+          "type": "object"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "object",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "object",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workshopId",
+        "recordKind",
+        "entityId",
+        "periodMonth",
+        "recordCreatedAt",
+        "payload",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConnectionTestDoc": {
+      "title": "ConnectionTestDoc",
+      "description": "Read-only startup connection probe document.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": ["ok"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Signed-in Firebase Auth user profile registry keyed by Auth UID."
+    },
+    "/workshops/{workshopId}": {
+      "schema": { "$ref": "#/entities/WorkshopMeta" },
+      "description": "Workshop root metadata and sync checkpoint counters."
+    },
+    "/workshops/{workshopId}/staffAccess/{staffUid}": {
+      "schema": { "$ref": "#/entities/StaffAccess" },
+      "description": "Owner-granted staff access control entries keyed by Firebase UID."
+    },
+    "/workshops/{workshopId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkshopMemberRecord" },
+      "description": "Workshop member accounts (PII email protected)."
+    },
+    "/workshops/{workshopId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/CustomerRecord" },
+      "description": "CRM customer records (PII phone and address restricted to Owner/Admin)."
+    },
+    "/workshops/{workshopId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "POS workshop order headers."
+    },
+    "/workshops/{workshopId}/shoes/{shoeId}": {
+      "schema": { "$ref": "#/entities/ShoeRecord" },
+      "description": "Individual shoe pair production records."
+    },
+    "/workshops/{workshopId}/assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/AssignmentRecord" },
+      "description": "Stage-level technician work assignments in FIFO queue."
+    },
+    "/workshops/{workshopId}/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/PhotoRecord" },
+      "description": "Bounded individual work and order photos."
+    },
+    "/workshops/{workshopId}/configDocs/{docId}": {
+      "schema": { "$ref": "#/entities/ConfigDocRecord" },
+      "description": "Bounded configuration documents and master catalogs."
+    },
+    "/workshops/{workshopId}/ledgerRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/LedgerRecord" },
+      "description": "Normalized operational, payroll, financial, QC, and audit ledger records."
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "#/entities/ConnectionTestDoc" },
+      "description": "Startup Firestore connection verification document."
+    }
+  }
+}

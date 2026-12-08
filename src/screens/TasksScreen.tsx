@@ -3,6 +3,7 @@ import {
   Camera,
   CheckCircle2,
   ClipboardList,
+  Loader2,
   MessageCircle,
   Package,
   PauseCircle,
@@ -27,12 +28,14 @@ import {
 } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
 import {
+  Order,
   PAIR_INVENTORY_USAGE_LABELS,
   PHOTO_TYPE_LABELS,
   PairInventoryUsageStatus,
   PhotoType,
   Shoe,
   WorkAssignment,
+  WorkPhoto,
 } from '../types/models';
 import {
   buildStageWhatsAppMessage,
@@ -76,12 +79,41 @@ export const TasksScreen: React.FC = () => {
   const [usageQty, setUsageQty] = useState(1);
   const [usageStatus, setUsageStatus] = useState<PairInventoryUsageStatus>('CONSUMED');
   const [usageNotes, setUsageNotes] = useState('');
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [uploadingPhotoKey, setUploadingPhotoKey] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
     const t = setInterval(() => setNowTick(Date.now()), 30_000);
     return () => clearInterval(t);
   }, []);
+
+  const shoesById = useMemo(() => {
+    const map = new Map<string, Shoe>();
+    state.shoes.forEach((s) => map.set(s.id, s));
+    return map;
+  }, [state.shoes]);
+
+  const ordersById = useMemo(() => {
+    const map = new Map<string, Order>();
+    state.orders.forEach((o) => map.set(o.id, o));
+    return map;
+  }, [state.orders]);
+
+  const workPhotosByAssignmentId = useMemo(() => {
+    const map = new Map<string, WorkPhoto[]>();
+    state.workPhotos.forEach((p) => {
+      const list = map.get(p.assignmentId) ?? [];
+      list.push(p);
+      map.set(p.assignmentId, list);
+    });
+    return map;
+  }, [state.workPhotos]);
+
+  const reworkCount = useMemo(
+    () => state.assignments.filter((a) => !a.archived && a.status === 'REWORK').length,
+    [state.assignments]
+  );
 
   const myTasks = useMemo(() => {
     return state.assignments.filter((a) => {
@@ -95,6 +127,9 @@ export const TasksScreen: React.FC = () => {
   }, [state.assignments, isManager, activeTechnician, scopeFilter]);
 
   const handlePhotoUpload = async (assignmentId: string, photoType: PhotoType, file: File) => {
+    const key = `${assignmentId}:${photoType}`;
+    if (uploadingPhotoKey) return;
+    setUploadingPhotoKey(key);
     try {
       const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
       await uploadWorkPhoto({
@@ -106,12 +141,36 @@ export const TasksScreen: React.FC = () => {
       });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses gambar.', 'error');
+    } finally {
+      setUploadingPhotoKey((prev) => (prev === key ? null : prev));
+    }
+  };
+
+  const handleStartTask = async (assignmentId: string) => {
+    const key = `start:${assignmentId}`;
+    if (busyActionKey) return;
+    setBusyActionKey(key);
+    try {
+      await startAssignment(assignmentId);
+    } finally {
+      setBusyActionKey((prev) => (prev === key ? null : prev));
+    }
+  };
+
+  const handleCompleteTask = async (assignmentId: string, notes: string) => {
+    const key = `complete:${assignmentId}`;
+    if (busyActionKey) return;
+    setBusyActionKey(key);
+    try {
+      await submitToQc(assignmentId, notes);
+    } finally {
+      setBusyActionKey((prev) => (prev === key ? null : prev));
     }
   };
 
   const openWaNotification = (asg: WorkAssignment) => {
-    const order = state.orders.find((o) => o.id === asg.orderId);
-    const shoe = state.shoes.find((s) => s.id === asg.shoeId);
+    const order = ordersById.get(asg.orderId);
+    const shoe = shoesById.get(asg.shoeId);
     if (!order || !shoe) return;
     const key = mapStageToWhatsAppTemplateKey(asg.stageCode, asg.stageName, false);
     const tpl =
@@ -120,7 +179,7 @@ export const TasksScreen: React.FC = () => {
     setWaModalTask(asg);
   };
 
-  const waOrder = waModalTask ? state.orders.find((o) => o.id === waModalTask.orderId) : null;
+  const waOrder = waModalTask ? (ordersById.get(waModalTask.orderId) ?? null) : null;
   const waNormalizedPhone = normalizePhoneNumber(waOrder?.customerPhone);
 
   return (
@@ -136,7 +195,7 @@ export const TasksScreen: React.FC = () => {
           {
             value: 'REWORK' as const,
             label: 'Rework',
-            count: state.assignments.filter((a) => !a.archived && a.status === 'REWORK').length,
+            count: reworkCount,
           },
           { value: 'ALL' as const, label: 'Semua Riwayat Tugas' },
         ]}
@@ -153,8 +212,8 @@ export const TasksScreen: React.FC = () => {
       ) : (
         <div className="space-y-4">
           {myTasks.map((asg) => {
-            const shoe = state.shoes.find((s) => s.id === asg.shoeId) ?? null;
-            const photos = state.workPhotos.filter((p) => p.assignmentId === asg.id);
+            const shoe = shoesById.get(asg.shoeId) ?? null;
+            const photos = workPhotosByAssignmentId.get(asg.id) ?? [];
             const hasBefore = photos.some((p) => p.photoType === 'BEFORE');
             const hasProcess = photos.some((p) => p.photoType === 'PROCESS');
             const hasAfter = photos.some((p) => p.photoType === 'AFTER');
@@ -199,6 +258,7 @@ export const TasksScreen: React.FC = () => {
                           criticalHours={state.settings.deadlineCriticalHours}
                           isCompleted={shoe.status === 'COMPLETED'}
                           slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                          nowMillis={nowTick}
                         />
                       )}
                       {asg.reworkCount > 0 && (
@@ -313,25 +373,39 @@ export const TasksScreen: React.FC = () => {
 
                   {(asg.status === 'CLAIMED' || asg.status === 'IN_PROGRESS' || asg.status === 'REWORK') && (
                     <div className="flex flex-wrap gap-2 pt-1">
-                      {(['BEFORE', 'PROCESS', 'AFTER'] as PhotoType[]).map((pt) => (
-                        <label
-                          key={pt}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs font-semibold hover:border-[var(--primary)]"
-                        >
-                          <Camera className="h-3.5 w-3.5 text-[var(--primary)]" />
-                          <span>Unggah {PHOTO_TYPE_LABELS[pt]}</span>
-                          <input
-                            type="file"
-                            accept="image/*"
-                            className="hidden"
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              if (file) handlePhotoUpload(asg.id, pt, file);
-                              e.target.value = '';
-                            }}
-                          />
-                        </label>
-                      ))}
+                      {(['BEFORE', 'PROCESS', 'AFTER'] as PhotoType[]).map((pt) => {
+                        const uploadKey = `${asg.id}:${pt}`;
+                        const isUploadingThis = uploadingPhotoKey === uploadKey;
+                        const isUploadLocked = uploadingPhotoKey !== null;
+                        return (
+                          <label
+                            key={pt}
+                            className={`inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs font-semibold ${
+                              isUploadLocked
+                                ? 'cursor-not-allowed opacity-60'
+                                : 'cursor-pointer hover:border-[var(--primary)]'
+                            }`}
+                          >
+                            {isUploadingThis ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />
+                            ) : (
+                              <Camera className="h-3.5 w-3.5 text-[var(--primary)]" />
+                            )}
+                            <span>{isUploadingThis ? 'Mengunggah...' : `Unggah ${PHOTO_TYPE_LABELS[pt]}`}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              disabled={isUploadLocked}
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handlePhotoUpload(asg.id, pt, file);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -367,24 +441,40 @@ export const TasksScreen: React.FC = () => {
                       {asg.status === 'CLAIMED' && (
                         <button
                           type="button"
+                          disabled={busyActionKey !== null}
                           onClick={() => {
-                            void startAssignment(asg.id);
+                            void handleStartTask(asg.id);
                           }}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--info)]/30 bg-[var(--info-bg)] px-3.5 py-2 text-xs font-bold text-[var(--info)]"
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--info)]/30 bg-[var(--info-bg)] px-3.5 py-2 text-xs font-bold text-[var(--info)] disabled:cursor-not-allowed disabled:opacity-60"
                         >
-                          <Play className="h-3.5 w-3.5" />
-                          Mulai Kerjakan
+                          {busyActionKey === `start:${asg.id}` ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                          {busyActionKey === `start:${asg.id}` ? 'Memulai...' : 'Mulai Kerjakan'}
                         </button>
                       )}
                       <button
                         type="button"
+                        disabled={busyActionKey !== null}
                         onClick={() => {
-                          void submitToQc(asg.id, noteValue);
+                          void handleCompleteTask(asg.id, noteValue);
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        {asg.requireQc ? <Send className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                        {asg.requireQc ? 'Kirim ke QC' : 'Selesaikan Tahap'}
+                        {busyActionKey === `complete:${asg.id}` ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : asg.requireQc ? (
+                          <Send className="h-3.5 w-3.5" />
+                        ) : (
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                        )}
+                        {busyActionKey === `complete:${asg.id}`
+                          ? 'Mengirim...'
+                          : asg.requireQc
+                            ? 'Kirim ke QC'
+                            : 'Selesaikan Tahap'}
                       </button>
                     </div>
                   </div>

@@ -56,16 +56,14 @@ const TONE_CLASSES: Record<BadgeTone, string> = {
   gold: 'bg-[var(--primary-tint)] text-[var(--warning)] border-transparent',
 };
 
-export const StatusBadge: React.FC<{ label: string; tone?: BadgeTone; className?: string }> = ({
-  label,
-  tone = 'neutral',
-  className = '',
-}) => (
-  <span
-    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold tracking-tight ${TONE_CLASSES[tone]} ${className}`}
-  >
-    {label}
-  </span>
+export const StatusBadge: React.FC<{ label: string; tone?: BadgeTone; className?: string }> = React.memo(
+  ({ label, tone = 'neutral', className = '' }) => (
+    <span
+      className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold tracking-tight ${TONE_CLASSES[tone]} ${className}`}
+    >
+      {label}
+    </span>
+  )
 );
 
 export function getStatusToneAndLabel(status: string): { label: string; tone: BadgeTone } {
@@ -149,7 +147,7 @@ export const KpiMetricCard: React.FC<{
   accent?: BadgeTone;
   icon?: React.ReactNode;
   onClick?: () => void;
-}> = ({ title, value, subtitle, accent = 'neutral', icon, onClick }) => (
+}> = React.memo(({ title, value, subtitle, accent = 'neutral', icon, onClick }) => (
   <ReShoesCard onClick={onClick} className="flex min-w-0 flex-col justify-between gap-1.5">
     <div className="flex items-start justify-between gap-1.5">
       <span className="truncate text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] sm:text-[11px]">
@@ -166,7 +164,7 @@ export const KpiMetricCard: React.FC<{
     </div>
     {subtitle && <p className="truncate text-[11px] text-[var(--text-secondary)] sm:text-xs">{subtitle}</p>}
   </ReShoesCard>
-);
+));
 
 export const EmptyStateCard: React.FC<{
   icon?: React.ReactNode;
@@ -686,80 +684,85 @@ export const LiveDeadlineBadge: React.FC<{
   criticalHours?: number;
   isCompleted?: boolean;
   slaIncludeHoldTime?: boolean;
-}> = ({
-  deadlineMillis,
-  queueStatus,
-  warningHours = 24,
-  criticalHours = 6,
-  isCompleted = false,
-  slaIncludeHoldTime,
-}) => {
-  const [nowMillis, setNowMillis] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (isCompleted) return;
-    const timer = setInterval(() => setNowMillis(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  }, [isCompleted]);
-
-  const info = formatLiveCountdown(
+  nowMillis?: number;
+}> = React.memo(
+  ({
     deadlineMillis,
-    nowMillis,
     queueStatus,
-    warningHours,
-    criticalHours,
-    isCompleted
-  );
+    warningHours = 24,
+    criticalHours = 6,
+    isCompleted = false,
+    slaIncludeHoldTime,
+    nowMillis: externalNowMillis,
+  }) => {
+    const [internalNowMillis, setInternalNowMillis] = useState(() => Date.now());
 
-  const styleMap: Record<DeadlineUrgency, string> = {
-    NORMAL: 'border-[var(--success)]/30 bg-[var(--success-bg)] text-[var(--success)]',
-    WARNING: 'border-[var(--warning)]/35 bg-[var(--warning-bg)] text-[var(--warning)]',
-    CRITICAL: 'border-[var(--error)]/40 bg-[var(--error-bg)] text-[var(--error)] animate-pulse',
-    OVERDUE: 'border-[var(--error)]/60 bg-[var(--error-bg)] text-[var(--error)]',
-    ON_HOLD: 'border-[var(--info)]/35 bg-[var(--info-bg)] text-[var(--info)]',
-  };
+    useEffect(() => {
+      if (isCompleted || externalNowMillis !== undefined) return;
+      const timer = setInterval(() => setInternalNowMillis(Date.now()), 60_000);
+      return () => clearInterval(timer);
+    }, [externalNowMillis, isCompleted]);
 
-  const Icon =
-    info.urgency === 'ON_HOLD'
-      ? PauseCircle
-      : info.urgency === 'OVERDUE' || info.urgency === 'CRITICAL'
-        ? AlertTriangle
-        : isCompleted
-          ? CheckCircle2
-          : Clock;
+    const effectiveNow = externalNowMillis ?? internalNowMillis;
 
-  return (
-    <span
-      className={`font-mono-num inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-bold ${styleMap[info.urgency]}`}
-      title={
-        info.urgency === 'ON_HOLD' && slaIncludeHoldTime !== undefined
-          ? slaIncludeHoldTime
-            ? 'Kebijakan SLA: waktu hold tetap dihitung'
-            : 'Kebijakan SLA: waktu hold dikecualikan dari SLA'
-          : undefined
-      }
-    >
-      <Icon className="h-3 w-3 shrink-0" />
-      <span>{info.label}</span>
-    </span>
-  );
-};
+    const info = formatLiveCountdown(
+      deadlineMillis,
+      effectiveNow,
+      queueStatus,
+      warningHours,
+      criticalHours,
+      isCompleted
+    );
 
-export const TransitionFlagDot: React.FC<{ active?: boolean; label?: string }> = ({
-  active,
-  label = 'Perpindahan tahap — siap diambil',
-}) => {
-  if (!active) return null;
-  return (
-    <span
-      className="inline-flex items-center gap-1 rounded-md border border-[var(--error)]/40 bg-[var(--error-bg)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--error)]"
-      title={label}
-    >
-      <span className="h-2 w-2 rounded-full bg-[var(--error)]" />
-      Transisi Tahap
-    </span>
-  );
-};
+    const styleMap: Record<DeadlineUrgency, string> = {
+      NORMAL: 'border-[var(--success)]/30 bg-[var(--success-bg)] text-[var(--success)]',
+      WARNING: 'border-[var(--warning)]/35 bg-[var(--warning-bg)] text-[var(--warning)]',
+      CRITICAL: 'border-[var(--error)]/40 bg-[var(--error-bg)] text-[var(--error)] animate-pulse',
+      OVERDUE: 'border-[var(--error)]/60 bg-[var(--error-bg)] text-[var(--error)]',
+      ON_HOLD: 'border-[var(--info)]/35 bg-[var(--info-bg)] text-[var(--info)]',
+    };
+
+    const Icon =
+      info.urgency === 'ON_HOLD'
+        ? PauseCircle
+        : info.urgency === 'OVERDUE' || info.urgency === 'CRITICAL'
+          ? AlertTriangle
+          : isCompleted
+            ? CheckCircle2
+            : Clock;
+
+    return (
+      <span
+        className={`font-mono-num inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-bold ${styleMap[info.urgency]}`}
+        title={
+          info.urgency === 'ON_HOLD' && slaIncludeHoldTime !== undefined
+            ? slaIncludeHoldTime
+              ? 'Kebijakan SLA: waktu hold tetap dihitung'
+              : 'Kebijakan SLA: waktu hold dikecualikan dari SLA'
+            : undefined
+        }
+      >
+        <Icon className="h-3 w-3 shrink-0" />
+        <span>{info.label}</span>
+      </span>
+    );
+  }
+);
+
+export const TransitionFlagDot: React.FC<{ active?: boolean; label?: string }> = React.memo(
+  ({ active, label = 'Perpindahan tahap — siap diambil' }) => {
+    if (!active) return null;
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-md border border-[var(--error)]/40 bg-[var(--error-bg)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--error)]"
+        title={label}
+      >
+        <span className="h-2 w-2 rounded-full bg-[var(--error)]" />
+        Transisi Tahap
+      </span>
+    );
+  }
+);
 
 export const GoogleWriteConfirmModal: React.FC<{
   open: boolean;

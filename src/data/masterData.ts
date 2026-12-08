@@ -1,4 +1,4 @@
-import {
+import type {
   InventoryItem,
   MasterServiceItem,
   OwnerFinancialTarget,
@@ -11,7 +11,7 @@ import {
   TechnicianLevelCode,
   WhatsAppTemplate,
   WorkshopMember,
-} from '../types/models';
+} from '../types/models.ts';
 
 export const CATALOG_GROUP_NAMES = [
   'Deep Clean & Care',
@@ -824,6 +824,7 @@ export function createDefaultSystemSettings(now = Date.now()): SystemSettings {
     deadlineCriticalHours: 6,
     slaIncludeHoldTime: false,
     autoBackupSupabase: true,
+    autoSyncFirestore: true,
     updatedAt: now,
   };
 }

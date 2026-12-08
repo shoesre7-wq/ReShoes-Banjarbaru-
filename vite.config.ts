@@ -12,5 +12,16 @@ export default defineConfig({
     port: 3000,
     hmr: false,
     allowedHosts: true,
+    warmup: {
+      clientFiles: [
+        './src/main.tsx',
+        './src/App.tsx',
+        './src/store/ReShoesContext.tsx',
+        './src/components/AppShell.tsx',
+        './src/screens/AuthScreen.tsx',
+        './src/screens/DashboardScreen.tsx',
+        './src/screens/ProductionQueueScreen.tsx',
+      ],
+    },
   },
 });

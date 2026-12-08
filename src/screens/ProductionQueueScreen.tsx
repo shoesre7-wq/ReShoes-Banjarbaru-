@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -36,8 +36,11 @@ import { useReShoes } from '../store/ReShoesContext';
 import {
   ASSIGNMENT_STATUS_LABELS,
   AssignmentStatus,
+  Order,
+  OrderPhoto,
   PAIR_INVENTORY_USAGE_LABELS,
   PHOTO_TYPE_LABELS,
+  PairInventoryUsage,
   PairInventoryUsageStatus,
   PhotoType,
   SERVICE_CODE_LABELS,
@@ -45,6 +48,7 @@ import {
   ServiceCode,
   Shoe,
   WorkAssignment,
+  WorkPhoto,
 } from '../types/models';
 import {
   compressImageFileToDataUrl,
@@ -192,10 +196,12 @@ export const ProductionQueueScreen: React.FC = () => {
   const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
 
+  const hasOpenModal = Boolean(completeModalTask || holdTargetShoe || usageTargetShoe || qrShoe || lightbox);
   useEffect(() => {
+    if (hasOpenModal) return;
     const id = setInterval(() => setNowTick(Date.now()), 30_000);
     return () => clearInterval(id);
-  }, []);
+  }, [hasOpenModal]);
 
   const isOfflineOrReconnecting = connectionStatus === 'offline';
 
@@ -236,8 +242,71 @@ export const ProductionQueueScreen: React.FC = () => {
 
   const maxCap = activeTechnician?.maxActiveTasks ?? state.settings.maxActiveTasksPerTech;
 
+  const ordersById = useMemo(() => {
+    const map = new Map<string, Order>();
+    for (const o of state.orders) map.set(o.id, o);
+    return map;
+  }, [state.orders]);
+
+  const orderPhotosByOrderId = useMemo(() => {
+    const map = new Map<string, OrderPhoto[]>();
+    for (const p of state.orderPhotos) {
+      const list = map.get(p.orderId);
+      if (list) list.push(p);
+      else map.set(p.orderId, [p]);
+    }
+    return map;
+  }, [state.orderPhotos]);
+
+  const workPhotoByShoeId = useMemo(() => {
+    const map = new Map<string, WorkPhoto>();
+    for (const p of state.workPhotos) {
+      if (p.shoeId && !map.has(p.shoeId)) map.set(p.shoeId, p);
+    }
+    return map;
+  }, [state.workPhotos]);
+
+  const pendingHoldShoeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const hr of state.holdRequests) {
+      if (hr.status === 'PENDING') set.add(hr.shoeId);
+    }
+    return set;
+  }, [state.holdRequests]);
+
+  const pairUsageByShoeId = useMemo(() => {
+    const map = new Map<string, PairInventoryUsage[]>();
+    for (const u of state.pairInventoryUsage) {
+      const list = map.get(u.shoeId);
+      if (list) list.push(u);
+      else map.set(u.shoeId, [u]);
+    }
+    return map;
+  }, [state.pairInventoryUsage]);
+
+  const readyByStageQueueKey = useMemo(() => {
+    const map = new Map<string, WorkAssignment[]>();
+    for (const a of state.assignments) {
+      if (a.archived || a.status !== 'READY' || !a.stageQueueKey) continue;
+      const list = map.get(a.stageQueueKey);
+      if (list) list.push(a);
+      else map.set(a.stageQueueKey, [a]);
+    }
+    return map;
+  }, [state.assignments]);
+
+  const serviceCounts = useMemo(() => {
+    const map = new Map<ServiceCode, number>();
+    for (const s of activeShoes) {
+      map.set(s.serviceCode, (map.get(s.serviceCode) ?? 0) + 1);
+    }
+    return map;
+  }, [activeShoes]);
+
+  const deferredSearch = useDeferredValue(search);
+
   const filteredShoes = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return activeShoes.filter((shoe) => {
       if (serviceFilter !== 'ALL' && shoe.serviceCode !== serviceFilter) return false;
       const tasks = assignmentsByShoe.get(shoe.id) ?? [];
@@ -273,7 +342,7 @@ export const ProductionQueueScreen: React.FC = () => {
         tasks.some((t) => t.stageName.toLowerCase().includes(q) || (t.technicianName ?? '').toLowerCase().includes(q))
       );
     });
-  }, [activeShoes, assignmentsByShoe, serviceFilter, scope, activeTechnician, search]);
+  }, [activeShoes, assignmentsByShoe, serviceFilter, scope, activeTechnician, deferredSearch]);
 
   const counts = useMemo(() => {
     let ready = 0;
@@ -510,7 +579,7 @@ export const ProductionQueueScreen: React.FC = () => {
             ...(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((code) => ({
               value: code,
               label: SERVICE_CODE_LABELS[code],
-              count: activeShoes.filter((s) => s.serviceCode === code).length,
+              count: serviceCounts.get(code) ?? 0,
             })),
           ]}
           selected={serviceFilter}
@@ -528,18 +597,20 @@ export const ProductionQueueScreen: React.FC = () => {
       ) : (
         <div className="space-y-3">
           {filteredShoes.map((shoe) => {
-            const order = state.orders.find((o) => o.id === shoe.orderId);
+            const order = ordersById.get(shoe.orderId);
             const tasks = assignmentsByShoe.get(shoe.id) ?? [];
-            const shoePhotos = state.orderPhotos.filter((p) => p.shoeId === shoe.id || (p.orderId === shoe.orderId && !p.shoeId));
+            const shoePhotos = (orderPhotosByOrderId.get(shoe.orderId) ?? []).filter(
+              (p) => p.shoeId === shoe.id || !p.shoeId
+            );
             const thumbPhoto =
               shoePhotos[0]?.imageDataUrl ||
-              state.workPhotos.find((p) => p.shoeId === shoe.id)?.imageDataUrl ||
+              workPhotoByShoeId.get(shoe.id)?.imageDataUrl ||
               null;
 
             const queueStat = shoe.queueStatus ?? 'ACTIVE';
             const isHeld = queueStat === 'HOLD' || queueStat === 'BLOCKED';
-            const pendingHoldReq = state.holdRequests.some((hr) => hr.shoeId === shoe.id && hr.status === 'PENDING');
-            const pairUsages = state.pairInventoryUsage.filter((u) => u.shoeId === shoe.id);
+            const pendingHoldReq = pendingHoldShoeIds.has(shoe.id);
+            const pairUsages = pairUsageByShoeId.get(shoe.id) ?? [];
 
             const activeTask =
               tasks.find((t) => t.status === 'REWORK') ??
@@ -561,14 +632,9 @@ export const ProductionQueueScreen: React.FC = () => {
             const isExpanded = Boolean(expandedDetails[shoe.id]);
 
             const stageBlocker =
-              activeTask && activeTask.status === 'WAITING'
-                ? state.assignments.find(
-                    (a) =>
-                      !a.archived &&
-                      a.stageQueueKey === activeTask.stageQueueKey &&
-                      a.status === 'READY' &&
-                      a.id !== activeTask.id
-                  ) ?? null
+              activeTask && activeTask.status === 'WAITING' && activeTask.stageQueueKey
+                ? (readyByStageQueueKey.get(activeTask.stageQueueKey) ?? []).find((a) => a.id !== activeTask.id) ??
+                  null
                 : null;
 
             const deadlineInfo = formatLiveCountdown(
@@ -628,6 +694,7 @@ export const ProductionQueueScreen: React.FC = () => {
                           criticalHours={state.settings.deadlineCriticalHours}
                           isCompleted={shoe.status === 'COMPLETED'}
                           slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                          nowMillis={nowTick}
                         />
                         {isHeld && <StatusBadge label={SHOE_QUEUE_STATUS_LABELS[queueStat]} tone="error" />}
                         {!isHeld && pendingHoldReq && <StatusBadge label="Hold Pending" tone="warning" />}

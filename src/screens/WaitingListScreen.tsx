@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bell, Clock, ListChecks, PauseCircle, PlayCircle, Search, Wrench } from 'lucide-react';
+import { Bell, Clock, ListChecks, Loader2, PauseCircle, PlayCircle, Search, Wrench } from 'lucide-react';
 import {
   EmptyStateCard,
   FilterChipRow,
@@ -22,6 +22,8 @@ export const WaitingListScreen: React.FC = () => {
   const [holdTargetShoe, setHoldTargetShoe] = useState<Shoe | null>(null);
   const [holdReason, setHoldReason] = useState('');
   const [holdMinutes, setHoldMinutes] = useState(120);
+  const [busyAssignmentId, setBusyAssignmentId] = useState<string | null>(null);
+  const [submittingHold, setSubmittingHold] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -29,12 +31,27 @@ export const WaitingListScreen: React.FC = () => {
     return () => clearInterval(id);
   }, []);
 
+  const shoesById = useMemo(() => {
+    const map = new Map<string, Shoe>();
+    state.shoes.forEach((s) => map.set(s.id, s));
+    return map;
+  }, [state.shoes]);
+
+  const pendingHoldShoeIds = useMemo(() => {
+    const ids = new Set<string>();
+    state.holdRequests.forEach((hr) => {
+      if (hr.status === 'PENDING') ids.add(hr.shoeId);
+    });
+    return ids;
+  }, [state.holdRequests]);
+
   const waitingAssignments = useMemo(() => {
-    const activeShoeIds = new Set(
-      state.shoes
-        .filter((s) => !s.archived && s.status !== 'COMPLETED' && s.status !== 'ARCHIVED' && s.queueStatus !== 'COMPLETED')
-        .map((s) => s.id)
-    );
+    const activeShoeIds = new Set<string>();
+    state.shoes.forEach((s) => {
+      if (!s.archived && s.status !== 'COMPLETED' && s.status !== 'ARCHIVED' && s.queueStatus !== 'COMPLETED') {
+        activeShoeIds.add(s.id);
+      }
+    });
     return state.assignments
       .filter((a) => !a.archived && activeShoeIds.has(a.shoeId) && (a.status === 'READY' || a.status === 'WAITING'))
       .sort((a, b) => {
@@ -46,24 +63,29 @@ export const WaitingListScreen: React.FC = () => {
       });
   }, [state.assignments, state.shoes]);
 
-  const stageBubbleCounts = useMemo(() => {
-    const map = new Map<string, { stageName: string; total: number; transitionCount: number }>();
+  const { stageBubbleCounts, skillCounts } = useMemo(() => {
+    const stageMap = new Map<string, { stageName: string; total: number; transitionCount: number }>();
+    const skills = new Map<ServiceCode, number>();
     waitingAssignments.forEach((a) => {
-      const shoe = state.shoes.find((s) => s.id === a.shoeId);
-      const existing = map.get(a.stageName) ?? { stageName: a.stageName, total: 0, transitionCount: 0 };
+      const shoe = shoesById.get(a.shoeId);
+      const existing = stageMap.get(a.stageName) ?? { stageName: a.stageName, total: 0, transitionCount: 0 };
       existing.total += 1;
       if (shoe?.stageTransitionFlag) existing.transitionCount += 1;
-      map.set(a.stageName, existing);
+      stageMap.set(a.stageName, existing);
+      skills.set(a.requiredSkill, (skills.get(a.requiredSkill) ?? 0) + 1);
     });
-    return Array.from(map.values()).sort((a, b) => b.total - a.total);
-  }, [waitingAssignments, state.shoes]);
+    return {
+      stageBubbleCounts: Array.from(stageMap.values()).sort((a, b) => b.total - a.total),
+      skillCounts: skills,
+    };
+  }, [waitingAssignments, shoesById]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return waitingAssignments.filter((a) => {
       if (skillFilter !== 'ALL' && a.requiredSkill !== skillFilter) return false;
-      const shoe = state.shoes.find((s) => s.id === a.shoeId);
       if (!q) return true;
+      const shoe = shoesById.get(a.shoeId);
       return (
         a.shoeCode.toLowerCase().includes(q) ||
         (shoe?.queueCode ?? '').toLowerCase().includes(q) ||
@@ -73,7 +95,7 @@ export const WaitingListScreen: React.FC = () => {
         (a.shoeSummary ?? '').toLowerCase().includes(q)
       );
     });
-  }, [waitingAssignments, skillFilter, search, state.shoes]);
+  }, [waitingAssignments, skillFilter, search, shoesById]);
 
   const myActiveCount = useMemo(() => {
     if (!activeTechnician) return 0;
@@ -87,21 +109,37 @@ export const WaitingListScreen: React.FC = () => {
 
   const maxCap = activeTechnician?.maxActiveTasks ?? state.settings.maxActiveTasksPerTech;
 
+  const handleClaim = async (assignmentId: string) => {
+    if (busyAssignmentId) return;
+    setBusyAssignmentId(assignmentId);
+    try {
+      await claimAssignment(assignmentId);
+    } finally {
+      setBusyAssignmentId((prev) => (prev === assignmentId ? null : prev));
+    }
+  };
+
   const handleSubmitHoldRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingHold) return;
     if (!holdTargetShoe || !holdReason.trim()) {
       showToast('Alasan pengajuan hold wajib diisi.', 'warning');
       return;
     }
-    const res = await requestHold({
-      shoeId: holdTargetShoe.id,
-      reason: holdReason.trim(),
-      requestedDurationMinutes: Math.max(15, holdMinutes),
-    });
-    if (res.ok) {
-      setHoldTargetShoe(null);
-      setHoldReason('');
-      setHoldMinutes(120);
+    setSubmittingHold(true);
+    try {
+      const res = await requestHold({
+        shoeId: holdTargetShoe.id,
+        reason: holdReason.trim(),
+        requestedDurationMinutes: Math.max(15, holdMinutes),
+      });
+      if (res.ok) {
+        setHoldTargetShoe(null);
+        setHoldReason('');
+        setHoldMinutes(120);
+      }
+    } finally {
+      setSubmittingHold(false);
     }
   };
 
@@ -191,7 +229,7 @@ export const WaitingListScreen: React.FC = () => {
             ...(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((code) => ({
               value: code,
               label: SERVICE_CODE_LABELS[code],
-              count: waitingAssignments.filter((a) => a.requiredSkill === code).length,
+              count: skillCounts.get(code) ?? 0,
             })),
           ]}
           selected={skillFilter}
@@ -208,14 +246,14 @@ export const WaitingListScreen: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {filtered.map((a) => {
-            const shoe = state.shoes.find((s) => s.id === a.shoeId);
+            const shoe = shoesById.get(a.shoeId);
             const hasSkill = !activeTechnician || activeTechnician.skills.includes(a.requiredSkill);
             const isReady = a.status === 'READY';
             const isHeld = shoe?.queueStatus === 'HOLD' || shoe?.queueStatus === 'BLOCKED';
             const canClaim = isReady && !isHeld && (hasSkill || isManager);
-            const hasPendingHold = state.holdRequests.some(
-              (hr) => hr.shoeId === a.shoeId && hr.status === 'PENDING'
-            );
+            const isClaimingThis = busyAssignmentId === a.id;
+            const isAnyBusy = busyAssignmentId !== null;
+            const hasPendingHold = pendingHoldShoeIds.has(a.shoeId);
 
             const deadlineInfo = formatLiveCountdown(
               shoe?.deadlineMillis ?? a.deadlineMillis,
@@ -252,6 +290,7 @@ export const WaitingListScreen: React.FC = () => {
                         warningHours={state.settings.deadlineWarningHours}
                         criticalHours={state.settings.deadlineCriticalHours}
                         slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                        nowMillis={nowTick}
                       />
                       {(isHeld || hasPendingHold) && (
                         <StatusBadge label={isHeld ? 'Hold' : 'Hold Pending'} tone={isHeld ? 'error' : 'warning'} />
@@ -300,24 +339,32 @@ export const WaitingListScreen: React.FC = () => {
 
                     <button
                       type="button"
-                      disabled={!canClaim}
+                      disabled={!canClaim || isAnyBusy}
                       onClick={() => {
-                        void claimAssignment(a.id);
+                        void handleClaim(a.id);
                       }}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold ${
-                        canClaim
-                          ? 'bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]'
-                          : 'cursor-not-allowed bg-[var(--surface-secondary)] text-[var(--text-muted)]'
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition-all active:scale-[0.98] ${
+                        isClaimingThis
+                          ? 'cursor-wait bg-[var(--primary)]/80 text-[var(--text-inverted)]'
+                          : canClaim && !isAnyBusy
+                            ? 'bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]'
+                            : 'cursor-not-allowed bg-[var(--surface-secondary)] text-[var(--text-muted)]'
                       }`}
                     >
-                      <PlayCircle className="h-3.5 w-3.5" />
-                      {isHeld
-                        ? 'Sedang Hold'
-                        : !isReady
-                          ? 'Batas 5 Pasang Penuh'
-                          : hasSkill || isManager
-                            ? 'Ambil Tahap'
-                            : 'Butuh Skill Lain'}
+                      {isClaimingThis ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <PlayCircle className="h-3.5 w-3.5" />
+                      )}
+                      {isClaimingThis
+                        ? 'Memvalidasi...'
+                        : isHeld
+                          ? 'Sedang Hold'
+                          : !isReady
+                            ? 'Batas 5 Pasang Penuh'
+                            : hasSkill || isManager
+                              ? 'Ambil Tahap'
+                              : 'Butuh Skill Lain'}
                     </button>
                   </div>
                 </div>
@@ -377,9 +424,11 @@ export const WaitingListScreen: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="rounded-xl bg-[var(--warning)] px-4 py-2 text-xs font-bold text-[#0F172A]"
+                disabled={submittingHold}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--warning)] px-4 py-2 text-xs font-bold text-[#0F172A] disabled:opacity-60"
               >
-                Kirim Pengajuan Hold
+                {submittingHold && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {submittingHold ? 'Mengirim...' : 'Kirim Pengajuan Hold'}
               </button>
             </div>
           </form>

@@ -395,6 +395,7 @@ export type ImageStorageProvider = 'GOOGLE_DRIVE' | 'LOCAL_ARCHIVE';
 export interface WorkshopMember {
   id: string;
   uid: string;
+  firebaseUid?: string | null;
   email: string;
   displayName: string;
   role: AppRole;
@@ -821,6 +822,7 @@ export interface SystemSettings {
   deadlineCriticalHours?: number;
   slaIncludeHoldTime?: boolean;
   autoBackupSupabase?: boolean;
+  autoSyncFirestore?: boolean;
   updatedAt: number;
 }
 
@@ -1347,7 +1349,9 @@ export type AppScreenId =
   | 'reports'
   | 'archive'
   | 'audit_profile'
-  | 'owner_financial_center';
+  | 'owner_financial_center'
+  | 'uwsae_audit'
+  | 'system_architecture';
 
 export interface ShoeUpdateInput {
   id: string;
@@ -1392,3 +1396,47 @@ export interface ShoeStageEditItem {
   requirePhotoProcess: boolean;
   requirePhotoAfter: boolean;
 }
+
+export interface PersistedState {
+  activeMemberId: string | null;
+  appearanceMode: AppearanceMode;
+  settings: SystemSettings;
+  members: WorkshopMember[];
+  invites: WorkshopInvite[];
+  technicians: Technician[];
+  templates: ServiceTemplate[];
+  catalogItems: MasterServiceItem[];
+  inventoryItems: InventoryItem[];
+  inventoryMovements: InventoryMovement[];
+  customers: Customer[];
+  partners: Partner[];
+  pairInventoryUsage: PairInventoryUsage[];
+  paymentTransactions: PaymentTransaction[];
+  holdRequests: HoldRequest[];
+  reworkRecords: ReworkRecord[];
+  googleSyncLogs: GoogleSyncLog[];
+  orders: Order[];
+  shoes: Shoe[];
+  assignments: WorkAssignment[];
+  workPhotos: WorkPhoto[];
+  orderPhotos: OrderPhoto[];
+  qcInspections: QcInspection[];
+  earnings: TechnicianEarning[];
+  payrolls: Payroll[];
+  payrollPayments: PayrollPayment[];
+  adjustments: FinancialAdjustment[];
+  archiveBatches: ArchiveBatch[];
+  auditLogs: AuditLog[];
+  operatingExpenses: OperatingExpense[];
+  otherFinancialEntries: OtherFinancialEntry[];
+  ownerTarget: OwnerFinancialTarget;
+  financialSnapshots: FinancialPeriodSnapshot[];
+  printerSettings: PrinterReceiptSettings;
+  whatsappTemplates: WhatsAppTemplate[];
+  whatsappLogs: WhatsAppMessageLog[];
+  stageHistory: StageProgressHistory[];
+  notifications: ProductionNotification[];
+  queueOverrides: ProductionQueueOverride[];
+  productionAuditLogs: ProductionAuditLog[];
+}
+

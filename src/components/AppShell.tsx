@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  Activity,
   Archive,
   BarChart3,
   Bell,
@@ -11,6 +12,7 @@ import {
   Crown,
   DollarSign,
   FileText,
+  GitBranch,
   Home,
   Layers,
   ListChecks,
@@ -87,13 +89,27 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     setMobileDrawerOpen(false);
   };
 
-  const readyQueueCount = state.assignments.filter((a) => !a.archived && a.status === 'READY').length;
-  const pendingQcCount = state.assignments.filter((a) => !a.archived && a.status === 'PENDING_QC').length;
-  const activeTaskCount = state.assignments.filter(
-    (a) => !a.archived && (a.status === 'CLAIMED' || a.status === 'IN_PROGRESS' || a.status === 'REWORK')
-  ).length;
-  const reorderCount = state.inventoryItems.filter((i) => i.active && i.currentStock <= i.reorderLevel).length;
-  const pendingHoldCount = state.holdRequests.filter((h) => h.status === 'PENDING').length;
+  const { readyQueueCount, pendingQcCount, activeTaskCount } = useMemo(() => {
+    let ready = 0;
+    let qc = 0;
+    let active = 0;
+    for (const a of state.assignments) {
+      if (a.archived) continue;
+      if (a.status === 'READY') ready += 1;
+      else if (a.status === 'PENDING_QC') qc += 1;
+      else if (a.status === 'CLAIMED' || a.status === 'IN_PROGRESS' || a.status === 'REWORK') active += 1;
+    }
+    return { readyQueueCount: ready, pendingQcCount: qc, activeTaskCount: active };
+  }, [state.assignments]);
+
+  const reorderCount = useMemo(
+    () => state.inventoryItems.reduce((acc, i) => (i.active && i.currentStock <= i.reorderLevel ? acc + 1 : acc), 0),
+    [state.inventoryItems]
+  );
+  const pendingHoldCount = useMemo(
+    () => state.holdRequests.reduce((acc, h) => (h.status === 'PENDING' ? acc + 1 : acc), 0),
+    [state.holdRequests]
+  );
 
   const primaryBottomTabs: NavEntry[] = isManager
     ? [
@@ -126,6 +142,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     { id: 'reports', label: 'Laporan Operasional', icon: <FileText className="h-4 w-4" />, managerOnly: true },
     { id: 'archive', label: 'Arsip & Reset Bulanan', icon: <Archive className="h-4 w-4" />, managerOnly: true },
     { id: 'owner_financial_center', label: 'Owner Financial Center', icon: <BarChart3 className="h-4 w-4" />, ownerOnly: true },
+    { id: 'uwsae_audit', label: 'UWSAE Audit Engine', icon: <Activity className="h-4 w-4" />, managerOnly: true },
+    { id: 'system_architecture', label: 'Workflow & Framework', icon: <GitBranch className="h-4 w-4" /> },
     { id: 'audit_profile', label: 'Akun, Tema & Audit', icon: <ShieldCheck className="h-4 w-4" /> },
   ];
 

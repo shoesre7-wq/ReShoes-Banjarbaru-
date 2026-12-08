@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -49,6 +49,7 @@ import {
   ASSIGNMENT_STATUS_LABELS,
   AssignmentStatus,
   FINANCIAL_CATEGORY_LABELS,
+  InventoryItem,
   MasterServiceItem,
   NewShoeInput,
   ORDER_ENTITY_TYPE_LABELS,
@@ -229,11 +230,6 @@ export const OrdersScreen: React.FC = () => {
   const [deadlineDays, setDeadlineDays] = useState(2);
   const [draftBaseTimestamp] = useState(() => Date.now());
   const [nowTick, setNowTick] = useState(() => Date.now());
-
-  useEffect(() => {
-    const t = setInterval(() => setNowTick(Date.now()), 30_000);
-    return () => clearInterval(t);
-  }, []);
   const [expressFeeRp, setExpressFeeRp] = useState(0);
   const [deliveryFeeRp, setDeliveryFeeRp] = useState(0);
   const [discountRp, setDiscountRp] = useState(0);
@@ -321,6 +317,28 @@ export const OrdersScreen: React.FC = () => {
     Array<ShoeStageEditItem & { keyId: string; status: AssignmentStatus; lockedApproved: boolean }>
   >([]);
   const [savingShoeStages, setSavingShoeStages] = useState(false);
+  const [visibleOrderLimit, setVisibleOrderLimit] = useState(30);
+
+  const hasAnyModalOpen = Boolean(
+    createOpen ||
+      editingOrder ||
+      detailOrder ||
+      stageModalShoe ||
+      paymentModalOrder ||
+      receiptOrder ||
+      usageTargetShoe ||
+      deadlineTargetShoe ||
+      editShoeTarget ||
+      deleteTarget ||
+      lightbox ||
+      qrShoe
+  );
+
+  useEffect(() => {
+    if (hasAnyModalOpen) return;
+    const t = setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, [hasAnyModalOpen]);
 
   const selectedPartner = useMemo(
     () => state.partners.find((p) => p.id === selectedPartnerId) ?? null,
@@ -346,6 +364,11 @@ export const OrdersScreen: React.FC = () => {
     });
   }, [state.orders, deferredSearch, statusFilter, entityFilter]);
 
+  const displayedOrders = useMemo(
+    () => visibleOrders.slice(0, visibleOrderLimit),
+    [visibleOrders, visibleOrderLimit]
+  );
+
   const activeOrdersCount = useMemo(
     () => state.orders.reduce((acc, o) => (o.archived ? acc : acc + 1), 0),
     [state.orders]
@@ -370,6 +393,31 @@ export const OrdersScreen: React.FC = () => {
     }
     return map;
   }, [state.orderPhotos]);
+
+  const activeUsageCountByShoeId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const u of state.pairInventoryUsage) {
+      if (u.status === 'RETURNED' || u.status === 'REVERSED') continue;
+      map.set(u.shoeId, (map.get(u.shoeId) ?? 0) + 1);
+    }
+    return map;
+  }, [state.pairInventoryUsage]);
+
+  const inventoryById = useMemo(() => {
+    const map = new Map<string, InventoryItem>();
+    for (const inv of state.inventoryItems) map.set(inv.id, inv);
+    return map;
+  }, [state.inventoryItems]);
+
+  const activeCatalogItems = useMemo(
+    () => state.catalogItems.filter((c) => c.active),
+    [state.catalogItems]
+  );
+
+  const activePartners = useMemo(
+    () => state.partners.filter((p) => p.status === 'ACTIVE'),
+    [state.partners]
+  );
 
   const subtotalDraft = draftShoes.reduce((a, s) => a + Math.max(0, s.posPriceRp), 0);
   const totalBillDraft = Math.max(0, subtotalDraft + expressFeeRp + deliveryFeeRp - discountRp);
@@ -578,27 +626,33 @@ export const OrdersScreen: React.FC = () => {
     }
   };
 
-  const handleExistingOrderPhotoUpload = async (orderId: string, file: File, docType: OrderPhotoDocType) => {
-    setUploadingOrderPhotoId(orderId);
-    try {
-      const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
-      await addPhotosToOrder(orderId, [
-        { dataUrl, sizeBytes, docType, caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType] },
-      ]);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gagal mengunggah foto dokumentasi.', 'error');
-    } finally {
-      setUploadingOrderPhotoId(null);
-    }
-  };
+  const handleExistingOrderPhotoUpload = useCallback(
+    async (orderId: string, file: File, docType: OrderPhotoDocType) => {
+      setUploadingOrderPhotoId(orderId);
+      try {
+        const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
+        await addPhotosToOrder(orderId, [
+          { dataUrl, sizeBytes, docType, caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType] },
+        ]);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Gagal mengunggah foto dokumentasi.', 'error');
+      } finally {
+        setUploadingOrderPhotoId(null);
+      }
+    },
+    [addPhotosToOrder, showToast]
+  );
 
-  const openReceiptModal = (order: Order, overrideShoes?: Shoe[]) => {
-    const orderShoes = overrideShoes ?? state.shoes.filter((s) => s.orderId === order.id);
-    setReceiptShoesOverride(overrideShoes ?? null);
-    const tpl = state.whatsappTemplates.find((t) => t.templateKey === 'RECEIPT_POS');
-    setWaDraftBody(buildReceiptWhatsAppMessage(order, orderShoes, tpl));
-    setReceiptOrder(order);
-  };
+  const openReceiptModal = useCallback(
+    (order: Order, overrideShoes?: Shoe[]) => {
+      const orderShoes = overrideShoes ?? shoesByOrderId.get(order.id) ?? [];
+      setReceiptShoesOverride(overrideShoes ?? null);
+      const tpl = state.whatsappTemplates.find((t) => t.templateKey === 'RECEIPT_POS');
+      setWaDraftBody(buildReceiptWhatsAppMessage(order, orderShoes, tpl));
+      setReceiptOrder(order);
+    },
+    [shoesByOrderId, state.whatsappTemplates]
+  );
 
   const validateCreateForm = (): boolean => {
     const nextErrors: {
@@ -730,9 +784,10 @@ export const OrdersScreen: React.FC = () => {
     }
   };
 
-  const openEditOrderModal = (order: Order) => {
-    const orderShoes = state.shoes.filter((s) => s.orderId === order.id);
-    setEditingOrder(order);
+  const openEditOrderModal = useCallback(
+    (order: Order) => {
+      const orderShoes = shoesByOrderId.get(order.id) ?? [];
+      setEditingOrder(order);
     setEditOrderEntityType(order.entityType ?? 'CUSTOMER');
     setEditOrderCustomerId(order.customerId ?? '');
     setEditOrderPartnerId(order.partnerId ?? '');
@@ -761,7 +816,7 @@ export const OrdersScreen: React.FC = () => {
         deadlineMillis: s.deadlineMillis,
       }))
     );
-  };
+  }, [shoesByOrderId]);
 
   const handleEditOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -806,31 +861,34 @@ export const OrdersScreen: React.FC = () => {
     }
   };
 
-  const openStageEditorModal = (shoe: Shoe) => {
-    const shoeAssignments = state.assignments
-      .filter((a) => a.shoeId === shoe.id && !a.archived)
-      .sort((a, b) => a.stageOrder - b.stageOrder);
-    setStageModalShoe(shoe);
-    setStageDrafts(
-      shoeAssignments.map((a) => ({
-        keyId: a.id,
-        id: a.id,
-        serviceCode: a.serviceCode,
-        serviceName: a.serviceName,
-        stageCode: a.stageCode,
-        stageName: a.stageName,
-        requiredSkill: a.requiredSkill,
-        estimatedMinutes: a.estimatedMinutes,
-        wageSnapshotRp: a.wageSnapshotRp,
-        requireQc: a.requireQc,
-        requirePhotoBefore: a.requirePhotoBefore,
-        requirePhotoProcess: a.requirePhotoProcess,
-        requirePhotoAfter: a.requirePhotoAfter,
-        status: a.status,
-        lockedApproved: a.status === 'APPROVED',
-      }))
-    );
-  };
+  const openStageEditorModal = useCallback(
+    (shoe: Shoe) => {
+      const shoeAssignments = state.assignments
+        .filter((a) => a.shoeId === shoe.id && !a.archived)
+        .sort((a, b) => a.stageOrder - b.stageOrder);
+      setStageModalShoe(shoe);
+      setStageDrafts(
+        shoeAssignments.map((a) => ({
+          keyId: a.id,
+          id: a.id,
+          serviceCode: a.serviceCode,
+          serviceName: a.serviceName,
+          stageCode: a.stageCode,
+          stageName: a.stageName,
+          requiredSkill: a.requiredSkill,
+          estimatedMinutes: a.estimatedMinutes,
+          wageSnapshotRp: a.wageSnapshotRp,
+          requireQc: a.requireQc,
+          requirePhotoBefore: a.requirePhotoBefore,
+          requirePhotoProcess: a.requirePhotoProcess,
+          requirePhotoAfter: a.requirePhotoAfter,
+          status: a.status,
+          lockedApproved: a.status === 'APPROVED',
+        }))
+      );
+    },
+    [state.assignments]
+  );
 
   const addDraftShoeStage = () => {
     if (!stageModalShoe) return;
@@ -909,16 +967,6 @@ export const OrdersScreen: React.FC = () => {
     }
   };
 
-  if (!isManager) {
-    return (
-      <EmptyStateCard
-        icon={<ShoppingBag className="h-6 w-6" />}
-        title="Akses Khusus Admin / Owner"
-        subtitle="Pembuatan order POS dan manajemen tagihan dikelola oleh Admin atau Owner."
-      />
-    );
-  }
-
   const activePaymentOrderLive = paymentModalOrder
     ? state.orders.find((o) => o.id === paymentModalOrder.id) ?? paymentModalOrder
     : null;
@@ -928,6 +976,615 @@ export const OrdersScreen: React.FC = () => {
   const usageTargetRecords = usageTargetShoe
     ? state.pairInventoryUsage.filter((u) => u.shoeId === usageTargetShoe.id)
     : [];
+
+  const ordersListNode = useMemo(() => {
+    if (visibleOrders.length === 0) {
+      return (
+        <EmptyStateCard
+          icon={<ShoppingBag className="h-6 w-6" />}
+          title="Belum Ada Order Aktif"
+          subtitle="Klik Order Baru POS untuk mencatat sepatu masuk Customer Retail maupun Mitra B2B."
+          action={
+            <button
+              type="button"
+              onClick={() => {
+                if (submitStage === 'SUCCESS') resetCreateForm();
+                setCreateOpen(true);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+            >
+              <Plus className="h-4 w-4" />
+              Buat Order Pertama
+            </button>
+          }
+        />
+      );
+    }
+
+    const paginationBar =
+      visibleOrders.length > displayedOrders.length ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3.5 py-2.5 text-xs">
+          <span className="text-[var(--text-secondary)]">
+            Menampilkan <strong className="font-mono-num text-[var(--text-primary)]">{displayedOrders.length}</strong> dari{' '}
+            <strong className="font-mono-num text-[var(--text-primary)]">{visibleOrders.length}</strong> order
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setVisibleOrderLimit((prev) => prev + 30)}
+              className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 font-bold hover:bg-[var(--surface-elevated)]"
+            >
+              Tampilkan 30 Lagi
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleOrderLimit(visibleOrders.length)}
+              className="rounded-lg bg-[var(--primary)] px-3 py-1.5 font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+            >
+              Semua ({visibleOrders.length})
+            </button>
+          </div>
+        </div>
+      ) : null;
+
+    if (orderViewMode === 'table') {
+      return (
+        <div className="space-y-3">
+          <div className="overflow-x-auto rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
+            <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-default)] bg-[var(--surface-secondary)] text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  <th className="px-3.5 py-2.5">Order & Tanggal</th>
+                  <th className="px-3.5 py-2.5">Pelanggan / Mitra</th>
+                  <th className="px-3.5 py-2.5">Sepatu & Layanan</th>
+                  <th className="px-3.5 py-2.5">Status</th>
+                  <th className="px-3.5 py-2.5 text-right">Tagihan & Bayar</th>
+                  <th className="px-3.5 py-2.5 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--divider-subtle)]">
+                {displayedOrders.map((order) => {
+                  const orderShoes = shoesByOrderId.get(order.id) ?? [];
+                  const stBadge = getStatusToneAndLabel(order.status);
+                  const payBadge = getStatusToneAndLabel(order.paymentStatus);
+                  const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
+                  const isPartner = order.entityType === 'PARTNER';
+                  return (
+                    <tr key={order.id} className="hover:bg-[var(--surface-secondary)]/50">
+                      <td className="px-3.5 py-2.5 align-top">
+                        <div className="font-mono-num font-extrabold text-[var(--text-primary)]">{order.orderNumber}</div>
+                        <div className="text-[11px] text-[var(--text-muted)]">{formatDate(order.createdAt)}</div>
+                        <div className="text-[10px] text-[var(--text-muted)]">Est: {formatDate(order.deadlineMillis)}</div>
+                      </td>
+                      <td className="px-3.5 py-2.5 align-top">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {isPartner ? order.partnerName || order.customerName : order.customerName}
+                          </span>
+                          <StatusBadge label={isPartner ? 'Mitra' : 'Retail'} tone={isPartner ? 'gold' : 'neutral'} />
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">
+                          {isPartner && order.partnerOrderNumber
+                            ? `PO: ${order.partnerOrderNumber}`
+                            : order.customerPhone || '-'}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-2.5 align-top">
+                        <div className="font-semibold">{order.totalShoes} pasang</div>
+                        <div className="line-clamp-2 max-w-[220px] text-[11px] text-[var(--text-secondary)]">
+                          {orderShoes.map((s) => `${s.brand} (${s.serviceName})`).join(', ') || '-'}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-2.5 align-top">
+                        <div className="flex flex-col items-start gap-1">
+                          <StatusBadge
+                            label={order.status === 'COMPLETED' ? 'Siap Diambil' : stBadge.label}
+                            tone={stBadge.tone}
+                          />
+                          <StatusBadge label={payBadge.label} tone={payBadge.tone} />
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right align-top">
+                        <div className="font-mono-num font-extrabold">{formatRupiah(order.totalBillRp)}</div>
+                        <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                          Masuk: {formatRupiah(order.amountPaidRp)}
+                        </div>
+                        {remaining > 0 && (
+                          <div className="font-mono-num text-[10px] font-bold text-[var(--error)]">
+                            Sisa: {formatRupiah(remaining)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right align-top">
+                        <div className="inline-flex flex-wrap justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setDetailOrder(order)}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-semibold hover:bg-[var(--surface-secondary)]"
+                            title="Detail Pasang & Foto"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Detail
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const receiptText = buildPlainTextReceipt(
+                                order,
+                                orderShoes,
+                                state.printerSettings,
+                                activeMember?.displayName ?? 'Kasir'
+                              );
+                              const res = await printDirectToThermal(receiptText, state.printerSettings, {
+                                title: `Nota ${order.orderNumber}`,
+                                allowBrowserFallback: true,
+                              });
+                              showToast(res.message, res.ok ? 'success' : 'error');
+                            }}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+                            title="Print Thermal"
+                          >
+                            <Printer className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openReceiptModal(order)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                            title="Kwitansi & WA"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPaymentModalOrder(order);
+                              setPaymentAmountVal(remaining > 0 ? remaining : 0);
+                              setPaymentMethodInput(order.paymentMethod || 'QRIS');
+                              setPaymentNotesInput('');
+                              setReverseTxId(null);
+                              setReverseReason('');
+                            }}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                            title={remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
+                          >
+                            <CreditCard className="h-3.5 w-3.5" />
+                          </button>
+                          {!order.archived && (
+                            <button
+                              type="button"
+                              onClick={() => openEditOrderModal(order)}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                              title="Edit Order"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(order)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--error)]/30 text-[var(--error)] hover:bg-[var(--error-bg)]"
+                            title="Hapus Order"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {paginationBar}
+        </div>
+      );
+    }
+
+    const urgencyRank: Record<string, number> = {
+      OVERDUE: 4,
+      CRITICAL: 3,
+      WARNING: 2,
+      ON_HOLD: 1,
+      NORMAL: 0,
+    };
+    const defaultUsageItemId = state.inventoryItems.find((i) => i.active)?.id ?? '';
+
+    return (
+      <div className="space-y-3">
+        {displayedOrders.map((order) => {
+          const orderShoes = shoesByOrderId.get(order.id) ?? [];
+          const photos = photosByOrderId.get(order.id) ?? [];
+          const stBadge = getStatusToneAndLabel(order.status);
+          const payBadge = getStatusToneAndLabel(order.paymentStatus);
+          const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
+          const isPartner = order.entityType === 'PARTNER';
+          const worstShoeUrgency = orderShoes.reduce<'NORMAL' | 'WARNING' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD'>(
+            (acc, s) => {
+              if (s.status === 'COMPLETED') return acc;
+              const info = formatLiveCountdown(
+                s.deadlineMillis,
+                nowTick,
+                s.queueStatus,
+                state.settings.deadlineWarningHours,
+                state.settings.deadlineCriticalHours,
+                false,
+                state.settings.slaIncludeHoldTime
+              );
+              return urgencyRank[info.urgency] > urgencyRank[acc] ? info.urgency : acc;
+            },
+            'NORMAL'
+          );
+          const allCompleted =
+            order.status === 'COMPLETED' || (orderShoes.length > 0 && orderShoes.every((s) => s.status === 'COMPLETED'));
+          const orderTheme = getDeadlineCardTheme(worstShoeUrgency, allCompleted);
+
+          return (
+            <ReShoesCard
+              key={order.id}
+              className={`relative space-y-3 overflow-hidden border-2 pl-4 sm:pl-5 ${orderTheme.cardClass}`}
+            >
+              <div className={`absolute inset-y-0 left-0 w-1.5 ${orderTheme.accentBarClass}`} />
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono-num text-sm sm:text-base font-extrabold">{order.orderNumber}</span>
+                    <StatusBadge
+                      label={ORDER_ENTITY_TYPE_LABELS[order.entityType ?? 'CUSTOMER']}
+                      tone={isPartner ? 'gold' : 'neutral'}
+                    />
+                    <StatusBadge label={stBadge.label} tone={stBadge.tone} />
+                    <StatusBadge label={payBadge.label} tone={payBadge.tone} />
+                    <StatusBadge label={ORDER_SOURCE_LABELS[order.orderSource]} tone="neutral" />
+                  </div>
+                  <div className="mt-1 truncate text-xs font-bold text-[var(--text-primary)]">
+                    {isPartner ? (
+                      <>
+                        Mitra: {order.partnerName || order.customerName}
+                        {order.partnerOrderNumber ? ` • Ref PO: ${order.partnerOrderNumber}` : ''}
+                      </>
+                    ) : (
+                      <>
+                        {order.customerName} {order.customerPhone ? `• ${order.customerPhone}` : ''}
+                      </>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Masuk: {formatDateTime(order.createdAt)} • Est. Jadi: {formatDate(order.deadlineMillis)}
+                  </div>
+                </div>
+
+                <div className="flex items-baseline justify-between gap-2 border-t border-[var(--divider-subtle)] pt-1.5 sm:block sm:border-0 sm:pt-0 sm:text-right">
+                  <div className="font-mono-num text-sm sm:text-base font-extrabold">{formatRupiah(order.totalBillRp)}</div>
+                  <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                    DP: {formatRupiah(order.downPaymentRp)} • Masuk: {formatRupiah(order.amountPaidRp)}
+                    {remaining > 0 && (
+                      <span className="ml-1 font-bold text-[var(--error)]">
+                        (Sisa {formatRupiah(remaining)})
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Shoes List */}
+              <div className="space-y-1.5 rounded-xl bg-[var(--surface-secondary)] p-2 sm:p-2.5">
+                {orderShoes.map((shoe) => {
+                  const sBadge = getStatusToneAndLabel(shoe.status);
+                  const shoeUsageCount = activeUsageCountByShoeId.get(shoe.id) ?? 0;
+                  const shoeDeadline = formatLiveCountdown(
+                    shoe.deadlineMillis,
+                    nowTick,
+                    shoe.queueStatus,
+                    state.settings.deadlineWarningHours,
+                    state.settings.deadlineCriticalHours,
+                    shoe.status === 'COMPLETED',
+                    state.settings.slaIncludeHoldTime
+                  );
+                  const shoeCardTheme = getDeadlineCardTheme(
+                    shoeDeadline.urgency,
+                    shoe.status === 'COMPLETED'
+                  );
+
+                  return (
+                    <div
+                      key={shoe.id}
+                      className={`flex flex-col gap-2 rounded-xl border px-2.5 py-2 text-xs sm:flex-row sm:items-center sm:justify-between ${
+                        shoeDeadline.urgency === 'OVERDUE' ||
+                        shoeDeadline.urgency === 'CRITICAL' ||
+                        shoeDeadline.urgency === 'WARNING' ||
+                        shoeDeadline.urgency === 'ON_HOLD'
+                          ? shoeCardTheme.cardClass
+                          : 'border-[var(--border-default)] bg-[var(--surface-primary)]'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {shoe.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
+                          <span className="font-mono-num font-extrabold">{shoe.shoeCode}</span>
+                          <StatusBadge label={sBadge.label} tone={sBadge.tone} />
+                          <TransitionFlagDot active={Boolean(shoe.stageTransitionFlag)} />
+                          <LiveDeadlineBadge
+                            deadlineMillis={shoe.deadlineMillis}
+                            queueStatus={shoe.queueStatus}
+                            warningHours={state.settings.deadlineWarningHours}
+                            criticalHours={state.settings.deadlineCriticalHours}
+                            isCompleted={shoe.status === 'COMPLETED'}
+                            slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
+                            nowMillis={nowTick}
+                          />
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            Tahap {shoe.currentStageIndex}/{shoe.totalStages}
+                          </span>
+                        </div>
+                        <div className="font-semibold">
+                          {shoe.brand} {shoe.model} • {shoe.serviceName}
+                        </div>
+                        {shoe.serviceLines && shoe.serviceLines.length > 1 && (
+                          <div className="flex flex-wrap gap-1 text-[10px] text-[var(--text-secondary)]">
+                            {shoe.serviceLines.map((line, lineI) => (
+                              <span
+                                key={line.id ?? lineI}
+                                className="rounded-md bg-[var(--surface-secondary)] px-1.5 py-0.5 font-medium"
+                              >
+                                {lineI + 1}. {line.catalogDisplayName} ({formatRupiah(line.posPriceRp)})
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {FINANCIAL_CATEGORY_LABELS[shoe.financialCategory].shortLabel} • Harga:{' '}
+                          <span className="font-mono-num font-bold text-[var(--text-primary)]">
+                            {formatRupiah(shoe.posPriceRp)}
+                          </span>{' '}
+                          • HPP:{' '}
+                          <span className="font-mono-num">{formatRupiah(shoe.directMaterialCostRp)}</span>
+                          {shoeUsageCount > 0 && (
+                            <span className="ml-2 text-[var(--info)]">• {shoeUsageCount} bahan aktif</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap shrink-0 items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUsageTargetShoe(shoe);
+                            setUsageItemId(defaultUsageItemId);
+                            setUsageQty(1);
+                            setUsageStatus('CONSUMED');
+                            setUsageNotes('');
+                          }}
+                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                          title="Pemakaian Bahan per Pasang"
+                        >
+                          <Package className="h-3.5 w-3.5 text-[var(--info)]" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeadlineTargetShoe(shoe);
+                            setDeadlineDateVal(formatDateInput(shoe.deadlineMillis));
+                            setDeadlineDaysVal(diffDaysFromNow(shoe.deadlineMillis));
+                            setDeadlineReason('');
+                          }}
+                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                          title="Edit Deadline Pasang Ini"
+                        >
+                          <Clock className="h-3.5 w-3.5 text-[var(--warning)]" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQrShoe(shoe)}
+                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                          title="QR Tag Sepatu"
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                        </button>
+                        {!shoe.archived && (
+                          <button
+                            type="button"
+                            onClick={() => openStageEditorModal(shoe)}
+                            className="inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-bold hover:bg-[var(--surface-secondary)]"
+                            title="Ubah, Tambah, atau Hapus Tahapan Sepatu"
+                          >
+                            <Layers className="h-3.5 w-3.5 text-[var(--primary)]" />
+                            <span>Tahap</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditShoeTarget(shoe);
+                            setEditShoePrice(shoe.posPriceRp);
+                            setEditShoeCost(shoe.directMaterialCostRp);
+                          }}
+                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                          title="Edit Harga & HPP Bahan"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Order Photos Strip */}
+              {photos.length > 0 && (
+                <div className="grid grid-cols-3 gap-2 sm:grid-cols-6 lg:grid-cols-8">
+                  {photos.map((ph) => (
+                    <button
+                      key={ph.id}
+                      type="button"
+                      onClick={() =>
+                        setLightbox({
+                          url: ph.imageDataUrl,
+                          caption: `${order.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.caption ? ` — ${ph.caption}` : ''}`,
+                        })
+                      }
+                      className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
+                    >
+                      <img
+                        src={ph.imageDataUrl}
+                        alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi Order'}
+                        loading="lazy"
+                        decoding="async"
+                        className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                      />
+                      <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                        {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Order Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <select
+                    value={orderPhotoDocType}
+                    onChange={(e) => setOrderPhotoDocType(e.target.value as OrderPhotoDocType)}
+                    aria-label="Kategori Foto Order"
+                    className="min-h-[36px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 text-[11px] font-semibold outline-none"
+                  >
+                    <option value="INITIAL_CONDITION">Foto Awal</option>
+                    <option value="DAMAGE_DETAIL">Foto Kerusakan</option>
+                    <option value="PROCESS">Foto Proses</option>
+                    <option value="FINAL_RESULT">Foto Hasil</option>
+                  </select>
+                  <label
+                    className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)] ${
+                      uploadingOrderPhotoId === order.id ? 'pointer-events-none opacity-60' : ''
+                    }`}
+                  >
+                    {uploadingOrderPhotoId === order.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Camera className="h-3.5 w-3.5" />
+                    )}
+                    <span>{uploadingOrderPhotoId === order.id ? 'Mengunggah...' : 'Unggah Foto'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={uploadingOrderPhotoId === order.id}
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          await handleExistingOrderPhotoUpload(order.id, file, orderPhotoDocType);
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const receiptText = buildPlainTextReceipt(
+                        order,
+                        orderShoes,
+                        state.printerSettings,
+                        activeMember?.displayName ?? 'Kasir'
+                      );
+                      const res = await printDirectToThermal(receiptText, state.printerSettings, {
+                        title: `Nota ${order.orderNumber}`,
+                        allowBrowserFallback: true,
+                      });
+                      showToast(res.message, res.ok ? 'success' : 'error');
+                    }}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-2.5 py-1.5 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+                    title="Konek & cetak langsung ke printer thermal"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    Print Thermal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openReceiptModal(order)}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    Kwitansi & WA
+                  </button>
+                  {!order.archived && (
+                    <button
+                      type="button"
+                      onClick={() => openEditOrderModal(order)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                    >
+                      <Edit3 className="h-3.5 w-3.5 text-[var(--primary)]" />
+                      Edit Order
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaymentModalOrder(order);
+                      setPaymentAmountVal(remaining > 0 ? remaining : 0);
+                      setPaymentMethodInput(order.paymentMethod || 'QRIS');
+                      setPaymentNotesInput('');
+                      setReverseTxId(null);
+                      setReverseReason('');
+                    }}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-bold ${
+                      remaining > 0
+                        ? 'bg-[#167942] text-white'
+                        : 'border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <CreditCard className="h-3.5 w-3.5" />
+                    {remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(order)}
+                  className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--error)]/30 px-2.5 py-1.5 text-xs font-semibold text-[var(--error)] hover:bg-[var(--error-bg)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Hapus
+                </button>
+              </div>
+            </ReShoesCard>
+          );
+        })}
+        {paginationBar}
+      </div>
+    );
+  }, [
+    activeMember?.displayName,
+    activeUsageCountByShoeId,
+    displayedOrders,
+    handleExistingOrderPhotoUpload,
+    nowTick,
+    openEditOrderModal,
+    openReceiptModal,
+    openStageEditorModal,
+    orderPhotoDocType,
+    orderViewMode,
+    photosByOrderId,
+    shoesByOrderId,
+    showToast,
+    state.inventoryItems,
+    state.printerSettings,
+    state.settings.deadlineCriticalHours,
+    state.settings.deadlineWarningHours,
+    state.settings.slaIncludeHoldTime,
+    submitStage,
+    uploadingOrderPhotoId,
+    visibleOrders.length,
+  ]);
+
+  if (!isManager) {
+    return (
+      <EmptyStateCard
+        icon={<ShoppingBag className="h-6 w-6" />}
+        title="Akses Khusus Admin / Owner"
+        subtitle="Pembuatan order POS dan manajemen tagihan dikelola oleh Admin atau Owner."
+      />
+    );
+  }
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
@@ -957,7 +1614,10 @@ export const OrdersScreen: React.FC = () => {
           <input
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setVisibleOrderLimit(30);
+            }}
             placeholder="Cari no. order, mitra, PO mitra, nama, HP..."
             className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] py-2 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
           />
@@ -971,7 +1631,10 @@ export const OrdersScreen: React.FC = () => {
                 { value: 'PARTNER' as const, label: 'Mitra B2B' },
               ]}
               selected={entityFilter}
-              onSelect={setEntityFilter}
+              onSelect={(val) => {
+                setEntityFilter(val);
+                setVisibleOrderLimit(30);
+              }}
             />
             <FilterChipRow
               options={[
@@ -981,7 +1644,10 @@ export const OrdersScreen: React.FC = () => {
                 { value: 'COMPLETED' as const, label: 'Siap Diambil' },
               ]}
               selected={statusFilter}
-              onSelect={setStatusFilter}
+              onSelect={(val) => {
+                setStatusFilter(val);
+                setVisibleOrderLimit(30);
+              }}
             />
           </div>
 
@@ -1014,543 +1680,7 @@ export const OrdersScreen: React.FC = () => {
         </div>
       </div>
 
-      {visibleOrders.length === 0 ? (
-        <EmptyStateCard
-          icon={<ShoppingBag className="h-6 w-6" />}
-          title="Belum Ada Order Aktif"
-          subtitle="Klik Order Baru POS untuk mencatat sepatu masuk Customer Retail maupun Mitra B2B."
-          action={
-            <button
-              type="button"
-              onClick={() => {
-                if (submitStage === 'SUCCESS') resetCreateForm();
-                setCreateOpen(true);
-              }}
-              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
-            >
-              <Plus className="h-4 w-4" />
-              Buat Order Pertama
-            </button>
-          }
-        />
-      ) : orderViewMode === 'table' ? (
-        <div className="overflow-x-auto rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
-          <table className="w-full min-w-[780px] border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-[var(--border-default)] bg-[var(--surface-secondary)] text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                <th className="px-3.5 py-2.5">Order & Tanggal</th>
-                <th className="px-3.5 py-2.5">Pelanggan / Mitra</th>
-                <th className="px-3.5 py-2.5">Sepatu & Layanan</th>
-                <th className="px-3.5 py-2.5">Status</th>
-                <th className="px-3.5 py-2.5 text-right">Tagihan & Bayar</th>
-                <th className="px-3.5 py-2.5 text-right">Aksi</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--divider-subtle)]">
-              {visibleOrders.map((order) => {
-                const orderShoes = shoesByOrderId.get(order.id) ?? [];
-                const stBadge = getStatusToneAndLabel(order.status);
-                const payBadge = getStatusToneAndLabel(order.paymentStatus);
-                const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
-                const isPartner = order.entityType === 'PARTNER';
-                return (
-                  <tr key={order.id} className="hover:bg-[var(--surface-secondary)]/50">
-                    <td className="px-3.5 py-2.5 align-top">
-                      <div className="font-mono-num font-extrabold text-[var(--text-primary)]">{order.orderNumber}</div>
-                      <div className="text-[11px] text-[var(--text-muted)]">{formatDate(order.createdAt)}</div>
-                      <div className="text-[10px] text-[var(--text-muted)]">Est: {formatDate(order.deadlineMillis)}</div>
-                    </td>
-                    <td className="px-3.5 py-2.5 align-top">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="font-semibold text-[var(--text-primary)]">
-                          {isPartner ? order.partnerName || order.customerName : order.customerName}
-                        </span>
-                        <StatusBadge
-                          label={isPartner ? 'Mitra' : 'Retail'}
-                          tone={isPartner ? 'gold' : 'neutral'}
-                        />
-                      </div>
-                      <div className="text-[11px] text-[var(--text-secondary)]">
-                        {isPartner && order.partnerOrderNumber
-                          ? `PO: ${order.partnerOrderNumber}`
-                          : order.customerPhone || '-'}
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-2.5 align-top">
-                      <div className="font-semibold">{order.totalShoes} pasang</div>
-                      <div className="line-clamp-2 max-w-[220px] text-[11px] text-[var(--text-secondary)]">
-                        {orderShoes.map((s) => `${s.brand} (${s.serviceName})`).join(', ') || '-'}
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-2.5 align-top">
-                      <div className="flex flex-col items-start gap-1">
-                        <StatusBadge
-                          label={order.status === 'COMPLETED' ? 'Siap Diambil' : stBadge.label}
-                          tone={stBadge.tone}
-                        />
-                        <StatusBadge label={payBadge.label} tone={payBadge.tone} />
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-2.5 text-right align-top">
-                      <div className="font-mono-num font-extrabold">{formatRupiah(order.totalBillRp)}</div>
-                      <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                        Masuk: {formatRupiah(order.amountPaidRp)}
-                      </div>
-                      {remaining > 0 && (
-                        <div className="font-mono-num text-[10px] font-bold text-[var(--error)]">
-                          Sisa: {formatRupiah(remaining)}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-3.5 py-2.5 text-right align-top">
-                      <div className="inline-flex flex-wrap justify-end gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setDetailOrder(order)}
-                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-semibold hover:bg-[var(--surface-secondary)]"
-                          title="Detail Pasang & Foto"
-                        >
-                          <Eye className="h-3.5 w-3.5" />
-                          Detail
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const receiptText = buildPlainTextReceipt(
-                              order,
-                              orderShoes,
-                              state.printerSettings,
-                              activeMember?.displayName ?? 'Kasir'
-                            );
-                            const res = await printDirectToThermal(receiptText, state.printerSettings, {
-                              title: `Nota ${order.orderNumber}`,
-                              allowBrowserFallback: true,
-                            });
-                            showToast(res.message, res.ok ? 'success' : 'error');
-                          }}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--primary)] text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
-                          title="Print Thermal"
-                        >
-                          <Printer className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openReceiptModal(order)}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                          title="Kwitansi & WA"
-                        >
-                          <MessageCircle className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPaymentModalOrder(order);
-                            setPaymentAmountVal(remaining > 0 ? remaining : 0);
-                            setPaymentMethodInput(order.paymentMethod || 'QRIS');
-                            setPaymentNotesInput('');
-                            setReverseTxId(null);
-                            setReverseReason('');
-                          }}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                          title={remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
-                        >
-                          <CreditCard className="h-3.5 w-3.5" />
-                        </button>
-                        {!order.archived && (
-                          <button
-                            type="button"
-                            onClick={() => openEditOrderModal(order)}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                            title="Edit Order"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(order)}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--error)]/30 text-[var(--error)] hover:bg-[var(--error-bg)]"
-                          title="Hapus Order"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {visibleOrders.map((order) => {
-            const orderShoes = shoesByOrderId.get(order.id) ?? [];
-            const photos = photosByOrderId.get(order.id) ?? [];
-            const stBadge = getStatusToneAndLabel(order.status);
-            const payBadge = getStatusToneAndLabel(order.paymentStatus);
-            const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
-            const isPartner = order.entityType === 'PARTNER';
-            const urgencyRank: Record<string, number> = {
-              OVERDUE: 4,
-              CRITICAL: 3,
-              WARNING: 2,
-              ON_HOLD: 1,
-              NORMAL: 0,
-            };
-            const worstShoeUrgency = orderShoes.reduce<'NORMAL' | 'WARNING' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD'>(
-              (acc, s) => {
-                if (s.status === 'COMPLETED') return acc;
-                const info = formatLiveCountdown(
-                  s.deadlineMillis,
-                  nowTick,
-                  s.queueStatus,
-                  state.settings.deadlineWarningHours,
-                  state.settings.deadlineCriticalHours,
-                  false,
-                  state.settings.slaIncludeHoldTime
-                );
-                return urgencyRank[info.urgency] > urgencyRank[acc] ? info.urgency : acc;
-              },
-              'NORMAL'
-            );
-            const allCompleted = order.status === 'COMPLETED' || (orderShoes.length > 0 && orderShoes.every((s) => s.status === 'COMPLETED'));
-            const orderTheme = getDeadlineCardTheme(worstShoeUrgency, allCompleted);
-
-            return (
-              <ReShoesCard
-                key={order.id}
-                className={`relative space-y-3 overflow-hidden border-2 pl-4 sm:pl-5 ${orderTheme.cardClass}`}
-              >
-                <div className={`absolute inset-y-0 left-0 w-1.5 ${orderTheme.accentBarClass}`} />
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono-num text-sm sm:text-base font-extrabold">{order.orderNumber}</span>
-                      <StatusBadge
-                        label={ORDER_ENTITY_TYPE_LABELS[order.entityType ?? 'CUSTOMER']}
-                        tone={isPartner ? 'gold' : 'neutral'}
-                      />
-                      <StatusBadge label={stBadge.label} tone={stBadge.tone} />
-                      <StatusBadge label={payBadge.label} tone={payBadge.tone} />
-                      <StatusBadge label={ORDER_SOURCE_LABELS[order.orderSource]} tone="neutral" />
-                    </div>
-                    <div className="mt-1 truncate text-xs font-bold text-[var(--text-primary)]">
-                      {isPartner ? (
-                        <>
-                          Mitra: {order.partnerName || order.customerName}
-                          {order.partnerOrderNumber ? ` • Ref PO: ${order.partnerOrderNumber}` : ''}
-                        </>
-                      ) : (
-                        <>
-                          {order.customerName} {order.customerPhone ? `• ${order.customerPhone}` : ''}
-                        </>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      Masuk: {formatDateTime(order.createdAt)} • Est. Jadi: {formatDate(order.deadlineMillis)}
-                    </div>
-                  </div>
-
-                  <div className="flex items-baseline justify-between gap-2 border-t border-[var(--divider-subtle)] pt-1.5 sm:block sm:border-0 sm:pt-0 sm:text-right">
-                    <div className="font-mono-num text-sm sm:text-base font-extrabold">{formatRupiah(order.totalBillRp)}</div>
-                    <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                      DP: {formatRupiah(order.downPaymentRp)} • Masuk: {formatRupiah(order.amountPaidRp)}
-                      {remaining > 0 && (
-                        <span className="ml-1 font-bold text-[var(--error)]">
-                          (Sisa {formatRupiah(remaining)})
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Shoes List */}
-                <div className="space-y-1.5 rounded-xl bg-[var(--surface-secondary)] p-2 sm:p-2.5">
-                  {orderShoes.map((shoe) => {
-                    const sBadge = getStatusToneAndLabel(shoe.status);
-                    const shoeUsageCount = state.pairInventoryUsage.filter(
-                      (u) => u.shoeId === shoe.id && u.status !== 'RETURNED' && u.status !== 'REVERSED'
-                    ).length;
-                    const shoeDeadline = formatLiveCountdown(
-                      shoe.deadlineMillis,
-                      nowTick,
-                      shoe.queueStatus,
-                      state.settings.deadlineWarningHours,
-                      state.settings.deadlineCriticalHours,
-                      shoe.status === 'COMPLETED',
-                      state.settings.slaIncludeHoldTime
-                    );
-                    const shoeCardTheme = getDeadlineCardTheme(
-                      shoeDeadline.urgency,
-                      shoe.status === 'COMPLETED'
-                    );
-
-                    return (
-                      <div
-                        key={shoe.id}
-                        className={`flex flex-col gap-2 rounded-xl border px-2.5 py-2 text-xs sm:flex-row sm:items-center sm:justify-between ${
-                          shoeDeadline.urgency === 'OVERDUE' ||
-                          shoeDeadline.urgency === 'CRITICAL' ||
-                          shoeDeadline.urgency === 'WARNING' ||
-                          shoeDeadline.urgency === 'ON_HOLD'
-                            ? shoeCardTheme.cardClass
-                            : 'border-[var(--border-default)] bg-[var(--surface-primary)]'
-                        }`}
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1">
-                            {shoe.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
-                            <span className="font-mono-num font-extrabold">{shoe.shoeCode}</span>
-                            <StatusBadge label={sBadge.label} tone={sBadge.tone} />
-                            <TransitionFlagDot active={Boolean(shoe.stageTransitionFlag)} />
-                            <LiveDeadlineBadge
-                              deadlineMillis={shoe.deadlineMillis}
-                              queueStatus={shoe.queueStatus}
-                              warningHours={state.settings.deadlineWarningHours}
-                              criticalHours={state.settings.deadlineCriticalHours}
-                              isCompleted={shoe.status === 'COMPLETED'}
-                              slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
-                            />
-                            <span className="text-[11px] text-[var(--text-muted)]">
-                              Tahap {shoe.currentStageIndex}/{shoe.totalStages}
-                            </span>
-                          </div>
-                          <div className="font-semibold">
-                            {shoe.brand} {shoe.model} • {shoe.serviceName}
-                          </div>
-                          {shoe.serviceLines && shoe.serviceLines.length > 1 && (
-                            <div className="flex flex-wrap gap-1 text-[10px] text-[var(--text-secondary)]">
-                              {shoe.serviceLines.map((line, lineI) => (
-                                <span
-                                  key={line.id ?? lineI}
-                                  className="rounded-md bg-[var(--surface-secondary)] px-1.5 py-0.5 font-medium"
-                                >
-                                  {lineI + 1}. {line.catalogDisplayName} ({formatRupiah(line.posPriceRp)})
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                          <div className="text-[11px] text-[var(--text-muted)]">
-                            {FINANCIAL_CATEGORY_LABELS[shoe.financialCategory].shortLabel} • Harga:{' '}
-                            <span className="font-mono-num font-bold text-[var(--text-primary)]">
-                              {formatRupiah(shoe.posPriceRp)}
-                            </span>{' '}
-                            • HPP:{' '}
-                            <span className="font-mono-num">{formatRupiah(shoe.directMaterialCostRp)}</span>
-                            {shoeUsageCount > 0 && (
-                              <span className="ml-2 text-[var(--info)]">• {shoeUsageCount} bahan aktif</span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex flex-wrap shrink-0 items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setUsageTargetShoe(shoe);
-                              setUsageItemId(state.inventoryItems.find((i) => i.active)?.id ?? '');
-                              setUsageQty(1);
-                              setUsageStatus('CONSUMED');
-                              setUsageNotes('');
-                            }}
-                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                            title="Pemakaian Bahan per Pasang"
-                          >
-                            <Package className="h-3.5 w-3.5 text-[var(--info)]" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeadlineTargetShoe(shoe);
-                              setDeadlineDateVal(formatDateInput(shoe.deadlineMillis));
-                              setDeadlineDaysVal(diffDaysFromNow(shoe.deadlineMillis));
-                              setDeadlineReason('');
-                            }}
-                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                            title="Edit Deadline Pasang Ini"
-                          >
-                            <Clock className="h-3.5 w-3.5 text-[var(--warning)]" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setQrShoe(shoe)}
-                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                            title="QR Tag Sepatu"
-                          >
-                            <QrCode className="h-3.5 w-3.5" />
-                          </button>
-                          {!shoe.archived && (
-                            <button
-                              type="button"
-                              onClick={() => openStageEditorModal(shoe)}
-                              className="inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-default)] px-2 text-[11px] font-bold hover:bg-[var(--surface-secondary)]"
-                              title="Ubah, Tambah, atau Hapus Tahapan Sepatu"
-                            >
-                              <Layers className="h-3.5 w-3.5 text-[var(--primary)]" />
-                              <span>Tahap</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditShoeTarget(shoe);
-                              setEditShoePrice(shoe.posPriceRp);
-                              setEditShoeCost(shoe.directMaterialCostRp);
-                            }}
-                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                            title="Edit Harga & HPP Bahan"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Order Photos Strip */}
-                {photos.length > 0 && (
-                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6 lg:grid-cols-8">
-                    {photos.map((ph) => (
-                      <button
-                        key={ph.id}
-                        type="button"
-                        onClick={() =>
-                          setLightbox({
-                            url: ph.imageDataUrl,
-                            caption: `${order.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.caption ? ` — ${ph.caption}` : ''}`,
-                          })
-                        }
-                        className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
-                      >
-                        <img
-                          src={ph.imageDataUrl}
-                          alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi Order'}
-                          loading="lazy"
-                          className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
-                        />
-                        <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
-                          {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* Order Action Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <select
-                      value={orderPhotoDocType}
-                      onChange={(e) => setOrderPhotoDocType(e.target.value as OrderPhotoDocType)}
-                      aria-label="Kategori Foto Order"
-                      className="min-h-[36px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 text-[11px] font-semibold outline-none"
-                    >
-                      <option value="INITIAL_CONDITION">Foto Awal</option>
-                      <option value="DAMAGE_DETAIL">Foto Kerusakan</option>
-                      <option value="PROCESS">Foto Proses</option>
-                      <option value="FINAL_RESULT">Foto Hasil</option>
-                    </select>
-                    <label
-                      className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)] ${
-                        uploadingOrderPhotoId === order.id ? 'pointer-events-none opacity-60' : ''
-                      }`}
-                    >
-                      {uploadingOrderPhotoId === order.id ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Camera className="h-3.5 w-3.5" />
-                      )}
-                      <span>{uploadingOrderPhotoId === order.id ? 'Mengunggah...' : 'Unggah Foto'}</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        disabled={uploadingOrderPhotoId === order.id}
-                        className="hidden"
-                        onChange={async (e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            await handleExistingOrderPhotoUpload(order.id, file, orderPhotoDocType);
-                          }
-                          e.target.value = '';
-                        }}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const orderShoes = state.shoes.filter((s) => s.orderId === order.id);
-                        const receiptText = buildPlainTextReceipt(
-                          order,
-                          orderShoes,
-                          state.printerSettings,
-                          activeMember?.displayName ?? 'Kasir'
-                        );
-                        const res = await printDirectToThermal(receiptText, state.printerSettings, {
-                          title: `Nota ${order.orderNumber}`,
-                          allowBrowserFallback: true,
-                        });
-                        showToast(res.message, res.ok ? 'success' : 'error');
-                      }}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-2.5 py-1.5 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
-                      title="Konek & cetak langsung ke printer thermal"
-                    >
-                      <Printer className="h-3.5 w-3.5" />
-                      Print Thermal
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openReceiptModal(order)}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
-                    >
-                      <MessageCircle className="h-3.5 w-3.5" />
-                      Kwitansi & WA
-                    </button>
-                    {!order.archived && (
-                      <button
-                        type="button"
-                        onClick={() => openEditOrderModal(order)}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
-                      >
-                        <Edit3 className="h-3.5 w-3.5 text-[var(--primary)]" />
-                        Edit Order
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPaymentModalOrder(order);
-                        setPaymentAmountVal(remaining > 0 ? remaining : 0);
-                        setPaymentMethodInput(order.paymentMethod || 'QRIS');
-                        setPaymentNotesInput('');
-                        setReverseTxId(null);
-                        setReverseReason('');
-                      }}
-                      className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-bold ${
-                        remaining > 0
-                          ? 'bg-[#167942] text-white'
-                          : 'border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)]'
-                      }`}
-                    >
-                      <CreditCard className="h-3.5 w-3.5" />
-                      {remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget(order)}
-                    className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--error)]/30 px-2.5 py-1.5 text-xs font-semibold text-[var(--error)] hover:bg-[var(--error-bg)]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Hapus
-                  </button>
-                </div>
-              </ReShoesCard>
-            );
-          })}
-        </div>
-      )}
+      {ordersListNode}
 
       {/* Create POS Order Modal */}
       <ModalDialog
@@ -1685,9 +1815,7 @@ export const OrdersScreen: React.FC = () => {
                   }`}
                 >
                   <option value="">-- Pilih Mitra Aktif --</option>
-                  {state.partners
-                    .filter((p) => p.status === 'ACTIVE')
-                    .map((p) => (
+                  {activePartners.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.partnerName} ({p.pricingRules.length} aturan harga)
                       </option>
@@ -1885,9 +2013,7 @@ export const OrdersScreen: React.FC = () => {
                           },
                           state.catalogItems
                         );
-                        const invItem = linkedInvId
-                          ? state.inventoryItems.find((inv) => inv.id === linkedInvId)
-                          : null;
+                        const invItem = linkedInvId ? inventoryById.get(linkedInvId) ?? null : null;
 
                         return (
                           <div
@@ -1918,9 +2044,7 @@ export const OrdersScreen: React.FC = () => {
                                   onChange={(e) => updateShoeServiceCatalog(idx, lineIdx, e.target.value)}
                                   className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs outline-none"
                                 >
-                                  {state.catalogItems
-                                    .filter((c) => c.active)
-                                    .map((item) => {
+                                  {activeCatalogItems.map((item) => {
                                       const price = resolveCatalogPriceForPartner(item, entityType, selectedPartner);
                                       return (
                                         <option key={item.catalogCode} value={item.catalogCode}>
