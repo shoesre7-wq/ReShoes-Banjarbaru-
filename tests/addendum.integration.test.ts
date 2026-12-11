@@ -372,19 +372,23 @@ test('Test D: Database preservation across restart/app update, safety backups, d
       const adminReauth = engine2.authenticateWithPin('acc_admin', '111222');
       assert.equal(adminReauth.member.id, 'acc_admin');
 
-      // Owner-only portable export & restore into fresh database
+      // All authenticated workshop roles can check DB status, export, and restore database backups; unauthenticated actors are blocked
       assert.throws(
-        () => engine2.exportPortableBackup('acc_admin'),
-        (err: unknown) => err instanceof QueueEngineError && err.code === 'FORBIDDEN_OWNER_ONLY'
+        () => engine2.exportPortableBackup(undefined),
+        (err: unknown) => err instanceof QueueEngineError && err.code === 'UNAUTHORIZED'
       );
-      const portable = engine2.exportPortableBackup('acc_owner');
+      const techInfo = engine2.getDatabasePersistenceInfo('acc_tek_01');
+      assert.equal(techInfo.counts.orders, 1);
+      const adminPortable = engine2.exportPortableBackup('acc_admin');
+      assert.equal(adminPortable.snapshot.orders.length, 1);
+      const portable = engine2.exportPortableBackup('acc_tek_01');
       assert.equal(portable.snapshot.orders.length, 1);
       assert.ok(portable.pinRecords.length >= 2);
 
       const engine3 = new ProductionQueueEngine(restoreDbPath);
       try {
         engine3.setupInitialOwnerPin('258012');
-        const restoredSnap = engine3.restorePortableBackup('acc_owner', portable);
+        const restoredSnap = engine3.restorePortableBackup('acc_tek_01', portable);
         assert.equal(restoredSnap.orders.length, 1);
         assert.equal(restoredSnap.orders[0].id, createdOrderId);
         // Restored Admin PIN also works on target DB
@@ -449,40 +453,41 @@ test('Test E: Completed shoe & order status transition immediately excludes shoe
   }
 });
 
-test('Test F: 30-day full-month dummy simulation populates orders, FIFO states, QC, OPEX, payrolls while preserving PINs & overwrite guard', () => {
+test('Test F: Dummy simulation generators are permanently blocked and legacy dummy records are automatically scrubbed while preserving real orders & PINs', () => {
   const engine = new ProductionQueueEngine(':memory:');
   try {
     engine.setupInitialOwnerPin('246810');
-    const sim = engine.loadFullMonthSimulationData('acc_owner', { days: 30 });
-    assert.equal(sim.summary.daysSpan, 30);
-    assert.ok(sim.summary.ordersCount >= 30, 'Simulasi 30 hari minimal menghasilkan 30 order');
-    assert.ok(sim.summary.shoesCount >= 35, 'Simulasi 30 hari minimal menghasilkan 35 pasang sepatu');
-    assert.ok(sim.summary.completedShoesCount >= 25, 'Harus ada banyak sepatu selesai historis');
-    assert.ok(sim.summary.activeQueueCount >= 4, 'Harus ada antrean aktif hari ini/terbaru');
-    assert.ok(sim.summary.earningsCount > 0, 'Harus ada data upah teknisi');
-    assert.ok(sim.summary.opexCount >= 8, 'Harus ada biaya operasional bulanan (OPEX)');
 
-    // Distinct order days across 30 days
-    const distinctDays = new Set(sim.snapshot.orders.map((o) => new Date(o.createdAt).toISOString().slice(0, 10)));
-    assert.ok(distinctDays.size >= 25, `Order harus tersebar di >= 25 hari berbeda (aktual: ${distinctDays.size})`);
-
-    // Includes both Retail & B2B Partner orders, Rework records, Hold item, Payrolls, and Other Financial Entries
-    assert.ok(sim.snapshot.orders.some((o) => o.entityType === 'PARTNER'), 'Harus ada order Mitra B2B');
-    assert.ok(sim.snapshot.shoes.some((s) => s.queueStatus === 'HOLD'), 'Harus ada sepatu berstatus HOLD');
-    assert.ok(sim.snapshot.assignments.some((a) => a.status === 'PENDING_QC'), 'Harus ada tahap PENDING_QC');
-    assert.ok(sim.snapshot.assignments.some((a) => a.status === 'REWORK'), 'Harus ada tahap REWORK aktif');
-    assert.ok(sim.snapshot.assignments.some((a) => a.status === 'READY'), 'Harus ada tahap READY FIFO');
-    assert.ok(sim.snapshot.reworkRecords.length >= 2, 'Harus ada histori rework');
-    assert.ok(sim.snapshot.payrolls.length >= 1, 'Harus ada slip payroll ter-generate');
-    assert.ok(sim.snapshot.otherFinancialEntries.length >= 2, 'Harus ada pendapatan/pajak lainnya');
-
-    // Overwrite protection blocks overwriting existing data without Owner forceOverwrite
+    // Both dummy simulation methods must be permanently disabled
     assert.throws(
-      () => engine.loadFullMonthSimulationData('acc_admin', { forceOverwrite: false }),
+      () => engine.loadFullMonthSimulationData('acc_owner', true),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'EXISTING_DATABASE_PROTECTED' && err.statusCode === 409
+    );
+    assert.throws(
+      () => engine.loadDemoWorkshopData('acc_owner', true),
       (err: unknown) => err instanceof QueueEngineError && err.code === 'EXISTING_DATABASE_PROTECTED' && err.statusCode === 409
     );
 
-    // Owner PIN remains intact after running simulation
+    // Real order is preserved while any dummy simulation order in a restored backup payload is scrubbed
+    const real = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Pelanggan Asli Banjarbaru',
+      customerPhone: '081299887766',
+      deadlineDays: 3,
+      shoes: [makeShoe('REGLUE', 'Nike', 150_000)],
+      billing: makeBilling(150_000),
+    });
+    const fakeBackup = engine.exportPortableBackup('acc_owner');
+    fakeBackup.snapshot.orders.push({
+      ...real.order,
+      id: 'ord_dummy_sim_1',
+      orderNumber: 'ORD-9999',
+      notes: 'Order simulasi harian ke-1',
+    });
+    const restored = engine.restorePortableBackup('acc_owner', fakeBackup);
+    assert.equal(restored.orders.some((o) => o.id === 'ord_dummy_sim_1'), false, 'Order simulasi dummy harus terhapus otomatis');
+    assert.equal(restored.orders.some((o) => o.id === real.order.id), true, 'Order asli harus tetap tersimpan');
+
+    // Owner PIN remains intact
     const ownerReauth = engine.authenticateWithPin('acc_owner', '246810');
     assert.equal(ownerReauth.member.id, 'acc_owner');
   } finally {
@@ -635,5 +640,54 @@ test('Test H: Supabase cloud backup URL validation & full pre-update order/PIN r
   }
 });
 
+test('Test H: Non-Owner roles (ADMIN, QC_INSPECTOR, TECHNICIAN) can log in after long idle container restart when database vault is intact', () => {
+  const engineBeforeIdle = new ProductionQueueEngine(':memory:');
+  const engineAfterIdle = new ProductionQueueEngine(':memory:');
+  try {
+    // 1. Owner registers custom ADMIN and invites a new TECHNICIAN via email
+    engineBeforeIdle.createEmailInvite('acc_owner', {
+      email: 'kasir.banjarbaru@gmail.com',
+      displayName: 'Siti Admin Kasir',
+      role: 'ADMIN',
+      slotCode: 'ADM2',
+      activateImmediately: true,
+    });
+    engineBeforeIdle.createEmailInvite('acc_owner', {
+      email: 'hendra.teknisi@gmail.com',
+      displayName: 'Hendra Teknisi Sol',
+      role: 'TECHNICIAN',
+      slotCode: 'TEK4',
+      activateImmediately: false,
+    });
 
+    const intactVaultSnapshot = engineBeforeIdle.getFullSnapshot();
+    assert.equal(engineBeforeIdle.hasDurableWorkshopData(), true);
 
+    // 2. Simulate server container waking up after long idle period (fresh memory before full restore)
+    // Even if needsCloudRestore is false (e.g. orders already present), syncVerifiedClientDirectory syncs non-Owner accounts & invites
+    engineAfterIdle.markCloudRestoreResolved('acc_owner', 1);
+    assert.equal(engineAfterIdle.getNeedsCloudRestore(), false);
+
+    // Sync client's intact directory during login-google
+    const synced = engineAfterIdle.syncVerifiedClientDirectory({
+      verifiedEmail: 'kasir.banjarbaru@gmail.com',
+      verifiedUid: 'firebase_uid_siti_123',
+      clientMembers: intactVaultSnapshot.members,
+      clientInvites: intactVaultSnapshot.invites,
+    });
+    assert.equal(synced, true);
+
+    // 3. Custom ADMIN logs in immediately
+    const adminLogin = engineAfterIdle.authenticateWithEmail('kasir.banjarbaru@gmail.com', 'firebase_uid_siti_123');
+    assert.equal(adminLogin.member.role, 'ADMIN');
+    assert.equal(adminLogin.member.displayName, 'Siti Admin Kasir');
+
+    // 4. Invited TECHNICIAN logs in and claims pending invite after idle
+    const techLogin = engineAfterIdle.authenticateWithEmail('hendra.teknisi@gmail.com', 'firebase_uid_hendra_456');
+    assert.equal(techLogin.member.role, 'TECHNICIAN');
+    assert.equal(techLogin.member.displayName, 'Hendra Teknisi Sol');
+  } finally {
+    engineBeforeIdle.close();
+    engineAfterIdle.close();
+  }
+});

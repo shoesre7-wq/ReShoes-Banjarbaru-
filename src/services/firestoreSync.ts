@@ -7,6 +7,7 @@ import {
   getDocFromServer,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   QueryConstraint,
@@ -66,6 +67,33 @@ import type {
   WorkPhoto,
   WorkshopInvite,
   WorkshopMember,
+  CashAccount,
+  CashTransaction,
+  FinancialBudget,
+  BudgetRevision,
+  TechScoreWeights,
+  CapacityConfig,
+  ServiceMaterialRecipe,
+  MaterialConsumptionRecord,
+  SopTemplate,
+  SopExecutionRecord,
+  DeliveryJob,
+  LoyaltyConfig,
+  CustomerMembership,
+  LoyaltyTransaction,
+  CustomerFeedback,
+  ReferralRecord,
+  AnomalyAlert,
+  AiShoeAssessment,
+  MarketingResearchJob,
+  MarketingResearchSource,
+  MarketingReport,
+  MarketingInsight,
+  MarketingRecommendation,
+  MarketingCampaignDraft,
+  MarketingExperiment,
+  MarketingAgentSettings,
+  MarketingAgentLog,
 } from '../types/models';
 import { firebaseApp, firebaseAuth } from './gmailAuth';
 
@@ -162,40 +190,130 @@ export function clipOptStr(val: unknown, maxLen: number): string | null {
 }
 
 export function finiteNum(val: unknown, fallback = 0): number {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+    return fallback;
+  }
   const n = typeof val === 'number' ? val : Number(val);
-  return Number.isFinite(n) ? n : fallback;
+  if (!Number.isFinite(n)) return fallback;
+  return Object.is(n, -0) ? 0 : n;
 }
 
 export function optNum(val: unknown): number | null {
-  if (val === null || val === undefined || val === '') return null;
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
   const n = typeof val === 'number' ? val : Number(val);
-  return Number.isFinite(n) ? n : null;
+  if (!Number.isFinite(n)) return null;
+  return Object.is(n, -0) ? 0 : n;
+}
+
+function sanitizeFirestoreValue(value: unknown, insideArray: boolean, seen: WeakSet<object>): unknown {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean' || typeof value === 'string') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 0;
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (typeof value === 'bigint') {
+    const asNum = Number(value);
+    return Number.isSafeInteger(asNum) ? asNum : value.toString();
+  }
+  if (typeof value === 'function' || typeof value === 'symbol') {
+    return insideArray ? null : undefined;
+  }
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.getTime() : null;
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) {
+      return null;
+    }
+    seen.add(value);
+    try {
+      if (value instanceof Set) {
+        const items = Array.from(value.values()).map((item) => sanitizeFirestoreValue(item, true, seen));
+        return insideArray ? { items } : items;
+      }
+      if (value instanceof Map) {
+        const obj: Record<string, unknown> = {};
+        for (const [mk, mv] of value.entries()) {
+          const key = String(mk);
+          if (!key || /^__.*__$/.test(key)) continue;
+          const cleaned = sanitizeFirestoreValue(mv, false, seen);
+          if (cleaned !== undefined) obj[key] = cleaned;
+        }
+        return obj;
+      }
+      if (Array.isArray(value)) {
+        const mapped = value.map((item) => sanitizeFirestoreValue(item, true, seen));
+        // Firestore rejects nested arrays (array directly inside an array)
+        return insideArray ? { items: mapped } : mapped;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (!k || /^__.*__$/.test(k)) continue;
+        if (v !== undefined) {
+          const cleaned = sanitizeFirestoreValue(v, false, seen);
+          if (cleaned !== undefined) {
+            out[k] = cleaned;
+          }
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  return null;
 }
 
 export function stripUndefinedDeep<T>(value: T): T {
-  if (value === undefined) return null as unknown as T;
-  if (value === null || typeof value !== 'object') {
-    if (typeof value === 'number' && !Number.isFinite(value)) {
-      return 0 as unknown as T;
+  const cleaned = sanitizeFirestoreValue(value, false, new WeakSet<object>());
+  return (cleaned === undefined ? null : cleaned) as T;
+}
+
+export const MAX_FIRESTORE_PHOTO_CHARS = 850_000;
+export const PHOTO_SHARD_CHAR_LIMIT = 700_000;
+export const LEDGER_SHARD_CHAR_LIMIT = 650_000;
+export const MAX_FIRESTORE_DOC_BYTES = 950_000;
+export const MAX_BATCH_BYTES = 3_200_000;
+export const MAX_HTTP_RESTORE_CHUNK_BYTES = 8_000_000;
+const MAX_RECEIPT_IMAGE_CHARS = 350_000;
+const PAGE_SIZE = 250;
+const MAX_BATCH_OPS = 250;
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+export function estimateUtf8Bytes(value: unknown): number {
+  const json = JSON.stringify(value) ?? '';
+  if (utf8Encoder) {
+    return utf8Encoder.encode(json).byteLength;
+  }
+  let bytes = 0;
+  for (let i = 0; i < json.length; i++) {
+    const code = json.charCodeAt(i);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code >= 0xd800 && code <= 0xdfff ? 2 : 3;
+  }
+  return bytes;
+}
+
+function scrubOversizedInlineMediaDeep(value: unknown, maxDataUrlChars: number): unknown {
+  if (typeof value === 'string') {
+    if (value.startsWith('data:image/') && value.length > maxDataUrlChars) {
+      return null;
     }
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+    return value.map((item) => scrubOversizedInlineMediaDeep(item, maxDataUrlChars));
   }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (v !== undefined) {
-      out[k] = stripUndefinedDeep(v);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubOversizedInlineMediaDeep(v, maxDataUrlChars);
     }
+    return out;
   }
-  return out as T;
+  return value;
 }
-
-export const MAX_FIRESTORE_PHOTO_CHARS = 850_000;
-const MAX_RECEIPT_IMAGE_CHARS = 350_000;
-const PAGE_SIZE = 500;
-const MAX_BATCH_OPS = 350;
 
 const VALID_SERVICE_CODES = new Set<ServiceCode>(['REGLUE', 'DEEP_CLEAN', 'REPAINT', 'UNYELLOWING', 'SWAP_SOLE']);
 const VALID_ROLES = new Set<AppRole>(['OWNER', 'ADMIN', 'QC_INSPECTOR', 'TECHNICIAN']);
@@ -274,7 +392,27 @@ export type LedgerKind =
   | 'PAYMENT_TX'
   | 'ARCHIVE_BATCH'
   | 'WA_LOG'
-  | 'GOOGLE_SYNC';
+  | 'GOOGLE_SYNC'
+  | 'CASH_TX'
+  | 'BUDGET'
+  | 'BUDGET_REV'
+  | 'MAT_CONSUMPTION'
+  | 'SOP_EXEC'
+  | 'DELIVERY_JOB'
+  | 'LOYALTY_MEMBER'
+  | 'LOYALTY_TX'
+  | 'FEEDBACK'
+  | 'REFERRAL'
+  | 'ANOMALY_ALERT'
+  | 'AI_ASSESSMENT'
+  | 'MKT_JOB'
+  | 'MKT_SOURCE'
+  | 'MKT_REPORT'
+  | 'MKT_INSIGHT'
+  | 'MKT_REC'
+  | 'MKT_CAMPAIGN'
+  | 'MKT_EXPERIMENT'
+  | 'MKT_LOG';
 
 const NON_SENSITIVE_LEDGER_KINDS: LedgerKind[] = [
   'EARNING',
@@ -292,7 +430,43 @@ const NON_SENSITIVE_LEDGER_KINDS: LedgerKind[] = [
   'GOOGLE_SYNC',
 ];
 
+const ADMIN_READABLE_LEDGER_KINDS: LedgerKind[] = [
+  ...NON_SENSITIVE_LEDGER_KINDS,
+  'PAYROLL',
+  'PAYROLL_PAYMENT',
+  'ADJUSTMENT',
+  'OPEX',
+  'OTHER_FIN',
+  'FIN_SNAPSHOT',
+  'PAYMENT_TX',
+  'WA_LOG',
+];
+
+const OWNER_ONLY_BI_LEDGER_KINDS: LedgerKind[] = [
+  'CASH_TX',
+  'BUDGET',
+  'BUDGET_REV',
+  'MAT_CONSUMPTION',
+  'SOP_EXEC',
+  'DELIVERY_JOB',
+  'LOYALTY_MEMBER',
+  'LOYALTY_TX',
+  'FEEDBACK',
+  'REFERRAL',
+  'ANOMALY_ALERT',
+  'AI_ASSESSMENT',
+  'MKT_JOB',
+  'MKT_SOURCE',
+  'MKT_REPORT',
+  'MKT_INSIGHT',
+  'MKT_REC',
+  'MKT_CAMPAIGN',
+  'MKT_EXPERIMENT',
+  'MKT_LOG',
+];
+
 const TECH_ALLOWED_LEDGER_SET = new Set<LedgerKind>(NON_SENSITIVE_LEDGER_KINDS);
+const OWNER_ONLY_LEDGER_SET = new Set<LedgerKind>(OWNER_ONLY_BI_LEDGER_KINDS);
 
 export type ConfigDocKind =
   | 'settings'
@@ -305,7 +479,9 @@ export type ConfigDocKind =
   | 'whatsappTemplates'
   | 'partners'
   | 'invites'
-  | 'ownerPinRecords';
+  | 'ownerPinRecords'
+  | 'biConfig'
+  | 'marketingConfig';
 
 const ALL_CONFIG_KINDS: ConfigDocKind[] = [
   'settings',
@@ -319,6 +495,8 @@ const ALL_CONFIG_KINDS: ConfigDocKind[] = [
   'partners',
   'invites',
   'ownerPinRecords',
+  'biConfig',
+  'marketingConfig',
 ];
 
 const ADMIN_READABLE_CONFIG_KINDS: ConfigDocKind[] = [
@@ -479,7 +657,7 @@ export function buildShoeRecordFields(
   const safeLines = Array.isArray(shoe.serviceLines)
     ? shoe.serviceLines
         .slice(0, 20)
-        .filter((l) => l && typeof l === 'object')
+        .filter((l) => Boolean(l) && typeof l === 'object' && !Array.isArray(l))
         .map((l) => stripUndefinedDeep(l))
     : [];
 
@@ -599,7 +777,7 @@ export function buildPhotoRecordFields(
   if (photo.kind === 'WORK') {
     const wp = photo.item;
     const safeId = toSafeFirestoreId(`wp_${wp.id}`, 'wp');
-    return {
+    const record: Record<string, unknown> = {
       id: safeId,
       workshopId,
       kind: 'WORK',
@@ -615,13 +793,14 @@ export function buildPhotoRecordFields(
       uploadedById: clipReqStr(wp.uploadedById, 128, 'system'),
       uploadedByName: clipReqStr(wp.uploadedByName, 160, 'Teknisi'),
       fileSizeBytes: Math.max(0, finiteNum(wp.fileSizeBytes, dataUrl.length)),
-      recordCreatedAt: finiteNum(wp.createdAt, Date.now()),
+      recordCreatedAt: finiteNum(wp.createdAt, 0),
       createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
     };
+    return estimateUtf8Bytes(record) <= MAX_FIRESTORE_DOC_BYTES ? record : null;
   }
   const op = photo.item;
   const safeId = toSafeFirestoreId(`op_${op.id}`, 'op');
-  return {
+  const record: Record<string, unknown> = {
     id: safeId,
     workshopId,
     kind: 'ORDER',
@@ -637,9 +816,224 @@ export function buildPhotoRecordFields(
     uploadedById: clipReqStr(op.uploadedById, 128, 'system'),
     uploadedByName: clipReqStr(op.uploadedByName, 160, 'Admin'),
     fileSizeBytes: Math.max(0, finiteNum(op.fileSizeBytes, dataUrl.length)),
-    recordCreatedAt: finiteNum(op.createdAt, Date.now()),
+    recordCreatedAt: finiteNum(op.createdAt, 0),
     createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
   };
+  return estimateUtf8Bytes(record) <= MAX_FIRESTORE_DOC_BYTES ? record : null;
+}
+
+/**
+ * Splits any WORK or ORDER photo (even multi-MB high-res photos > 850 KB) into 1..N
+ * valid PhotoRecord documents that each strictly satisfy firestore.rules (<= 850,000 chars, <= 950 KB).
+ * Uses the unused type field (`docType` for WORK, `photoType` for ORDER) to store `SHARD:i:N`.
+ */
+export function buildPhotoRecordShards(
+  photo: { kind: 'WORK'; item: WorkPhoto } | { kind: 'ORDER'; item: OrderPhoto },
+  workshopId: string,
+  creatorUid: string
+): Array<Record<string, unknown>> {
+  const dataUrl = String(photo.item.imageDataUrl ?? '');
+  if (!dataUrl) {
+    return [];
+  }
+
+  if (dataUrl.length <= PHOTO_SHARD_CHAR_LIMIT) {
+    const single = buildPhotoRecordFields(photo, workshopId, creatorUid);
+    if (single) {
+      return [single];
+    }
+  }
+
+  const totalShards = Math.ceil(dataUrl.length / PHOTO_SHARD_CHAR_LIMIT);
+  const safeCreatorUid = toSafeFirestoreId(creatorUid, 'uid');
+  const shards: Array<Record<string, unknown>> = [];
+
+  if (photo.kind === 'WORK') {
+    const wp = photo.item;
+    const baseSafeId = toSafeFirestoreId(`wp_${wp.id}`, 'wp').slice(0, 114);
+    const totalBytes = Math.max(0, finiteNum(wp.fileSizeBytes, dataUrl.length));
+    for (let i = 0; i < totalShards; i++) {
+      const slice = dataUrl.slice(i * PHOTO_SHARD_CHAR_LIMIT, (i + 1) * PHOTO_SHARD_CHAR_LIMIT);
+      const shardId = i === 0 ? baseSafeId : `${baseSafeId}__s${i}`;
+      shards.push({
+        id: shardId,
+        workshopId,
+        kind: 'WORK',
+        assignmentId: clipOptStr(wp.assignmentId, 128),
+        orderId: null,
+        shoeId: clipOptStr(wp.shoeId, 128),
+        shoeCode: clipOptStr(wp.shoeCode, 80),
+        photoType: clipOptStr(wp.photoType, 40),
+        docType: `SHARD:${i}:${totalShards}`,
+        isPrimary: false,
+        imageDataUrl: slice,
+        caption: clipOptStr(wp.caption, 500),
+        uploadedById: clipReqStr(wp.uploadedById, 128, 'system'),
+        uploadedByName: clipReqStr(wp.uploadedByName, 160, 'Teknisi'),
+        fileSizeBytes: i === 0 ? totalBytes : slice.length,
+        recordCreatedAt: finiteNum(wp.createdAt, 0),
+        createdByUid: safeCreatorUid,
+      });
+    }
+    return shards;
+  }
+
+  const op = photo.item;
+  const baseSafeId = toSafeFirestoreId(`op_${op.id}`, 'op').slice(0, 114);
+  const totalBytes = Math.max(0, finiteNum(op.fileSizeBytes, dataUrl.length));
+  for (let i = 0; i < totalShards; i++) {
+    const slice = dataUrl.slice(i * PHOTO_SHARD_CHAR_LIMIT, (i + 1) * PHOTO_SHARD_CHAR_LIMIT);
+    const shardId = i === 0 ? baseSafeId : `${baseSafeId}__s${i}`;
+    shards.push({
+      id: shardId,
+      workshopId,
+      kind: 'ORDER',
+      assignmentId: null,
+      orderId: clipOptStr(op.orderId, 128),
+      shoeId: clipOptStr(op.shoeId, 128),
+      shoeCode: null,
+      photoType: `SHARD:${i}:${totalShards}`,
+      docType: clipOptStr(op.docType, 40),
+      isPrimary: Boolean(op.isPrimary),
+      imageDataUrl: slice,
+      caption: clipOptStr(op.caption, 500),
+      uploadedById: clipReqStr(op.uploadedById, 128, 'system'),
+      uploadedByName: clipReqStr(op.uploadedByName, 160, 'Admin'),
+      fileSizeBytes: i === 0 ? totalBytes : slice.length,
+      recordCreatedAt: finiteNum(op.createdAt, 0),
+      createdByUid: safeCreatorUid,
+    });
+  }
+  return shards;
+}
+
+/**
+ * Reassembles sharded WORK and ORDER photo documents loaded from Firestore back into
+ * complete WorkPhoto[] and OrderPhoto[] objects without any truncation or data loss.
+ */
+export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown>>): {
+  workPhotos: WorkPhoto[];
+  orderPhotos: OrderPhoto[];
+} {
+  const workPhotos: WorkPhoto[] = [];
+  const orderPhotos: OrderPhoto[] = [];
+
+  interface ShardBucket {
+    kind: 'WORK' | 'ORDER';
+    baseId: string;
+    totalShards: number;
+    parts: Map<number, Record<string, unknown>>;
+  }
+
+  const shardBuckets = new Map<string, ShardBucket>();
+
+  const parseShardTag = (val: unknown): { index: number; total: number } | null => {
+    if (typeof val !== 'string' || !val.startsWith('SHARD:')) return null;
+    const parts = val.split(':');
+    if (parts.length !== 3) return null;
+    const index = Number.parseInt(parts[1], 10);
+    const total = Number.parseInt(parts[2], 10);
+    if (!Number.isFinite(index) || !Number.isFinite(total) || index < 0 || total < 1) return null;
+    return { index, total };
+  };
+
+  for (const r of rawPhotoDocs) {
+    const kind = r.kind === 'ORDER' ? 'ORDER' : 'WORK';
+    const rawDocId = String(r.id ?? '');
+    const shardMeta = kind === 'WORK' ? parseShardTag(r.docType) : parseShardTag(r.photoType);
+
+    if (!shardMeta && !/__s\d+$/.test(rawDocId)) {
+      if (kind === 'WORK') {
+        workPhotos.push({
+          id: rawDocId.replace(/^wp_/, ''),
+          assignmentId: String(r.assignmentId ?? ''),
+          shoeId: (r.shoeId as string | null) ?? null,
+          shoeCode: (r.shoeCode as string | null) ?? null,
+          photoType: (r.photoType as WorkPhoto['photoType']) ?? 'PROCESS',
+          imageDataUrl: String(r.imageDataUrl ?? ''),
+          caption: (r.caption as string | null) ?? null,
+          uploadedById: String(r.uploadedById ?? ''),
+          uploadedByName: String(r.uploadedByName ?? ''),
+          fileSizeBytes: finiteNum(r.fileSizeBytes, 0),
+          createdAt: finiteNum(r.recordCreatedAt, Date.now()),
+        });
+      } else {
+        orderPhotos.push({
+          id: rawDocId.replace(/^op_/, ''),
+          orderId: String(r.orderId ?? ''),
+          shoeId: (r.shoeId as string | null) ?? null,
+          docType: (r.docType as OrderPhoto['docType']) ?? 'INITIAL_CONDITION',
+          imageDataUrl: String(r.imageDataUrl ?? ''),
+          isPrimary: Boolean(r.isPrimary),
+          caption: (r.caption as string | null) ?? null,
+          uploadedById: String(r.uploadedById ?? ''),
+          uploadedByName: String(r.uploadedByName ?? ''),
+          fileSizeBytes: finiteNum(r.fileSizeBytes, 0),
+          createdAt: finiteNum(r.recordCreatedAt, Date.now()),
+        });
+      }
+      continue;
+    }
+
+    const baseId = rawDocId.replace(/__s\d+$/, '');
+    const suffixMatch = rawDocId.match(/__s(\d+)$/);
+    const shardIndex = shardMeta ? shardMeta.index : suffixMatch ? Number.parseInt(suffixMatch[1], 10) : 0;
+    const totalShards = shardMeta ? shardMeta.total : shardIndex + 1;
+    const bucketKey = `${kind}:${baseId}`;
+    let bucket = shardBuckets.get(bucketKey);
+    if (!bucket) {
+      bucket = {
+        kind,
+        baseId,
+        totalShards,
+        parts: new Map<number, Record<string, unknown>>(),
+      };
+      shardBuckets.set(bucketKey, bucket);
+    } else if (totalShards > bucket.totalShards) {
+      bucket.totalShards = totalShards;
+    }
+    bucket.parts.set(shardIndex, r);
+  }
+
+  for (const bucket of shardBuckets.values()) {
+    const orderedIndices = Array.from(bucket.parts.keys()).sort((a, b) => a - b);
+    if (orderedIndices.length === 0) continue;
+    const head = bucket.parts.get(0) ?? bucket.parts.get(orderedIndices[0])!;
+    const fullDataUrl = orderedIndices.map((idx) => String(bucket.parts.get(idx)?.imageDataUrl ?? '')).join('');
+    if (!fullDataUrl) continue;
+
+    if (bucket.kind === 'WORK') {
+      workPhotos.push({
+        id: bucket.baseId.replace(/^wp_/, ''),
+        assignmentId: String(head.assignmentId ?? ''),
+        shoeId: (head.shoeId as string | null) ?? null,
+        shoeCode: (head.shoeCode as string | null) ?? null,
+        photoType: (head.photoType as WorkPhoto['photoType']) ?? 'PROCESS',
+        imageDataUrl: fullDataUrl,
+        caption: (head.caption as string | null) ?? null,
+        uploadedById: String(head.uploadedById ?? ''),
+        uploadedByName: String(head.uploadedByName ?? ''),
+        fileSizeBytes: Math.max(finiteNum(head.fileSizeBytes, 0), fullDataUrl.length),
+        createdAt: finiteNum(head.recordCreatedAt, Date.now()),
+      });
+    } else {
+      orderPhotos.push({
+        id: bucket.baseId.replace(/^op_/, ''),
+        orderId: String(head.orderId ?? ''),
+        shoeId: (head.shoeId as string | null) ?? null,
+        docType: (head.docType as OrderPhoto['docType']) ?? 'INITIAL_CONDITION',
+        imageDataUrl: fullDataUrl,
+        isPrimary: Boolean(head.isPrimary),
+        caption: (head.caption as string | null) ?? null,
+        uploadedById: String(head.uploadedById ?? ''),
+        uploadedByName: String(head.uploadedByName ?? ''),
+        fileSizeBytes: Math.max(finiteNum(head.fileSizeBytes, 0), fullDataUrl.length),
+        createdAt: finiteNum(head.recordCreatedAt, Date.now()),
+      });
+    }
+  }
+
+  return { workPhotos, orderPhotos };
 }
 
 export function buildConfigDocFields(
@@ -650,17 +1044,27 @@ export function buildConfigDocFields(
 ): Record<string, unknown> {
   const safeList = (value.itemsList ?? [])
     .slice(0, 250)
-    .filter((entry) => entry && typeof entry === 'object')
-    .map((entry) => stripUndefinedDeep(entry));
-  const safeMap = value.dataMap ? stripUndefinedDeep(value.dataMap) : null;
-  return {
+    .filter((entry) => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry))
+    .map((entry) => scrubOversizedInlineMediaDeep(stripUndefinedDeep(entry), 64_000) as Record<string, unknown>);
+  const rawMap =
+    value.dataMap && typeof value.dataMap === 'object' && !Array.isArray(value.dataMap)
+      ? (scrubOversizedInlineMediaDeep(stripUndefinedDeep(value.dataMap), 64_000) as Record<string, unknown>)
+      : null;
+
+  const docObj: Record<string, unknown> = {
     id: docKind,
     workshopId,
     docKind,
-    dataMap: safeMap,
+    dataMap: rawMap,
     itemsList: safeList,
     createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
   };
+
+  while (safeList.length > 0 && estimateUtf8Bytes(docObj) > MAX_FIRESTORE_DOC_BYTES) {
+    safeList.pop();
+  }
+
+  return docObj;
 }
 
 export function buildLedgerRecordFields(
@@ -674,23 +1078,187 @@ export function buildLedgerRecordFields(
   creatorUid: string
 ): Record<string, unknown> {
   const safeId = toSafeFirestoreId(`${recordKind.toLowerCase()}_${rawId}`, recordKind.toLowerCase());
-  const cleaned = stripUndefinedDeep({ ...rawPayload });
+  const cleaned = scrubOversizedInlineMediaDeep(
+    stripUndefinedDeep({ ...(rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) }),
+    MAX_RECEIPT_IMAGE_CHARS
+  ) as Record<string, unknown>;
   if (
     typeof cleaned.receiptImageDataUrl === 'string' &&
     cleaned.receiptImageDataUrl.length > MAX_RECEIPT_IMAGE_CHARS
   ) {
     cleaned.receiptImageDataUrl = null;
   }
-  return {
+
+  const record: Record<string, unknown> = {
     id: safeId,
     workshopId,
     recordKind,
     entityId: clipReqStr(entityId || rawId, 128, safeId),
     periodMonth: clipOptStr(periodMonth, 32),
-    recordCreatedAt: finiteNum(recordCreatedAt, Date.now()),
+    recordCreatedAt: finiteNum(recordCreatedAt, 0),
     payload: cleaned,
     createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
   };
+
+  // Guarantee single-document payload never exceeds Firestore 1 MiB ceiling
+  if (estimateUtf8Bytes(record) > MAX_FIRESTORE_DOC_BYTES) {
+    const compacted: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(cleaned)) {
+      if (typeof v === 'string' && v.startsWith('data:')) {
+        compacted[k] = null;
+      } else if (typeof v === 'string' && v.length > 16_000) {
+        compacted[k] = v.slice(0, 16_000);
+      } else if (Array.isArray(v) && v.length > 100) {
+        compacted[k] = v.slice(0, 100);
+      } else {
+        compacted[k] = v;
+      }
+    }
+    compacted._truncatedForFirestore = true;
+    record.payload = compacted;
+
+    if (estimateUtf8Bytes(record) > MAX_FIRESTORE_DOC_BYTES) {
+      record.payload = {
+        id: clipReqStr(cleaned.id ?? rawId, 128, safeId),
+        _truncatedForFirestore: true,
+      };
+    }
+  }
+
+  return record;
+}
+
+/**
+ * Splits any LedgerRecord (including records with multi-MB receipt images or large AI/BI payloads)
+ * into 1..N valid LedgerRecord documents that each stay strictly below MAX_FIRESTORE_DOC_BYTES (950 KB).
+ */
+export function buildLedgerRecordShards(
+  recordKind: LedgerKind,
+  rawId: string,
+  entityId: string,
+  periodMonth: string | null,
+  recordCreatedAt: number,
+  rawPayload: Record<string, unknown>,
+  workshopId: string,
+  creatorUid: string
+): Array<Record<string, unknown>> {
+  const baseSafeId = toSafeFirestoreId(`${recordKind.toLowerCase()}_${rawId}`, recordKind.toLowerCase()).slice(0, 114);
+  const safeEntityId = clipReqStr(entityId || rawId, 128, baseSafeId);
+  const safePeriod = clipOptStr(periodMonth, 32);
+  const safeCreatedAt = finiteNum(recordCreatedAt, 0);
+  const safeCreatorUid = toSafeFirestoreId(creatorUid, 'uid');
+
+  const cleaned = stripUndefinedDeep({
+    ...(rawPayload && typeof rawPayload === 'object' ? rawPayload : {}),
+  }) as Record<string, unknown>;
+
+  const candidateRecord: Record<string, unknown> = {
+    id: baseSafeId,
+    workshopId,
+    recordKind,
+    entityId: safeEntityId,
+    periodMonth: safePeriod,
+    recordCreatedAt: safeCreatedAt,
+    payload: cleaned,
+    createdByUid: safeCreatorUid,
+  };
+
+  if (estimateUtf8Bytes(candidateRecord) <= MAX_FIRESTORE_DOC_BYTES) {
+    return [candidateRecord];
+  }
+
+  const fullJson = JSON.stringify(cleaned) ?? '{}';
+  const totalShards = Math.max(1, Math.ceil(fullJson.length / LEDGER_SHARD_CHAR_LIMIT));
+  const shards: Array<Record<string, unknown>> = [];
+
+  for (let i = 0; i < totalShards; i++) {
+    const chunkStr = fullJson.slice(i * LEDGER_SHARD_CHAR_LIMIT, (i + 1) * LEDGER_SHARD_CHAR_LIMIT);
+    const shardId = i === 0 ? baseSafeId : `${baseSafeId}__s${i}`;
+    shards.push({
+      id: shardId,
+      workshopId,
+      recordKind,
+      entityId: safeEntityId,
+      periodMonth: safePeriod,
+      recordCreatedAt: safeCreatedAt,
+      payload: {
+        _reshoesShardV1: true,
+        _parentDocId: baseSafeId,
+        _shardIndex: i,
+        _shardTotal: totalShards,
+        _jsonChunk: chunkStr,
+      },
+      createdByUid: safeCreatorUid,
+    });
+  }
+
+  return shards;
+}
+
+/**
+ * Reassembles sharded LedgerRecord documents back into their original full payload objects
+ * grouped by LedgerKind.
+ */
+export function reassembleLedgerShards(
+  rawLedgerDocs: Array<{ id?: string; recordKind?: LedgerKind; payload?: Record<string, unknown> }>
+): Map<LedgerKind, Array<Record<string, unknown>>> {
+  const byKind = new Map<LedgerKind, Array<Record<string, unknown>>>();
+
+  interface LedgerShardGroup {
+    recordKind: LedgerKind;
+    parentDocId: string;
+    totalShards: number;
+    chunks: Map<number, string>;
+  }
+
+  const shardGroups = new Map<string, LedgerShardGroup>();
+
+  for (const r of rawLedgerDocs) {
+    if (!r.recordKind || !r.payload || typeof r.payload !== 'object') continue;
+    const p = r.payload;
+    if (p._reshoesShardV1 === true && typeof p._jsonChunk === 'string') {
+      const parentDocId = String(p._parentDocId || String(r.id ?? '').replace(/__s\d+$/, ''));
+      const shardIndex = finiteNum(p._shardIndex, 0);
+      const shardTotal = Math.max(1, finiteNum(p._shardTotal, 1));
+      const key = `${r.recordKind}:${parentDocId}`;
+      let group = shardGroups.get(key);
+      if (!group) {
+        group = {
+          recordKind: r.recordKind,
+          parentDocId,
+          totalShards: shardTotal,
+          chunks: new Map<number, string>(),
+        };
+        shardGroups.set(key, group);
+      } else if (shardTotal > group.totalShards) {
+        group.totalShards = shardTotal;
+      }
+      group.chunks.set(shardIndex, p._jsonChunk);
+      continue;
+    }
+
+    const list = byKind.get(r.recordKind) ?? [];
+    list.push(p);
+    byKind.set(r.recordKind, list);
+  }
+
+  for (const group of shardGroups.values()) {
+    const indices = Array.from(group.chunks.keys()).sort((a, b) => a - b);
+    if (indices.length === 0) continue;
+    const joinedJson = indices.map((idx) => group.chunks.get(idx) ?? '').join('');
+    try {
+      const parsed = JSON.parse(joinedJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const list = byKind.get(group.recordKind) ?? [];
+        list.push(parsed);
+        byKind.set(group.recordKind, list);
+      }
+    } catch {
+      // Ignore malformed/incomplete shard group
+    }
+  }
+
+  return byKind;
 }
 
 // =========================================================================
@@ -698,32 +1266,97 @@ export function buildLedgerRecordFields(
 // =========================================================================
 
 const knownDocPaths = new Set<string>();
+const knownArchivedPaths = new Set<string>();
 const syncedDigests = new Map<string, string>();
 let hydratedSessionKey: string | null = null;
 let cloudRevisionCounter = 0;
 
 export function resetFirestoreSyncCache(): void {
   knownDocPaths.clear();
+  knownArchivedPaths.clear();
   syncedDigests.clear();
   hydratedSessionKey = null;
 }
 
-function stableDigest(value: unknown): string {
-  return JSON.stringify(value);
+function sortKeysCanonical(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sortKeysCanonical(item));
+  }
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    sorted[key] = sortKeysCanonical((value as Record<string, unknown>)[key]);
+  }
+  return sorted;
 }
 
-interface PendingWriteOp {
+export function stableDigest(value: unknown): string {
+  const canonicalJson = JSON.stringify(sortKeysCanonical(value)) ?? '';
+  let h1 = 0xdeadbeef ^ canonicalJson.length;
+  let h2 = 0x41c6ce57 ^ canonicalJson.length;
+  for (let i = 0; i < canonicalJson.length; i++) {
+    const ch = canonicalJson.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${canonicalJson.length}:${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+}
+
+export interface PendingWriteOp {
   kind: 'create' | 'update' | 'delete';
   path: string;
   fields?: Record<string, unknown>;
   updateFields?: Record<string, unknown>;
   digest?: string;
+  archived?: boolean;
+}
+
+export function chunkWriteOpsByLimits(ops: PendingWriteOp[]): PendingWriteOp[][] {
+  if (ops.length === 0) return [];
+  // Deduplicate by document path (latest op wins) because Firestore forbids multiple writes to one doc in a batch
+  const dedupedMap = new Map<string, PendingWriteOp>();
+  for (const op of ops) {
+    dedupedMap.set(op.path, op);
+  }
+  const deduped = Array.from(dedupedMap.values());
+
+  const chunks: PendingWriteOp[][] = [];
+  let current: PendingWriteOp[] = [];
+  let currentBytes = 0;
+
+  for (const op of deduped) {
+    const payload =
+      op.kind === 'create' ? op.fields : op.kind === 'update' ? op.updateFields : { path: op.path };
+    const opBytes = estimateUtf8Bytes(payload) + 512;
+
+    if (
+      current.length > 0 &&
+      (current.length >= MAX_BATCH_OPS || currentBytes + opBytes > MAX_BATCH_BYTES)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+
+    current.push(op);
+    currentBytes += opBytes;
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
 }
 
 async function commitWriteOps(ops: PendingWriteOp[]): Promise<void> {
   if (ops.length === 0) return;
-  for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
-    const chunk = ops.slice(i, i + MAX_BATCH_OPS);
+  const chunks = chunkWriteOpsByLimits(ops);
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+    const chunk = chunks[chunkIdx];
     const batch = writeBatch(db);
     for (const op of chunk) {
       const segments = op.path.split('/');
@@ -748,15 +1381,27 @@ async function commitWriteOps(ops: PendingWriteOp[]): Promise<void> {
       for (const op of chunk) {
         if (op.kind === 'delete') {
           knownDocPaths.delete(op.path);
+          knownArchivedPaths.delete(op.path);
           syncedDigests.delete(op.path);
         } else {
           knownDocPaths.add(op.path);
+          if (op.archived === true) {
+            knownArchivedPaths.add(op.path);
+          } else if (op.archived === false) {
+            knownArchivedPaths.delete(op.path);
+          }
           if (op.digest !== undefined) {
             syncedDigests.set(op.path, op.digest);
           }
         }
       }
+      // Yield to browser event loop between large multi-MB batch commits to keep UI responsive
+      if (chunkIdx + 1 < chunks.length) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
     } catch (error) {
+      // Force re-hydration on next attempt in case another device created/archived docs
+      hydratedSessionKey = null;
       const samplePath = chunk[0]?.path ?? 'workshops';
       const opType =
         chunk[0]?.kind === 'delete'
@@ -781,7 +1426,7 @@ async function fetchPaginatedDocs(
   while (true) {
     const constraints: QueryConstraint[] = [
       ...extraConstraints,
-      orderBy(documentId()),
+      ...(extraConstraints.length === 0 ? [orderBy(documentId())] : []),
       ...(cursor ? [startAfter(cursor)] : []),
       limit(PAGE_SIZE),
     ];
@@ -854,6 +1499,83 @@ export async function fetchWorkshopCloudMeta(
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export function subscribeWorkshopCloudMeta(
+  onMetaChange: (meta: WorkshopCloudMeta) => void,
+  onError?: (err: unknown) => void,
+  workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): () => void {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.email || !user.emailVerified) {
+    return () => {};
+  }
+  const path = `workshops/${workshopId}`;
+  const docRef = doc(db, 'workshops', workshopId);
+  const unsubscribe = onSnapshot(
+    docRef,
+    (snap) => {
+      if (!snap.exists()) {
+        onMetaChange({
+          exists: false,
+          id: workshopId,
+          ownerUid: '',
+          ownerEmail: WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL,
+          shopName: 'ReShoes Banjarbaru',
+          schemaVersion: 4,
+          cloudRevision: 0,
+          ordersCount: 0,
+          shoesCount: 0,
+          assignmentsCount: 0,
+          customersCount: 0,
+          photosCount: 0,
+          lastSyncedByUid: '',
+          lastSyncedByName: '',
+          updatedAtMillis: null,
+        });
+        return;
+      }
+      const d = snap.data() as Record<string, unknown>;
+      knownDocPaths.add(path);
+      const updatedAt = d.updatedAt as { toMillis?: () => number } | undefined;
+      const rev = finiteNum(d.cloudRevision, 0);
+      const syncedByUid = String(d.lastSyncedByUid || '');
+      if (rev > cloudRevisionCounter) {
+        if (syncedByUid && syncedByUid !== (firebaseAuth.currentUser?.uid ?? '')) {
+          hydratedSessionKey = null;
+        }
+        cloudRevisionCounter = rev;
+      }
+      onMetaChange({
+        exists: true,
+        id: String(d.id || workshopId),
+        ownerUid: String(d.ownerUid || ''),
+        ownerEmail: String(d.ownerEmail || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL),
+        shopName: String(d.shopName || 'ReShoes Banjarbaru'),
+        schemaVersion: finiteNum(d.schemaVersion, 4),
+        cloudRevision: rev,
+        ordersCount: finiteNum(d.ordersCount, 0),
+        shoesCount: finiteNum(d.shoesCount, 0),
+        assignmentsCount: finiteNum(d.assignmentsCount, 0),
+        customersCount: finiteNum(d.customersCount, 0),
+        photosCount: finiteNum(d.photosCount, 0),
+        lastSyncedByUid: syncedByUid,
+        lastSyncedByName: String(d.lastSyncedByName || ''),
+        updatedAtMillis: typeof updatedAt?.toMillis === 'function' ? updatedAt.toMillis() : null,
+      });
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      }
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch {
+        // Logged via handleFirestoreError
+      }
+    }
+  );
+  return unsubscribe;
 }
 
 async function resolveVerifiedRoleForCurrentUser(
@@ -932,12 +1654,120 @@ async function resolveVerifiedRoleForCurrentUser(
     handleFirestoreError(error, OperationType.GET, grantPath);
   }
 
+  try {
+    const memberQ = query(
+      collection(db, 'workshops', workshopId, 'members'),
+      where('email', '==', email),
+      limit(1)
+    );
+    const memberSnap = await getDocs(memberQ);
+    if (!memberSnap.empty) {
+      const mDoc = memberSnap.docs[0];
+      const md = mDoc.data() as { active?: boolean; role?: AppRole };
+      if (md.active) {
+        return {
+          uid: user.uid,
+          email,
+          isBootstrappedOwner: false,
+          effectiveRole: safeRole(md.role),
+          workshopExists: true,
+        };
+      }
+    }
+  } catch {
+    // Non-fatal fallback if member query is unavailable
+  }
+
   return {
     uid: user.uid,
     email,
     isBootstrappedOwner: false,
     effectiveRole: null,
     workshopExists: wsExists,
+  };
+}
+
+export interface WorkshopCloudPreview {
+  role: AppRole;
+  shopName: string;
+  ordersCount: number;
+  shoesCount: number;
+  cloudRevision: number;
+  updatedAtMillis: number | null;
+  members?: WorkshopMember[];
+  invites?: WorkshopInvite[];
+}
+
+export async function fetchWorkshopCloudPreviewFromFirestore(
+  workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): Promise<WorkshopCloudPreview | null> {
+  const access = await resolveVerifiedRoleForCurrentUser(workshopId);
+  if (!access.effectiveRole) {
+    return null;
+  }
+  const role = access.effectiveRole;
+  let meta: WorkshopCloudMeta;
+  try {
+    meta = await fetchWorkshopCloudMeta(workshopId);
+  } catch {
+    return null;
+  }
+  if (!meta.exists) {
+    return null;
+  }
+
+  let members: WorkshopMember[] | undefined;
+  let invites: WorkshopInvite[] | undefined;
+
+  if (role === 'OWNER' || role === 'ADMIN' || role === 'QC_INSPECTOR') {
+    try {
+      const membersDocs = await fetchPaginatedDocs(`workshops/${workshopId}/members`);
+      if (membersDocs.length > 0) {
+        members = membersDocs.map((d) => {
+          const r = d.data() as Record<string, unknown>;
+          return {
+            id: String(r.id),
+            uid: String(r.id),
+            firebaseUid: typeof r.uid === 'string' && r.uid !== r.id ? r.uid : null,
+            email: String(r.email),
+            displayName: String(r.displayName),
+            role: safeRole(r.role),
+            slotCode: String(r.slotCode),
+            linkedTechnicianId: (r.linkedTechnicianId as string | null) ?? null,
+            hasPin: Boolean(r.hasPin),
+            pinUpdatedAt: optNum(r.pinUpdatedAt),
+            active: Boolean(r.active),
+            createdAt: finiteNum(r.recordCreatedAt, Date.now()),
+            updatedAt: finiteNum(r.recordUpdatedAt, Date.now()),
+          };
+        });
+      }
+    } catch {
+      // Optional preview enrichment
+    }
+
+    try {
+      const invSnap = await getDoc(doc(db, 'workshops', workshopId, 'configDocs', 'invites'));
+      if (invSnap.exists()) {
+        const d = invSnap.data() as { itemsList?: unknown[] };
+        if (Array.isArray(d.itemsList)) {
+          invites = d.itemsList as WorkshopInvite[];
+        }
+      }
+    } catch {
+      // Optional preview enrichment
+    }
+  }
+
+  return {
+    role,
+    shopName: meta.shopName,
+    ordersCount: meta.ordersCount,
+    shoesCount: meta.shoesCount,
+    cloudRevision: meta.cloudRevision,
+    updatedAtMillis: meta.updatedAtMillis,
+    members,
+    invites,
   };
 }
 
@@ -989,11 +1819,87 @@ async function ensureUserProfileDoc(
   }
 }
 
-function normalizeDocSnapshotForDigest(data: Record<string, unknown>): Record<string, unknown> {
-  const { createdAt: _ca, updatedAt: _ua, ...rest } = data;
-  void _ca;
-  void _ua;
-  return rest;
+function computeHydratedUpdateDigest(
+  subCollection: string,
+  data: Record<string, unknown>,
+  role: AppRole
+): string {
+  const pickKeys = (keys: string[]) => {
+    const out: Record<string, unknown> = {};
+    for (const k of keys) {
+      out[k] = data[k] ?? null;
+    }
+    return stableDigest(out);
+  };
+
+  switch (subCollection) {
+    case 'photos':
+      return stableDigest({
+        caption: data.caption ?? null,
+        isPrimary: Boolean(data.isPrimary),
+      });
+    case 'orders':
+      if (role === 'TECHNICIAN') {
+        return pickKeys(['status', 'recordUpdatedAt']);
+      }
+      break;
+    case 'shoes':
+      if (role === 'TECHNICIAN') {
+        return pickKeys([
+          'status',
+          'currentStageIndex',
+          'queueStatus',
+          'stageTransitionFlag',
+          'lastStageTransitionAtMillis',
+          'recordUpdatedAt',
+        ]);
+      }
+      break;
+    case 'assignments':
+      if (role === 'TECHNICIAN') {
+        return pickKeys([
+          'status',
+          'technicianId',
+          'technicianName',
+          'assignedToAccountId',
+          'workNotes',
+          'photoCount',
+          'claimedAtMillis',
+          'startedAtMillis',
+          'completedAtMillis',
+          'approvedAtMillis',
+          'recordUpdatedAt',
+        ]);
+      }
+      break;
+    case 'configDocs':
+      return pickKeys(['dataMap', 'itemsList']);
+    case 'ledgerRecords':
+      return pickKeys(['periodMonth', 'recordCreatedAt', 'payload']);
+    case 'staffAccess':
+      return pickKeys(['memberId', 'email', 'role', 'active', 'grantedByUid']);
+    default:
+      break;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (k === 'id' || k === 'workshopId' || k === 'createdByUid' || k === 'createdAt' || k === 'updatedAt') {
+      continue;
+    }
+    out[k] = v;
+  }
+  return stableDigest(out);
+}
+
+function recordHydratedDoc(subCollection: string, path: string, data: Record<string, unknown>, role: AppRole): void {
+  knownDocPaths.add(path);
+  if (data.status === 'ARCHIVED') {
+    knownArchivedPaths.add(path);
+  } else {
+    knownArchivedPaths.delete(path);
+  }
+  syncedDigests.set(path, computeHydratedUpdateDigest(subCollection, data, role));
 }
 
 async function hydrateKnownDocsForRole(workshopId: string, role: AppRole): Promise<void> {
@@ -1006,29 +1912,20 @@ async function hydrateKnownDocsForRole(workshopId: string, role: AppRole): Promi
 
   for (const sub of subCollections) {
     const colPath = `workshops/${workshopId}/${sub}`;
-    const constraints: QueryConstraint[] = [];
-    if (sub === 'ledgerRecords' && role === 'TECHNICIAN') {
-      constraints.push(where('recordKind', 'in', NON_SENSITIVE_LEDGER_KINDS.slice(0, 10)));
-    }
-    const docs = await fetchPaginatedDocs(colPath, constraints);
-    for (const d of docs) {
-      const p = `${colPath}/${d.id}`;
-      knownDocPaths.add(p);
-      syncedDigests.set(p, stableDigest(normalizeDocSnapshotForDigest(d.data())));
-    }
-  }
-
-  if (role === 'TECHNICIAN') {
-    // Also check second half of non-sensitive ledger kinds (Firestore IN supports max 30, already single list <=13, kept clean)
-    const extraKinds = NON_SENSITIVE_LEDGER_KINDS.slice(10);
-    if (extraKinds.length > 0) {
-      const colPath = `workshops/${workshopId}/ledgerRecords`;
-      const docs = await fetchPaginatedDocs(colPath, [where('recordKind', 'in', extraKinds)]);
-      for (const d of docs) {
-        const p = `${colPath}/${d.id}`;
-        knownDocPaths.add(p);
-        syncedDigests.set(p, stableDigest(normalizeDocSnapshotForDigest(d.data())));
+    if (sub === 'ledgerRecords' && role !== 'OWNER') {
+      const allowedKinds = role === 'TECHNICIAN' ? NON_SENSITIVE_LEDGER_KINDS : ADMIN_READABLE_LEDGER_KINDS;
+      for (let i = 0; i < allowedKinds.length; i += 10) {
+        const chunk = allowedKinds.slice(i, i + 10);
+        const docs = await fetchPaginatedDocs(colPath, [where('recordKind', 'in', chunk)]);
+        for (const d of docs) {
+          recordHydratedDoc(sub, `${colPath}/${d.id}`, d.data(), role);
+        }
       }
+      continue;
+    }
+    const docs = await fetchPaginatedDocs(colPath);
+    for (const d of docs) {
+      recordHydratedDoc(sub, `${colPath}/${d.id}`, d.data(), role);
     }
   }
 
@@ -1038,8 +1935,7 @@ async function hydrateKnownDocsForRole(workshopId: string, role: AppRole): Promi
       try {
         const snap = await getDoc(doc(db, 'workshops', workshopId, 'configDocs', docKind));
         if (snap.exists()) {
-          knownDocPaths.add(p);
-          syncedDigests.set(p, stableDigest(normalizeDocSnapshotForDigest(snap.data())));
+          recordHydratedDoc('configDocs', p, snap.data(), role);
         }
       } catch (error) {
         handleFirestoreError(error, OperationType.GET, p);
@@ -1168,15 +2064,17 @@ export async function syncWorkshopStateToFirestore(
     skipIfExists = false
   ) => {
     desiredPaths.add(path);
-    const digest = stableDigest(fullFields);
     const exists = knownDocPaths.has(path);
     if (exists && skipIfExists) return;
-    if (exists && syncedDigests.get(path) === digest) return;
 
+    const updateDigest = stableDigest(updateFields);
+    if (exists && syncedDigests.get(path) === updateDigest) return;
+
+    const isArchived = fullFields.status === 'ARCHIVED';
     if (!exists) {
-      ops.push({ kind: 'create', path, fields: fullFields, digest });
+      ops.push({ kind: 'create', path, fields: fullFields, digest: updateDigest, archived: isArchived });
     } else {
-      ops.push({ kind: 'update', path, updateFields, digest });
+      ops.push({ kind: 'update', path, updateFields, digest: updateDigest, archived: isArchived });
     }
   };
 
@@ -1272,6 +2170,33 @@ export async function syncWorkshopStateToFirestore(
         itemsList: pinDocFields.itemsList,
       });
     }
+
+    const biItemsList: Array<Record<string, unknown>> = [
+      ...(params.state.cashAccounts ?? []).map((record) => ({ _biKind: 'CASH_ACCOUNT', record })),
+      ...(params.state.serviceMaterialRecipes ?? []).map((record) => ({ _biKind: 'BOM_RECIPE', record })),
+      ...(params.state.sopTemplates ?? []).map((record) => ({ _biKind: 'SOP_TEMPLATE', record })),
+    ];
+    const biConfigFields = buildConfigDocFields('biConfig', workshopId, uid, {
+      dataMap: {
+        techScoreWeights: params.state.techScoreWeights ?? null,
+        capacityConfig: params.state.capacityConfig ?? null,
+        loyaltyConfig: params.state.loyaltyConfig ?? null,
+      },
+      itemsList: biItemsList,
+    });
+    enqueueRecord(`workshops/${workshopId}/configDocs/biConfig`, biConfigFields, {
+      dataMap: biConfigFields.dataMap,
+      itemsList: biConfigFields.itemsList,
+    });
+
+    const marketingConfigFields = buildConfigDocFields('marketingConfig', workshopId, uid, {
+      dataMap: (params.state.marketingAgentSettings ?? null) as unknown as Record<string, unknown> | null,
+      itemsList: [],
+    });
+    enqueueRecord(`workshops/${workshopId}/configDocs/marketingConfig`, marketingConfigFields, {
+      dataMap: marketingConfigFields.dataMap,
+      itemsList: marketingConfigFields.itemsList,
+    });
   }
 
   // 2. OWNER & ADMIN: configDocs + customers
@@ -1321,7 +2246,7 @@ export async function syncWorkshopStateToFirestore(
     const ofields = buildOrderRecordFields(order, workshopId, uid);
     const oPath = `workshops/${workshopId}/orders/${ofields.id}`;
     if (role === 'TECHNICIAN') {
-      if (knownDocPaths.has(oPath) && order.status !== 'ARCHIVED') {
+      if (knownDocPaths.has(oPath) && !knownArchivedPaths.has(oPath) && order.status !== 'ARCHIVED') {
         enqueueRecord(oPath, ofields, {
           status: ofields.status,
           recordUpdatedAt: ofields.recordUpdatedAt,
@@ -1330,7 +2255,7 @@ export async function syncWorkshopStateToFirestore(
         desiredPaths.add(oPath);
       }
     } else if (role === 'ADMIN' || role === 'QC_INSPECTOR') {
-      const isExistingArchived = knownDocPaths.has(oPath) && syncedDigests.get(oPath)?.includes('"status":"ARCHIVED"');
+      const isExistingArchived = knownArchivedPaths.has(oPath);
       if (!isExistingArchived) {
         enqueueRecord(oPath, ofields, {
           orderNumber: ofields.orderNumber,
@@ -1401,7 +2326,7 @@ export async function syncWorkshopStateToFirestore(
     const sf = buildShoeRecordFields(shoe, workshopId, uid);
     const sPath = `workshops/${workshopId}/shoes/${sf.id}`;
     if (role === 'TECHNICIAN') {
-      if (knownDocPaths.has(sPath) && shoe.status !== 'ARCHIVED') {
+      if (knownDocPaths.has(sPath) && !knownArchivedPaths.has(sPath) && shoe.status !== 'ARCHIVED') {
         enqueueRecord(sPath, sf, {
           status: sf.status,
           currentStageIndex: sf.currentStageIndex,
@@ -1414,7 +2339,7 @@ export async function syncWorkshopStateToFirestore(
         desiredPaths.add(sPath);
       }
     } else {
-      const isExistingArchived = knownDocPaths.has(sPath) && syncedDigests.get(sPath)?.includes('"status":"ARCHIVED"');
+      const isExistingArchived = knownArchivedPaths.has(sPath);
       if (role !== 'OWNER' && isExistingArchived) {
         desiredPaths.add(sPath);
         continue;
@@ -1470,7 +2395,7 @@ export async function syncWorkshopStateToFirestore(
     const af = buildAssignmentRecordFields(asg, workshopId, uid);
     const aPath = `workshops/${workshopId}/assignments/${af.id}`;
     if (role === 'TECHNICIAN') {
-      if (knownDocPaths.has(aPath) && asg.status !== 'ARCHIVED') {
+      if (knownDocPaths.has(aPath) && !knownArchivedPaths.has(aPath) && asg.status !== 'ARCHIVED') {
         enqueueRecord(aPath, af, {
           status: af.status,
           technicianId: af.technicianId,
@@ -1488,7 +2413,7 @@ export async function syncWorkshopStateToFirestore(
         desiredPaths.add(aPath);
       }
     } else {
-      const isExistingArchived = knownDocPaths.has(aPath) && syncedDigests.get(aPath)?.includes('"status":"ARCHIVED"');
+      const isExistingArchived = knownArchivedPaths.has(aPath);
       if (role !== 'OWNER' && isExistingArchived) {
         desiredPaths.add(aPath);
         continue;
@@ -1533,27 +2458,31 @@ export async function syncWorkshopStateToFirestore(
     }
   }
 
-  // 4. Photos (immutable create; owner-only metadata update)
+  // 4. Photos (multi-shard support for multi-MB photos; immutable create; owner-only metadata update)
   for (const wp of params.state.workPhotos) {
-    const pf = buildPhotoRecordFields({ kind: 'WORK', item: wp }, workshopId, uid);
-    if (!pf) {
+    const shards = buildPhotoRecordShards({ kind: 'WORK', item: wp }, workshopId, uid);
+    if (shards.length === 0) {
       skippedOversizedPhotos += 1;
       continue;
     }
-    const pPath = `workshops/${workshopId}/photos/${pf.id}`;
-    enqueueRecord(pPath, pf, { caption: pf.caption, isPrimary: pf.isPrimary }, role !== 'OWNER');
+    for (const pf of shards) {
+      const pPath = `workshops/${workshopId}/photos/${pf.id}`;
+      enqueueRecord(pPath, pf, { caption: pf.caption, isPrimary: pf.isPrimary }, role !== 'OWNER');
+    }
   }
   for (const op of params.state.orderPhotos) {
-    const pf = buildPhotoRecordFields({ kind: 'ORDER', item: op }, workshopId, uid);
-    if (!pf) {
+    const shards = buildPhotoRecordShards({ kind: 'ORDER', item: op }, workshopId, uid);
+    if (shards.length === 0) {
       skippedOversizedPhotos += 1;
       continue;
     }
-    const pPath = `workshops/${workshopId}/photos/${pf.id}`;
-    enqueueRecord(pPath, pf, { caption: pf.caption, isPrimary: pf.isPrimary }, role !== 'OWNER');
+    for (const pf of shards) {
+      const pPath = `workshops/${workshopId}/photos/${pf.id}`;
+      enqueueRecord(pPath, pf, { caption: pf.caption, isPrimary: pf.isPrimary }, role !== 'OWNER');
+    }
   }
 
-  // 5. Normalized Ledger Records
+  // 5. Normalized Ledger Records (uncapped for multi-hundred-MB workshop history + automatic sharding for >950 KB records)
   const ledgerSources: Array<{
     kind: LedgerKind;
     rows: Array<Record<string, unknown>>;
@@ -1565,179 +2494,327 @@ export async function syncWorkshopStateToFirestore(
     {
       kind: 'EARNING',
       rows: params.state.earnings as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.assignmentId || r.id),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.assignmentId || r.id || ''),
       getPeriodMonth: (r) => String(r.periodMonth || ''),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'PAYROLL',
       rows: params.state.payrolls as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.technicianId || r.id),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.technicianId || r.id || ''),
       getPeriodMonth: (r) => String(r.periodMonth || ''),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'PAYROLL_PAYMENT',
       rows: params.state.payrollPayments as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.payrollId || r.id),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.payrollId || r.id || ''),
       getPeriodMonth: (r) => String(r.periodMonth || ''),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'ADJUSTMENT',
       rows: params.state.adjustments as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.payrollId || r.id),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.payrollId || r.id || ''),
       getPeriodMonth: (r) => String(r.periodMonth || ''),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'QC',
       rows: params.state.qcInspections as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.assignmentId || r.shoeId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.assignmentId || r.shoeId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'STAGE_HISTORY',
-      rows: params.state.stageHistory.slice(0, 300) as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.shoeId || r.assignmentId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      rows: params.state.stageHistory as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.shoeId || r.assignmentId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'NOTIFICATION',
-      rows: params.state.notifications.slice(0, 200) as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.workOrderId || r.userId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      rows: params.state.notifications as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.workOrderId || r.userId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'QUEUE_OVERRIDE',
       rows: params.state.queueOverrides as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.workOrderId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.workOrderId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'PROD_AUDIT',
-      rows: params.state.productionAuditLogs.slice(0, 250) as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.entityId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      rows: params.state.productionAuditLogs as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.entityId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'AUDIT',
-      rows: params.state.auditLogs.slice(0, 250) as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.entityId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      rows: params.state.auditLogs as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.entityId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'OPEX',
       rows: params.state.operatingExpenses as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.categoryCode || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.categoryCode || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'OTHER_FIN',
       rows: params.state.otherFinancialEntries as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.entryType || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.entryType || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'FIN_SNAPSHOT',
       rows: params.state.financialSnapshots as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.periodLabel || r.id),
-      getCreatedAt: (r) => finiteNum(r.lockedAtMillis, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.periodLabel || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.lockedAtMillis, 0),
     },
     {
       kind: 'HOLD_REQUEST',
       rows: params.state.holdRequests as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.shoeId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.shoeId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'REWORK',
       rows: params.state.reworkRecords as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.shoeId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.shoeId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'INV_MOVEMENT',
-      rows: params.state.inventoryMovements.slice(0, 250) as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.itemId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      rows: params.state.inventoryMovements as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.itemId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'PAIR_USAGE',
       rows: params.state.pairInventoryUsage as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.shoeId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.shoeId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'PAYMENT_TX',
       rows: params.state.paymentTransactions as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.orderId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.orderId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'ARCHIVE_BATCH',
       rows: params.state.archiveBatches as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.periodLabel || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.periodLabel || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'WA_LOG',
-      rows: params.state.whatsappLogs.slice(0, 200) as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.orderId || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      rows: params.state.whatsappLogs as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.orderId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
     {
       kind: 'GOOGLE_SYNC',
-      rows: params.state.googleSyncLogs.slice(0, 100) as unknown as Array<Record<string, unknown>>,
-      getId: (r) => String(r.id),
-      getEntityId: (r) => String(r.syncType || r.id),
-      getCreatedAt: (r) => finiteNum(r.createdAt, Date.now()),
+      rows: params.state.googleSyncLogs as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.syncType || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'CASH_TX',
+      rows: (params.state.cashTransactions ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.accountId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.transactionDateMillis ?? r.createdAt, 0),
+    },
+    {
+      kind: 'BUDGET',
+      rows: (params.state.financialBudgets ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.id || ''),
+      getPeriodMonth: (r) => String(r.periodKey || r.periodMonth || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'BUDGET_REV',
+      rows: (params.state.budgetRevisions ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.budgetId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MAT_CONSUMPTION',
+      rows: (params.state.materialConsumptionRecords ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.shoeId || r.inventoryItemId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'SOP_EXEC',
+      rows: (params.state.sopExecutionRecords ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.shoeId || r.templateId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'DELIVERY_JOB',
+      rows: (params.state.deliveryJobs ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.orderId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'LOYALTY_MEMBER',
+      rows: (params.state.customerMemberships ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.customerId || r.id || ''),
+      getEntityId: (r) => String(r.customerId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.updatedAt ?? r.lastEarnedAt ?? r.createdAt, 0),
+    },
+    {
+      kind: 'LOYALTY_TX',
+      rows: (params.state.loyaltyTransactions ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.customerId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'FEEDBACK',
+      rows: (params.state.customerFeedback ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.customerId || r.orderId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'REFERRAL',
+      rows: (params.state.referralRecords ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.referrerCustomerId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'ANOMALY_ALERT',
+      rows: (params.state.anomalyAlerts ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.entityId || r.category || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.detectedAt ?? r.detectedAtMillis ?? r.createdAt, 0),
+    },
+    {
+      kind: 'AI_ASSESSMENT',
+      rows: (params.state.aiAssessments ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.shoeId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MKT_JOB',
+      rows: (params.state.marketingResearchJobs ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MKT_SOURCE',
+      rows: (params.state.marketingResearchSources ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.jobId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.accessedAt, 0),
+    },
+    {
+      kind: 'MKT_REPORT',
+      rows: (params.state.marketingReports ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.jobId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MKT_INSIGHT',
+      rows: (params.state.marketingInsights ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.reportId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MKT_REC',
+      rows: (params.state.marketingRecommendations ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.reportId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MKT_CAMPAIGN',
+      rows: (params.state.marketingCampaigns ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.recommendationId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MKT_EXPERIMENT',
+      rows: (params.state.marketingExperiments ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.campaignId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'MKT_LOG',
+      rows: (params.state.marketingAgentLogs ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.jobId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
   ];
 
   for (const src of ledgerSources) {
+    if (role !== 'OWNER' && OWNER_ONLY_LEDGER_SET.has(src.kind)) {
+      continue;
+    }
     if (role === 'TECHNICIAN' && !TECH_ALLOWED_LEDGER_SET.has(src.kind)) {
       continue;
     }
-    for (const row of src.rows) {
-      if (!row) continue;
-      const rawId = src.getId(row);
-      const lf = buildLedgerRecordFields(
+    for (let idx = 0; idx < src.rows.length; idx++) {
+      const row = src.rows[idx];
+      if (!row || typeof row !== 'object') continue;
+      const rawId = src.getId(row).trim() || `${src.kind}_${idx}`;
+      const rawEntityId = src.getEntityId(row).trim() || rawId;
+      const shards = buildLedgerRecordShards(
         src.kind,
         rawId,
-        src.getEntityId(row),
+        rawEntityId,
         src.getPeriodMonth ? src.getPeriodMonth(row) : null,
         src.getCreatedAt(row),
         row,
         workshopId,
         uid
       );
-      const lPath = `workshops/${workshopId}/ledgerRecords/${lf.id}`;
-      enqueueRecord(lPath, lf, {
-        periodMonth: lf.periodMonth,
-        recordCreatedAt: lf.recordCreatedAt,
-        payload: lf.payload,
-      });
+      for (const lf of shards) {
+        const lPath = `workshops/${workshopId}/ledgerRecords/${lf.id}`;
+        enqueueRecord(lPath, lf, {
+          periodMonth: lf.periodMonth,
+          recordCreatedAt: lf.recordCreatedAt,
+          payload: lf.payload,
+        });
+      }
     }
   }
 
@@ -1887,17 +2964,19 @@ export async function loadBackupPayloadFromFirestore(
   const assignmentsDocs = await fetchPaginatedDocs(`workshops/${workshopId}/assignments`);
   const photosDocs = await fetchPaginatedDocs(`workshops/${workshopId}/photos`);
 
-  const ledgerDocs =
-    role === 'TECHNICIAN'
-      ? [
-          ...(await fetchPaginatedDocs(`workshops/${workshopId}/ledgerRecords`, [
-            where('recordKind', 'in', NON_SENSITIVE_LEDGER_KINDS.slice(0, 10)),
-          ])),
-          ...(await fetchPaginatedDocs(`workshops/${workshopId}/ledgerRecords`, [
-            where('recordKind', 'in', NON_SENSITIVE_LEDGER_KINDS.slice(10)),
-          ])),
-        ]
-      : await fetchPaginatedDocs(`workshops/${workshopId}/ledgerRecords`);
+  let ledgerDocs: Array<QueryDocumentSnapshot<DocumentData>> = [];
+  if (role === 'OWNER') {
+    ledgerDocs = await fetchPaginatedDocs(`workshops/${workshopId}/ledgerRecords`);
+  } else {
+    const allowedKinds = role === 'TECHNICIAN' ? NON_SENSITIVE_LEDGER_KINDS : ADMIN_READABLE_LEDGER_KINDS;
+    for (let i = 0; i < allowedKinds.length; i += 10) {
+      const chunk = allowedKinds.slice(i, i + 10);
+      const batchDocs = await fetchPaginatedDocs(`workshops/${workshopId}/ledgerRecords`, [
+        where('recordKind', 'in', chunk),
+      ]);
+      ledgerDocs.push(...batchDocs);
+    }
+  }
 
   const members: WorkshopMember[] = membersDocs.map((d) => {
     const r = d.data() as Record<string, unknown>;
@@ -2066,49 +3145,19 @@ export async function loadBackupPayloadFromFirestore(
     };
   });
 
-  const workPhotos: WorkPhoto[] = [];
-  const orderPhotos: OrderPhoto[] = [];
-  for (const d of photosDocs) {
-    const r = d.data() as Record<string, unknown>;
-    if (r.kind === 'WORK') {
-      workPhotos.push({
-        id: String(r.id).replace(/^wp_/, ''),
-        assignmentId: String(r.assignmentId ?? ''),
-        shoeId: (r.shoeId as string | null) ?? null,
-        shoeCode: (r.shoeCode as string | null) ?? null,
-        photoType: (r.photoType as WorkPhoto['photoType']) ?? 'PROCESS',
-        imageDataUrl: String(r.imageDataUrl ?? ''),
-        caption: (r.caption as string | null) ?? null,
-        uploadedById: String(r.uploadedById ?? ''),
-        uploadedByName: String(r.uploadedByName ?? ''),
-        fileSizeBytes: finiteNum(r.fileSizeBytes, 0),
-        createdAt: finiteNum(r.recordCreatedAt, Date.now()),
-      });
-    } else {
-      orderPhotos.push({
-        id: String(r.id).replace(/^op_/, ''),
-        orderId: String(r.orderId ?? ''),
-        shoeId: (r.shoeId as string | null) ?? null,
-        docType: (r.docType as OrderPhoto['docType']) ?? 'INITIAL_CONDITION',
-        imageDataUrl: String(r.imageDataUrl ?? ''),
-        isPrimary: Boolean(r.isPrimary),
-        caption: (r.caption as string | null) ?? null,
-        uploadedById: String(r.uploadedById ?? ''),
-        uploadedByName: String(r.uploadedByName ?? ''),
-        fileSizeBytes: finiteNum(r.fileSizeBytes, 0),
-        createdAt: finiteNum(r.recordCreatedAt, Date.now()),
-      });
-    }
-  }
+  const { workPhotos, orderPhotos } = reassemblePhotoShards(
+    photosDocs.map((d) => d.data() as Record<string, unknown>)
+  );
 
-  const byKind = new Map<LedgerKind, Array<Record<string, unknown>>>();
-  for (const d of ledgerDocs) {
-    const r = d.data() as { recordKind?: LedgerKind; payload?: Record<string, unknown> };
-    if (!r.recordKind || !r.payload) continue;
-    const list = byKind.get(r.recordKind) ?? [];
-    list.push(r.payload);
-    byKind.set(r.recordKind, list);
-  }
+  const byKind = reassembleLedgerShards(
+    ledgerDocs.map(
+      (d) =>
+        ({
+          id: d.id,
+          ...(d.data() as { recordKind?: LedgerKind; payload?: Record<string, unknown> }),
+        }) as { id?: string; recordKind?: LedgerKind; payload?: Record<string, unknown> }
+    )
+  );
   const sortNewest = <T extends { createdAt?: number }>(arr: T[]): T[] =>
     arr.sort((a, b) => finiteNum(b.createdAt, 0) - finiteNum(a.createdAt, 0));
 
@@ -2153,6 +3202,63 @@ export async function loadBackupPayloadFromFirestore(
     archiveBatches: sortNewest((byKind.get('ARCHIVE_BATCH') ?? []) as unknown as ArchiveBatch[]),
     whatsappLogs: sortNewest((byKind.get('WA_LOG') ?? []) as unknown as WhatsAppMessageLog[]),
     googleSyncLogs: sortNewest((byKind.get('GOOGLE_SYNC') ?? []) as unknown as GoogleSyncLog[]),
+    ...(role === 'OWNER'
+      ? (() => {
+          const biDoc = configResults.get('biConfig');
+          const biData = (biDoc?.dataMap ?? {}) as {
+            techScoreWeights?: TechScoreWeights | null;
+            capacityConfig?: CapacityConfig | null;
+            loyaltyConfig?: LoyaltyConfig | null;
+          };
+          const biItems = (biDoc?.itemsList ?? []) as Array<{ _biKind?: string; record?: Record<string, unknown> }>;
+          return {
+            techScoreWeights: biData.techScoreWeights ?? undefined,
+            capacityConfig: biData.capacityConfig ?? undefined,
+            loyaltyConfig: biData.loyaltyConfig ?? undefined,
+            cashAccounts: biItems
+              .filter((x) => x._biKind === 'CASH_ACCOUNT' && x.record)
+              .map((x) => x.record as unknown as CashAccount),
+            serviceMaterialRecipes: biItems
+              .filter((x) => x._biKind === 'BOM_RECIPE' && x.record)
+              .map((x) => x.record as unknown as ServiceMaterialRecipe),
+            sopTemplates: biItems
+              .filter((x) => x._biKind === 'SOP_TEMPLATE' && x.record)
+              .map((x) => x.record as unknown as SopTemplate),
+            cashTransactions: sortNewest((byKind.get('CASH_TX') ?? []) as unknown as CashTransaction[]),
+            financialBudgets: sortNewest((byKind.get('BUDGET') ?? []) as unknown as FinancialBudget[]),
+            budgetRevisions: sortNewest((byKind.get('BUDGET_REV') ?? []) as unknown as BudgetRevision[]),
+            materialConsumptionRecords: sortNewest(
+              (byKind.get('MAT_CONSUMPTION') ?? []) as unknown as MaterialConsumptionRecord[]
+            ),
+            sopExecutionRecords: sortNewest((byKind.get('SOP_EXEC') ?? []) as unknown as SopExecutionRecord[]),
+            deliveryJobs: sortNewest((byKind.get('DELIVERY_JOB') ?? []) as unknown as DeliveryJob[]),
+            customerMemberships: ((byKind.get('LOYALTY_MEMBER') ?? []) as unknown as CustomerMembership[]).sort(
+              (a, b) => finiteNum(b.updatedAt, 0) - finiteNum(a.updatedAt, 0)
+            ),
+            loyaltyTransactions: sortNewest((byKind.get('LOYALTY_TX') ?? []) as unknown as LoyaltyTransaction[]),
+            customerFeedback: sortNewest((byKind.get('FEEDBACK') ?? []) as unknown as CustomerFeedback[]),
+            referralRecords: sortNewest((byKind.get('REFERRAL') ?? []) as unknown as ReferralRecord[]),
+            anomalyAlerts: ((byKind.get('ANOMALY_ALERT') ?? []) as unknown as AnomalyAlert[]).sort(
+              (a, b) => finiteNum(b.detectedAt, 0) - finiteNum(a.detectedAt, 0)
+            ),
+            aiAssessments: sortNewest((byKind.get('AI_ASSESSMENT') ?? []) as unknown as AiShoeAssessment[]),
+            marketingAgentSettings:
+              (configResults.get('marketingConfig')?.dataMap as MarketingAgentSettings | undefined) ?? undefined,
+            marketingResearchJobs: sortNewest((byKind.get('MKT_JOB') ?? []) as unknown as MarketingResearchJob[]),
+            marketingResearchSources: ((byKind.get('MKT_SOURCE') ?? []) as unknown as MarketingResearchSource[]).sort(
+              (a, b) => finiteNum(b.accessedAt, 0) - finiteNum(a.accessedAt, 0)
+            ),
+            marketingReports: sortNewest((byKind.get('MKT_REPORT') ?? []) as unknown as MarketingReport[]),
+            marketingInsights: sortNewest((byKind.get('MKT_INSIGHT') ?? []) as unknown as MarketingInsight[]),
+            marketingRecommendations: sortNewest(
+              (byKind.get('MKT_REC') ?? []) as unknown as MarketingRecommendation[]
+            ),
+            marketingCampaigns: sortNewest((byKind.get('MKT_CAMPAIGN') ?? []) as unknown as MarketingCampaignDraft[]),
+            marketingExperiments: sortNewest((byKind.get('MKT_EXPERIMENT') ?? []) as unknown as MarketingExperiment[]),
+            marketingAgentLogs: sortNewest((byKind.get('MKT_LOG') ?? []) as unknown as MarketingAgentLog[]),
+          };
+        })()
+      : {}),
   };
 
   const pinRecords =
@@ -2162,8 +3268,154 @@ export async function loadBackupPayloadFromFirestore(
 
   return {
     exportedAt: Date.now(),
-    schemaVersion: 4,
+    schemaVersion: 5,
     snapshot,
     pinRecords,
+  };
+}
+
+const CHUNKABLE_STATE_ARRAY_KEYS: Array<keyof PersistedState> = [
+  'orders',
+  'shoes',
+  'assignments',
+  'customers',
+  'workPhotos',
+  'orderPhotos',
+  'earnings',
+  'payrolls',
+  'payrollPayments',
+  'adjustments',
+  'qcInspections',
+  'stageHistory',
+  'notifications',
+  'queueOverrides',
+  'productionAuditLogs',
+  'auditLogs',
+  'operatingExpenses',
+  'otherFinancialEntries',
+  'financialSnapshots',
+  'holdRequests',
+  'reworkRecords',
+  'inventoryMovements',
+  'pairInventoryUsage',
+  'paymentTransactions',
+  'archiveBatches',
+  'whatsappLogs',
+  'googleSyncLogs',
+  'cashTransactions',
+  'financialBudgets',
+  'budgetRevisions',
+  'materialConsumptionRecords',
+  'sopExecutionRecords',
+  'deliveryJobs',
+  'customerMemberships',
+  'loyaltyTransactions',
+  'customerFeedback',
+  'referralRecords',
+  'anomalyAlerts',
+  'aiAssessments',
+  'marketingResearchJobs',
+  'marketingResearchSources',
+  'marketingReports',
+  'marketingInsights',
+  'marketingRecommendations',
+  'marketingCampaigns',
+  'marketingExperiments',
+  'marketingAgentLogs',
+];
+
+const CHUNKABLE_KEY_SET = new Set<string>(CHUNKABLE_STATE_ARRAY_KEYS as string[]);
+
+export interface ChunkedRestorePlan {
+  basePayload: Record<string, unknown>;
+  appendSlices: Array<Partial<PersistedState>>;
+  totalEstimatedBytes: number;
+}
+
+/**
+ * Splits a multi-hundred-MB backup/cloud payload into a base payload (<= maxChunkBytes)
+ * for `/api/backup/restore` and sequential append slices (each <= maxChunkBytes)
+ * for `/api/backup/restore-append`, avoiding HTTP 413 limits (such as Cloud Run's 32 MiB ceiling)
+ * and avoiding V8 `RangeError: Invalid string length` on huge single-payload JSON serialization.
+ */
+export function splitBackupPayloadIntoHttpChunks(
+  rawPayload: unknown,
+  maxChunkBytes = MAX_HTTP_RESTORE_CHUNK_BYTES
+): ChunkedRestorePlan {
+  if (!rawPayload || typeof rawPayload !== 'object') {
+    return { basePayload: {}, appendSlices: [], totalEstimatedBytes: 0 };
+  }
+
+  const rootObj = rawPayload as Record<string, unknown>;
+  const hasSnapshotWrapper =
+    Boolean(rootObj.snapshot) && typeof rootObj.snapshot === 'object' && !Array.isArray(rootObj.snapshot);
+  const sourceState = (hasSnapshotWrapper ? rootObj.snapshot : rootObj) as Record<string, unknown>;
+
+  const baseState: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(sourceState)) {
+    if (!CHUNKABLE_KEY_SET.has(k)) {
+      baseState[k] = v;
+    } else if (Array.isArray(v)) {
+      baseState[k] = [];
+    }
+  }
+
+  const basePayload: Record<string, unknown> = hasSnapshotWrapper
+    ? {
+        ...rootObj,
+        snapshot: baseState,
+      }
+    : baseState;
+
+  let baseBytes = estimateUtf8Bytes(basePayload);
+  let totalEstimatedBytes = baseBytes;
+  const appendSlices: Array<Partial<PersistedState>> = [];
+  let currentSlice: Record<string, unknown[]> | null = null;
+  let currentSliceBytes = 0;
+  let currentSliceItemCount = 0;
+
+  for (const key of CHUNKABLE_STATE_ARRAY_KEYS) {
+    const rawArr = sourceState[key as string];
+    if (!Array.isArray(rawArr) || rawArr.length === 0) continue;
+
+    for (const item of rawArr) {
+      const itemBytes = estimateUtf8Bytes(item) + 64;
+      totalEstimatedBytes += itemBytes;
+
+      if (appendSlices.length === 0 && !currentSlice && baseBytes + itemBytes <= maxChunkBytes) {
+        (baseState[key as string] as unknown[]).push(item);
+        baseBytes += itemBytes;
+        continue;
+      }
+
+      if (currentSlice && currentSliceItemCount > 0 && currentSliceBytes + itemBytes > maxChunkBytes) {
+        appendSlices.push(currentSlice as unknown as Partial<PersistedState>);
+        currentSlice = null;
+        currentSliceBytes = 0;
+        currentSliceItemCount = 0;
+      }
+
+      if (!currentSlice) {
+        currentSlice = {};
+        currentSliceBytes = 64;
+        currentSliceItemCount = 0;
+      }
+      if (!currentSlice[key as string]) {
+        currentSlice[key as string] = [];
+      }
+      currentSlice[key as string].push(item);
+      currentSliceBytes += itemBytes;
+      currentSliceItemCount += 1;
+    }
+  }
+
+  if (currentSlice && currentSliceItemCount > 0) {
+    appendSlices.push(currentSlice as unknown as Partial<PersistedState>);
+  }
+
+  return {
+    basePayload,
+    appendSlices,
+    totalEstimatedBytes,
   };
 }

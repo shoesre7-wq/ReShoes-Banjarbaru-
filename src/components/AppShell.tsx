@@ -52,6 +52,17 @@ interface NavEntry {
   managerOnly?: boolean;
 }
 
+interface NavGroup {
+  key: string;
+  label: string;
+  items: NavEntry[];
+  ownerOnly?: boolean;
+  managerOnly?: boolean;
+  defaultOpen?: boolean;
+}
+
+const NAV_GROUP_STORAGE_KEY = 'reshoes_sidebar_groups_v1';
+
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
     state,
@@ -80,6 +91,21 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [notifOpen, setNotifOpen] = useState(false);
   const [ownerSwitchOpen, setOwnerSwitchOpen] = useState(false);
   const [switchingUser, setSwitchingUser] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(NAV_GROUP_STORAGE_KEY) : null;
+      if (saved) return JSON.parse(saved) as Record<string, boolean>;
+    } catch {
+      // Ignore storage read errors
+    }
+    return {
+      ops: true,
+      pos_crm: true,
+      catalog_team: false,
+      owner_bi: true,
+      reports_sys: false,
+    };
+  });
 
   const handleOwnerSwitch = async (targetId: string) => {
     setSwitchingUser(true);
@@ -110,6 +136,17 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     () => state.holdRequests.reduce((acc, h) => (h.status === 'PENDING' ? acc + 1 : acc), 0),
     [state.holdRequests]
   );
+  const openAnomalyCount = useMemo(
+    () => (state.anomalyAlerts ?? []).filter((a) => a.status === 'OPEN' || a.status === 'INVESTIGATING').length,
+    [state.anomalyAlerts]
+  );
+  const pendingMarketingCount = useMemo(
+    () =>
+      (state.marketingRecommendations ?? []).filter((r) => r.status === 'NEED_OWNER_APPROVAL' || r.status === 'PROPOSED')
+        .length +
+      (state.marketingCampaigns ?? []).filter((c) => c.status === 'PENDING_OWNER_APPROVAL').length,
+    [state.marketingCampaigns, state.marketingRecommendations]
+  );
 
   const primaryBottomTabs: NavEntry[] = isManager
     ? [
@@ -127,35 +164,114 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         { id: 'audit_profile', label: 'Akun', icon: <ShieldCheck className="h-4 w-4" /> },
       ];
 
-  const managementNav: NavEntry[] = [
-    { id: 'production_control_center', label: 'Production Control Center', icon: <Sliders className="h-4 w-4" />, badge: pendingHoldCount, managerOnly: true },
-    { id: 'waiting_list', label: 'Waiting List Tahap', icon: <ListChecks className="h-4 w-4" />, badge: readyQueueCount },
-    { id: 'tasks', label: 'Daftar Tugas Kerja', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
-    { id: 'orders', label: 'Order & POS', icon: <ShoppingBag className="h-4 w-4" />, managerOnly: true },
-    { id: 'customers', label: 'Database Customer', icon: <UserCheck className="h-4 w-4" />, managerOnly: true },
-    { id: 'partners', label: 'Mitra B2B / Reseller', icon: <Building2 className="h-4 w-4" />, managerOnly: true },
-    { id: 'services', label: 'Master Layanan & Katalog', icon: <Layers className="h-4 w-4" />, managerOnly: true },
-    { id: 'inventory', label: 'Persediaan Bahan', icon: <Package className="h-4 w-4" />, badge: reorderCount, managerOnly: true },
-    { id: 'technicians', label: 'Tim Teknisi', icon: <Users className="h-4 w-4" />, managerOnly: true },
-    { id: 'pos_printer_wa', label: 'Printer & WhatsApp', icon: <Printer className="h-4 w-4" />, managerOnly: true },
-    { id: 'payroll_summary', label: 'Ringkasan Payroll', icon: <DollarSign className="h-4 w-4" />, managerOnly: true },
-    { id: 'reports', label: 'Laporan Operasional', icon: <FileText className="h-4 w-4" />, managerOnly: true },
-    { id: 'archive', label: 'Arsip & Reset Bulanan', icon: <Archive className="h-4 w-4" />, managerOnly: true },
-    { id: 'owner_financial_center', label: 'Owner Financial Center', icon: <BarChart3 className="h-4 w-4" />, ownerOnly: true },
-    { id: 'uwsae_audit', label: 'UWSAE Audit Engine', icon: <Activity className="h-4 w-4" />, managerOnly: true },
-    { id: 'system_architecture', label: 'Workflow & Framework', icon: <GitBranch className="h-4 w-4" /> },
-    { id: 'audit_profile', label: 'Akun, Tema & Audit', icon: <ShieldCheck className="h-4 w-4" /> },
-  ];
+  const navGroups: NavGroup[] = useMemo(() => {
+    const groups: NavGroup[] = [
+      {
+        key: 'ops',
+        label: 'Operasional Produksi',
+        defaultOpen: true,
+        items: [
+          { id: 'dashboard', label: 'Beranda', icon: <Home className="h-4 w-4" /> },
+          { id: 'production_queue', label: 'Antrean FIFO', icon: <Workflow className="h-4 w-4" />, badge: readyQueueCount },
+          { id: 'production_control_center', label: 'Production Control', icon: <Sliders className="h-4 w-4" />, badge: pendingHoldCount, managerOnly: true },
+          { id: 'qc', label: 'QC Inspection', icon: <CheckCircle2 className="h-4 w-4" />, badge: pendingQcCount, managerOnly: true },
+          { id: 'waiting_list', label: 'Waiting List Tahap', icon: <ListChecks className="h-4 w-4" />, badge: readyQueueCount },
+          { id: 'tasks', label: 'Daftar Tugas Kerja', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
+          ...(!isManager ? [{ id: 'finance' as AppScreenId, label: 'Upah & Riwayat', icon: <Wallet className="h-4 w-4" /> }] : []),
+        ],
+      },
+      {
+        key: 'pos_crm',
+        label: 'Order, Kasir & Pelanggan',
+        managerOnly: true,
+        defaultOpen: true,
+        items: [
+          { id: 'orders', label: 'Order & POS', icon: <ShoppingBag className="h-4 w-4" />, managerOnly: true },
+          { id: 'customers', label: 'Database Customer', icon: <UserCheck className="h-4 w-4" />, managerOnly: true },
+          { id: 'partners', label: 'Mitra B2B / Reseller', icon: <Building2 className="h-4 w-4" />, managerOnly: true },
+          { id: 'finance', label: 'Keuangan & Upah', icon: <Wallet className="h-4 w-4" />, managerOnly: true },
+          { id: 'pos_printer_wa', label: 'Printer & WhatsApp', icon: <Printer className="h-4 w-4" />, managerOnly: true },
+        ],
+      },
+      {
+        key: 'catalog_team',
+        label: 'Katalog, Stok & Tim',
+        managerOnly: true,
+        defaultOpen: false,
+        items: [
+          { id: 'services', label: 'Master Layanan & Katalog', icon: <Layers className="h-4 w-4" />, managerOnly: true },
+          { id: 'inventory', label: 'Persediaan Bahan', icon: <Package className="h-4 w-4" />, badge: reorderCount, managerOnly: true },
+          { id: 'technicians', label: 'Tim Teknisi', icon: <Users className="h-4 w-4" />, managerOnly: true },
+        ],
+      },
+      {
+        key: 'owner_bi',
+        label: 'Owner Command Center',
+        ownerOnly: true,
+        defaultOpen: true,
+        items: [
+          {
+            id: 'owner_financial_center',
+            label: 'Owner Command Center',
+            icon: <BarChart3 className="h-4 w-4 text-[var(--brand-gold)]" />,
+            badge: openAnomalyCount + pendingMarketingCount,
+            ownerOnly: true,
+          },
+        ],
+      },
+      {
+        key: 'reports_sys',
+        label: 'Laporan, Arsip & Sistem',
+        defaultOpen: false,
+        items: [
+          { id: 'payroll_summary', label: 'Ringkasan Payroll', icon: <DollarSign className="h-4 w-4" />, managerOnly: true },
+          { id: 'reports', label: 'Laporan Operasional', icon: <FileText className="h-4 w-4" />, managerOnly: true },
+          { id: 'archive', label: 'Arsip & Reset Bulanan', icon: <Archive className="h-4 w-4" />, managerOnly: true },
+          { id: 'uwsae_audit', label: 'UWSAE Audit Engine', icon: <Activity className="h-4 w-4" />, managerOnly: true },
+          { id: 'system_architecture', label: 'Workflow & Framework', icon: <GitBranch className="h-4 w-4" /> },
+          { id: 'audit_profile', label: 'Akun, Tema & Audit', icon: <ShieldCheck className="h-4 w-4" /> },
+        ],
+      },
+    ];
 
-  const visibleManagementNav = managementNav.filter((item) => {
-    if (item.ownerOnly && !isOwner) return false;
-    if (item.managerOnly && !isManager) return false;
-    return true;
-  });
+    return groups
+      .filter((g) => {
+        if (g.ownerOnly && !isOwner) return false;
+        if (g.managerOnly && !isManager) return false;
+        return true;
+      })
+      .map((g) => ({
+        ...g,
+        items: g.items.filter((item) => {
+          if (item.ownerOnly && !isOwner) return false;
+          if (item.managerOnly && !isManager) return false;
+          return true;
+        }),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [activeTaskCount, isManager, isOwner, openAnomalyCount, pendingHoldCount, pendingMarketingCount, pendingQcCount, readyQueueCount, reorderCount]);
+
+  const toggleGroup = (key: string) => {
+    setOpenGroups((prev) => {
+      const next = { ...prev, [key]: !(prev[key] ?? true) };
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(NAV_GROUP_STORAGE_KEY, JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage write errors
+      }
+      return next;
+    });
+  };
 
   const navigate = (id: AppScreenId) => {
     setCurrentScreen(id);
     setMobileDrawerOpen(false);
+    const parentGroup = navGroups.find((g) => g.items.some((i) => i.id === id));
+    if (parentGroup && !openGroups[parentGroup.key]) {
+      setOpenGroups((prev) => ({ ...prev, [parentGroup.key]: true }));
+    }
   };
 
   const handleNotificationClick = (notif: ProductionNotification) => {
@@ -174,7 +290,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         key={entry.id}
         type="button"
         onClick={() => navigate(entry.id)}
-        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold transition-colors ${
+        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-left text-xs font-semibold transition-colors ${
           active
             ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
             : 'text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--text-primary)]'
@@ -198,6 +314,39 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       </button>
     );
   };
+
+  const renderNavGroups = () => (
+    <div className="space-y-2.5">
+      {navGroups.map((group) => {
+        const hasActiveChild = group.items.some((i) => i.id === currentScreen);
+        const isOpen = (openGroups[group.key] ?? group.defaultOpen ?? true) || hasActiveChild;
+        const groupBadge = group.items.reduce((s, i) => s + (i.badge ?? 0), 0);
+        return (
+          <div
+            key={group.key}
+            className="rounded-xl border border-[var(--border-default)]/60 bg-[var(--surface-secondary)]/35 p-1.5"
+          >
+            <button
+              type="button"
+              onClick={() => toggleGroup(group.key)}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[10px] font-extrabold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <span className="truncate">{group.label}</span>
+              <span className="flex shrink-0 items-center gap-1.5">
+                {!isOpen && groupBadge > 0 && (
+                  <span className="font-mono-num rounded bg-[var(--primary-tint)] px-1.5 py-px text-[9px] font-bold text-[var(--warning)]">
+                    {groupBadge}
+                  </span>
+                )}
+                <span className="text-[11px] font-bold leading-none">{isOpen ? '−' : '+'}</span>
+              </span>
+            </button>
+            {isOpen && <div className="mt-1 space-y-0.5">{group.items.map(renderNavButton)}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
 
   return (
     <div className="bg-grain-canvas min-h-screen overflow-x-hidden bg-[var(--bg)] text-[var(--text-primary)]">
@@ -226,7 +375,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       )}
 
       <div className="relative z-10 flex min-h-screen">
-        <aside className="no-print hidden w-60 shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--surface-primary)] lg:flex">
+        <aside className="no-print hidden w-64 shrink-0 flex-col border-r border-[var(--border-default)] bg-[var(--surface-primary)] lg:flex">
           <div className="flex items-center gap-2.5 border-b border-[var(--border-default)] px-3.5 py-3">
             <img
               src="/images/reshoes-logo.png"
@@ -243,21 +392,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </div>
           </div>
 
-          <div className="flex-1 space-y-4 overflow-y-auto px-2.5 py-3">
-            <div>
-              <div className="mb-1.5 px-3 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                Operasional Produksi
-              </div>
-              <div className="space-y-1">{primaryBottomTabs.map(renderNavButton)}</div>
-            </div>
-
-            <div>
-              <div className="mb-1.5 px-3 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                {isManager ? 'Manajemen & Owner' : 'Pengaturan & Daftar'}
-              </div>
-              <div className="space-y-1">{visibleManagementNav.map(renderNavButton)}</div>
-            </div>
-          </div>
+          <div className="flex-1 overflow-y-auto px-2.5 py-3">{renderNavGroups()}</div>
 
           <div className="border-t border-[var(--border-default)] p-3">
             <div className="mb-2.5 flex items-center justify-between rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
@@ -328,15 +463,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   <X className="h-5 w-5" />
                 </button>
               </div>
-              <div className="flex-1 space-y-4 overflow-y-auto p-3">
-                <div className="space-y-1">{primaryBottomTabs.map(renderNavButton)}</div>
-                <div className="border-t border-[var(--divider-subtle)] pt-3">
-                  <div className="mb-1.5 px-3 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                    Menu Lainnya
-                  </div>
-                  <div className="space-y-1">{visibleManagementNav.map(renderNavButton)}</div>
-                </div>
-              </div>
+              <div className="flex-1 overflow-y-auto p-3">{renderNavGroups()}</div>
               <div className="border-t border-[var(--border-default)] p-3 space-y-2">
                 {isOwnerSession && (
                   <div className="space-y-1.5 rounded-xl border border-[var(--brand-gold)]/30 bg-[var(--primary-tint)]/20 p-2">
@@ -403,7 +530,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                     }`}
                   >
                     <BarChart3 className="h-3.5 w-3.5" />
-                    Owner Financial Center
+                    Owner Command Center
                   </button>
                 )}
               </div>

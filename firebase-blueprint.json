@@ -1162,7 +1162,9 @@
             "whatsappTemplates",
             "partners",
             "invites",
-            "ownerPinRecords"
+            "ownerPinRecords",
+            "biConfig",
+            "marketingConfig"
           ]
         },
         "dataMap": {
@@ -1237,7 +1239,27 @@
             "PAYMENT_TX",
             "ARCHIVE_BATCH",
             "WA_LOG",
-            "GOOGLE_SYNC"
+            "GOOGLE_SYNC",
+            "CASH_TX",
+            "BUDGET",
+            "BUDGET_REV",
+            "MAT_CONSUMPTION",
+            "SOP_EXEC",
+            "DELIVERY_JOB",
+            "LOYALTY_MEMBER",
+            "LOYALTY_TX",
+            "FEEDBACK",
+            "REFERRAL",
+            "ANOMALY_ALERT",
+            "AI_ASSESSMENT",
+            "MKT_JOB",
+            "MKT_SOURCE",
+            "MKT_REPORT",
+            "MKT_INSIGHT",
+            "MKT_REC",
+            "MKT_CAMPAIGN",
+            "MKT_EXPERIMENT",
+            "MKT_LOG"
           ]
         },
         "entityId": {

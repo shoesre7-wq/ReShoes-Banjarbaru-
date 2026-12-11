@@ -6,7 +6,6 @@ import {
   BarChart3,
   Bell,
   Building2,
-  CalendarRange,
   CheckCircle2,
   ClipboardList,
   DollarSign,
@@ -20,14 +19,15 @@ import {
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
-  Sparkles,
   UserSquare2,
   Users,
   Wallet,
+  Workflow,
 } from 'lucide-react';
 import {
   KpiMetricCard,
   ReShoesCard,
+  ResponsiveSvgChart,
   SectionHeader,
   StatusBadge,
   getStatusToneAndLabel,
@@ -57,11 +57,10 @@ export const DashboardScreen: React.FC = () => {
     isOwner,
     setCurrentScreen,
     ownerAnalytics,
-    loadDemoWorkshopData,
-    loadFullMonthSimulationData,
   } = useReShoes();
 
-  const [simulatingMonth, setSimulatingMonth] = useState(false);
+  const [chartMetricMode, setChartMetricMode] = useState<'REVENUE' | 'VOLUME'>('REVENUE');
+  const [chartVisualType, setChartVisualType] = useState<'bar' | 'line'>('bar');
 
   const currentMonth = currentPeriodMonth();
   const nonArchivedOrders = useMemo(() => state.orders.filter((o) => !o.archived), [state.orders]);
@@ -322,6 +321,165 @@ export const DashboardScreen: React.FC = () => {
       ? 'Kas masuk bulan ini'
       : 'Upah saya bulan ini';
 
+  // 10-Day Trend Data for Modern Visual Chart
+  const dailyTrendChartData = useMemo(() => {
+    const daysCount = 10;
+    const msPerDay = 86_400_000;
+    const todayStart = new Date(now);
+    todayStart.setHours(0, 0, 0, 0);
+    const baseMs = todayStart.getTime();
+
+    const buckets: Array<{
+      label: string;
+      revenueRp: number;
+      cashInRp: number;
+      pairsIn: number;
+      pairsDone: number;
+    }> = [];
+
+    for (let i = daysCount - 1; i >= 0; i -= 1) {
+      const startMs = baseMs - i * msPerDay;
+      const endMs = startMs + msPerDay;
+      const d = new Date(startMs);
+      const label = d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
+
+      let revenueRp = 0;
+      let cashInRp = 0;
+      let pairsIn = 0;
+      for (const order of nonArchivedOrders) {
+        if (order.createdAt >= startMs && order.createdAt < endMs) {
+          revenueRp += Math.max(0, order.totalBillRp);
+          cashInRp += Math.max(0, order.amountPaidRp);
+          pairsIn += Math.max(0, order.totalShoes);
+        }
+      }
+
+      let pairsDone = 0;
+      for (const shoe of state.shoes) {
+        if (!shoe.archived && shoe.status === 'COMPLETED' && shoe.updatedAt >= startMs && shoe.updatedAt < endMs) {
+          pairsDone += 1;
+        }
+      }
+
+      buckets.push({
+        label,
+        revenueRp,
+        cashInRp,
+        pairsIn,
+        pairsDone,
+      });
+    }
+
+    return buckets;
+  }, [nonArchivedOrders, now, state.shoes]);
+
+  // 5 Isolated FIFO Service Line Visual Pipeline Metrics
+  const fifoPipelineMetrics = useMemo(() => {
+    const palette: Record<ServiceCode, string> = {
+      REGLUE: '#F5C744',
+      DEEP_CLEAN: '#38BDF8',
+      REPAINT: '#A78BFA',
+      UNYELLOWING: '#22C55E',
+      SWAP_SOLE: '#F97316',
+    };
+    const codes: ServiceCode[] = ['REGLUE', 'DEEP_CLEAN', 'REPAINT', 'UNYELLOWING', 'SWAP_SOLE'];
+    return codes.map((code) => {
+      const shoesInLine = state.shoes.filter((s) => !s.archived && s.serviceCode === code);
+      const completedCount = shoesInLine.filter((s) => s.status === 'COMPLETED').length;
+      const openAssignments = state.assignments.filter(
+        (a) =>
+          !a.archived &&
+          a.serviceCode === code &&
+          (a.status === 'READY' || a.status === 'CLAIMED' || a.status === 'IN_PROGRESS' || a.status === 'PENDING_QC')
+      ).length;
+      const waitingQueueCount = state.assignments.filter(
+        (a) => !a.archived && a.serviceCode === code && a.status === 'WAITING'
+      ).length;
+      const effectiveOpenSlots = Math.min(5, openAssignments);
+      const slotLoadPct = Math.min(100, Math.round((effectiveOpenSlots / 5) * 100));
+
+      return {
+        code,
+        label: SERVICE_CODE_LABELS[code],
+        color: palette[code],
+        totalPairs: shoesInLine.length,
+        openSlots: effectiveOpenSlots,
+        waitingCount: waitingQueueCount,
+        completedCount,
+        slotLoadPct,
+      };
+    });
+  }, [state.assignments, state.shoes]);
+
+  // Service Mix Donut Chart Data
+  const serviceMixDonutData = useMemo(
+    () =>
+      fifoPipelineMetrics.map((line) => ({
+        label: line.label,
+        value: line.totalPairs,
+        color: line.color,
+      })),
+    [fifoPipelineMetrics]
+  );
+
+  // Operational Health & SLA Gauges
+  const operationalGauges = useMemo(() => {
+    const totalQc = state.qcInspections.length;
+    const passedQc = state.qcInspections.filter((q) => q.result === 'APPROVED').length;
+    const qcYieldPct = totalQc > 0 ? Math.round((passedQc / totalQc) * 100) : 100;
+
+    const totalActiveShoes = activeShoes.length;
+    const onTimeShoes = Math.max(0, totalActiveShoes - deadlineAlerts.overdue);
+    const slaHealthPct = totalActiveShoes > 0 ? Math.round((onTimeShoes / totalActiveShoes) * 100) : 100;
+
+    const activeTechsCount = state.technicians.filter((t) => t.active).length;
+    const totalMaxCapacity = Math.max(1, activeTechsCount * 3);
+    const busyAssignmentsCount = state.assignments.filter(
+      (a) => !a.archived && (a.status === 'CLAIMED' || a.status === 'IN_PROGRESS' || a.status === 'REWORK')
+    ).length;
+    const techUtilizationPct = Math.min(100, Math.round((busyAssignmentsCount / totalMaxCapacity) * 100));
+
+    const activeSkus = state.inventoryItems.filter((i) => i.active).length;
+    const healthySkus = Math.max(0, activeSkus - lowStockCount);
+    const inventoryHealthPct = activeSkus > 0 ? Math.round((healthySkus / activeSkus) * 100) : 100;
+
+    return {
+      qcYieldPct,
+      totalQc,
+      slaHealthPct,
+      onTimeShoes,
+      totalActiveShoes,
+      techUtilizationPct,
+      busyAssignmentsCount,
+      activeTechsCount,
+      inventoryHealthPct,
+      healthySkus,
+      activeSkus,
+    };
+  }, [
+    activeShoes.length,
+    deadlineAlerts.overdue,
+    lowStockCount,
+    state.assignments,
+    state.inventoryItems,
+    state.qcInspections,
+    state.technicians,
+  ]);
+
+  // Flowing Indonesian Executive Pulse Narrative without unnecessary punctuation
+  const executivePulseParagraph = useMemo(() => {
+    const reglueLine = fifoPipelineMetrics.find((m) => m.code === 'REGLUE');
+    const reglueOpen = reglueLine?.openSlots ?? 0;
+    const reglueWait = reglueLine?.waitingCount ?? 0;
+    return `Operasional workshop ReShoes Banjarbaru saat ini mengelola ${nonArchivedOrders.length} order aktif dan selesai dengan ${activeShoes.length} pasang sepatu berada pada jalur restorasi serta tingkat kepatuhan tenggat waktu SLA sebesar ${operationalGauges.slaHealthPct} persen. Pada mesin antrean produksi lima jalur terisolasi, layanan unggulan Reglue mengisi ${reglueOpen} dari lima slot FIFO window aktif dengan ${reglueWait} pasang sepatu berada di dalam waiting list, sementara tingkat kelulusan Quality Control first pass yield tercatat pada angka ${operationalGauges.qcYieldPct} persen. Seluruh mutasi transaksi di kasir, progres tahapan teknisi, dan perhitungan upah tetap dua puluh ribu rupiah per pasang sepatu tersinkronisasi secara otomatis melalui arsitektur Single Source of Truth berkapasitas ratusan megabyte tanpa menghambat kelancaran antarmuka pengguna.`;
+  }, [
+    activeShoes.length,
+    fifoPipelineMetrics,
+    nonArchivedOrders.length,
+    operationalGauges.qcYieldPct,
+    operationalGauges.slaHealthPct,
+  ]);
+
   return (
     <div className="space-y-4 sm:space-y-5">
       {/* Compact Brand Header Banner */}
@@ -349,7 +507,7 @@ export const DashboardScreen: React.FC = () => {
             </h1>
             <p className="mt-0.5 line-clamp-2 text-xs text-[#D9E0E5]">
               {isManager
-                ? 'Ringkasan order, antrean produksi FIFO, QC, dan performa pendapatan workshop.'
+                ? 'Dashboard visual eksekutif untuk memantau tren pendapatan, kapasitas 5 jalur FIFO, Quality Control, dan arus kas workshop.'
                 : 'Ambil tahap dari antrean FIFO, dokumentasikan pekerjaan, dan kirim ke Quality Control.'}
             </p>
           </div>
@@ -365,37 +523,6 @@ export const DashboardScreen: React.FC = () => {
                 Input Order Baru
               </button>
             )}
-            {state.orders.length === 0 && isManager && (
-              <>
-                <button
-                  type="button"
-                  disabled={simulatingMonth}
-                  onClick={async () => {
-                    setSimulatingMonth(true);
-                    try {
-                      await loadFullMonthSimulationData(false);
-                    } finally {
-                      setSimulatingMonth(false);
-                    }
-                  }}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/25 bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20 disabled:opacity-60"
-                >
-                  <CalendarRange className="h-3.5 w-3.5 text-[#F5C744]" />
-                  {simulatingMonth ? 'Menyiapkan...' : 'Simulasi 30 Hari'}
-                </button>
-                <button
-                  type="button"
-                  disabled={simulatingMonth}
-                  onClick={() => {
-                    void loadDemoWorkshopData(false);
-                  }}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/25 bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20 disabled:opacity-60"
-                >
-                  <Sparkles className="h-3.5 w-3.5 text-[#F5C744]" />
-                  Demo 3 Order
-                </button>
-              </>
-            )}
             {isOwner && (
               <button
                 type="button"
@@ -403,9 +530,17 @@ export const DashboardScreen: React.FC = () => {
                 className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/25 bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20"
               >
                 <BarChart3 className="h-3.5 w-3.5 text-[#F5C744]" />
-                Financial Center
+                Owner Command Center
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setCurrentScreen('system_architecture')}
+              className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-white/25 bg-white/10 px-3 py-2 text-xs font-semibold text-white hover:bg-white/20"
+            >
+              <Workflow className="h-3.5 w-3.5 text-[#38BDF8]" />
+              Workflow &amp; Arsitektur AI
+            </button>
           </div>
         </div>
       </div>
@@ -508,6 +643,247 @@ export const DashboardScreen: React.FC = () => {
           icon={<Wallet className="h-4 w-4" />}
           onClick={() => setCurrentScreen(isOwner ? 'owner_financial_center' : 'finance')}
         />
+      </div>
+
+      {/* Modern Professional Visual Analytics Section */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        {/* Left 7 Columns: Interactive 10-Day Revenue & Pair Volume Chart + Executive Flowing Prose */}
+        <div className="space-y-4 xl:col-span-7">
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--brand-gold)]">
+                  Visual Telemetry &amp; Performance Analytics
+                </div>
+                <h2 className="text-sm font-extrabold text-[var(--text-primary)] sm:text-base">
+                  {chartMetricMode === 'REVENUE'
+                    ? 'Tren Tagihan Order vs Kas Masuk (10 Hari Terakhir)'
+                    : 'Tren Pasang Sepatu Masuk vs Selesai QC (10 Hari Terakhir)'}
+                </h2>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setChartMetricMode('REVENUE')}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                    chartMetricMode === 'REVENUE'
+                      ? 'border-[var(--brand-gold)] bg-[var(--brand-gold)] text-[#031827]'
+                      : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Pendapatan (Rp)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChartMetricMode('VOLUME')}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                    chartMetricMode === 'VOLUME'
+                      ? 'border-[var(--brand-gold)] bg-[var(--brand-gold)] text-[#031827]'
+                      : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Volume Sepatu
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChartVisualType((prev) => (prev === 'bar' ? 'line' : 'bar'))}
+                  className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--brand-gold)]"
+                >
+                  Mode: {chartVisualType === 'bar' ? 'Batang' : 'Garis'}
+                </button>
+              </div>
+            </div>
+
+            <ResponsiveSvgChart
+              title={
+                chartMetricMode === 'REVENUE'
+                  ? 'Perbandingan Nilai Order & Pembayaran Diterima'
+                  : 'Perbandingan Sepatu Masuk & Sepatu Lulus QC'
+              }
+              subtitle="Data real-time dari transaksi POS dan meja Quality Control"
+              type={chartVisualType}
+              isCurrency={chartMetricMode === 'REVENUE'}
+              primaryLabel={chartMetricMode === 'REVENUE' ? 'Total Tagihan' : 'Sepatu Masuk'}
+              secondaryLabel={chartMetricMode === 'REVENUE' ? 'Kas Diterima' : 'Selesai QC'}
+              primaryColor="#F5C744"
+              secondaryColor="#38BDF8"
+              data={dailyTrendChartData.map((d) => ({
+                label: d.label,
+                value: chartMetricMode === 'REVENUE' ? d.revenueRp : d.pairsIn,
+                secondaryValue: chartMetricMode === 'REVENUE' ? d.cashInRp : d.pairsDone,
+              }))}
+            />
+
+            {/* Flowing Indonesian Executive Narrative inside the Visual Analytics card */}
+            <div className="mt-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
+                  Ringkasan Eksekutif Operasional &amp; Arsitektur
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCurrentScreen('system_architecture')}
+                  className="text-[11px] font-bold text-[var(--info)] hover:underline"
+                >
+                  Buka Riset Arsitektur AI
+                </button>
+              </div>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-primary)]">
+                {executivePulseParagraph}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Right 5 Columns: 5-Line FIFO Capacity Monitor & Operational Health Gauges */}
+        <div className="space-y-4 xl:col-span-5">
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--brand-gold)]">
+                  FIFO 5-Pair Window Monitor
+                </div>
+                <h3 className="text-sm font-extrabold text-[var(--text-primary)]">
+                  Kapasitas 5 Jalur Produksi Terisolasi
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCurrentScreen('production_queue')}
+                className="text-xs font-bold text-[var(--primary)] hover:underline"
+              >
+                Buka Antrean
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {fifoPipelineMetrics.map((line) => (
+                <button
+                  key={line.code}
+                  type="button"
+                  onClick={() => setCurrentScreen('production_queue')}
+                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-left transition hover:border-[var(--brand-gold)]/50"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 font-bold text-[var(--text-primary)]">
+                      <span
+                        className="h-2.5 w-2.5 rounded-xs"
+                        style={{ backgroundColor: line.color }}
+                      />
+                      <span>{line.label}</span>
+                    </div>
+                    <div className="flex items-center gap-2 font-mono-num text-[11px]">
+                      <span className="font-extrabold text-[var(--text-primary)]">
+                        {line.openSlots}/5 Slot FIFO
+                      </span>
+                      <span className="text-[var(--text-muted)]">•</span>
+                      <span className="font-semibold text-[var(--info)]">
+                        {line.waitingCount} Antre
+                      </span>
+                      <span className="text-[var(--text-muted)]">•</span>
+                      <span className="font-semibold text-[var(--success)]">
+                        {line.completedCount} Selesai
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--surface-primary)]">
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${Math.max(6, line.slotLoadPct)}%`,
+                        backgroundColor: line.color,
+                      }}
+                    />
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 4 Visual Operational Health Gauges + Service Mix Donut */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
+              <div className="flex items-center justify-between text-[11px] font-bold text-[var(--text-secondary)]">
+                <span>QC First-Pass Yield</span>
+                <span className="font-mono-num text-xs font-extrabold text-[var(--success)]">
+                  {operationalGauges.qcYieldPct}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
+                <div
+                  className="h-full rounded-full bg-[#22C55E]"
+                  style={{ width: `${operationalGauges.qcYieldPct}%` }}
+                />
+              </div>
+              <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                {operationalGauges.totalQc} pemeriksaan tercatat
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
+              <div className="flex items-center justify-between text-[11px] font-bold text-[var(--text-secondary)]">
+                <span>Kepatuhan Tenggat SLA</span>
+                <span className="font-mono-num text-xs font-extrabold text-[var(--info)]">
+                  {operationalGauges.slaHealthPct}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
+                <div
+                  className="h-full rounded-full bg-[#38BDF8]"
+                  style={{ width: `${operationalGauges.slaHealthPct}%` }}
+                />
+              </div>
+              <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                {operationalGauges.onTimeShoes}/{operationalGauges.totalActiveShoes} pasang sesuai jadwal
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
+              <div className="flex items-center justify-between text-[11px] font-bold text-[var(--text-secondary)]">
+                <span>Utilisasi Teknisi Aktif</span>
+                <span className="font-mono-num text-xs font-extrabold text-[var(--brand-gold)]">
+                  {operationalGauges.techUtilizationPct}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
+                <div
+                  className="h-full rounded-full bg-[#F5C744]"
+                  style={{ width: `${Math.max(5, operationalGauges.techUtilizationPct)}%` }}
+                />
+              </div>
+              <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                {operationalGauges.busyAssignmentsCount} tugas aktif · {operationalGauges.activeTechsCount} teknisi
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
+              <div className="flex items-center justify-between text-[11px] font-bold text-[var(--text-secondary)]">
+                <span>Kesiapan Stok Bahan</span>
+                <span className="font-mono-num text-xs font-extrabold text-[#A78BFA]">
+                  {operationalGauges.inventoryHealthPct}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--surface-secondary)]">
+                <div
+                  className="h-full rounded-full bg-[#A78BFA]"
+                  style={{ width: `${operationalGauges.inventoryHealthPct}%` }}
+                />
+              </div>
+              <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                {operationalGauges.healthySkus}/{operationalGauges.activeSkus} SKU di atas batas aman
+              </div>
+            </div>
+          </div>
+
+          <ResponsiveSvgChart
+            title="Komposisi Pasang Sepatu per Jalur Layanan"
+            subtitle="Distribusi beban kerja kumulatif pada 5 jalur spesialis"
+            type="donut"
+            isCurrency={false}
+            data={serviceMixDonutData}
+          />
+        </div>
       </div>
 
       {/* Priority Content: Order Terbaru + Aktivitas Terbaru */}

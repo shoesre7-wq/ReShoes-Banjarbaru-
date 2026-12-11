@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CalendarRange,
   CheckCircle2,
   Cloud,
   Copy,
@@ -16,7 +15,6 @@ import {
   RefreshCw,
   Settings,
   ShieldCheck,
-  Sparkles,
   Sun,
   Trash2,
   Upload,
@@ -71,8 +69,6 @@ export const AuditAndProfileScreen: React.FC = () => {
     getSupabaseBackupStatus,
     pushSupabaseBackup,
     restoreFromSupabaseBackup,
-    loadDemoWorkshopData,
-    loadFullMonthSimulationData,
     clearAllOperationalData,
     isStandaloneApp,
     serverUrl,
@@ -166,15 +162,13 @@ export const AuditAndProfileScreen: React.FC = () => {
   const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
-  const [demoConfirmMode, setDemoConfirmMode] = useState<'quick' | 'month' | null>(null);
-  const [simulatingMonth, setSimulatingMonth] = useState(false);
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
   const [auditQuery, setAuditQuery] = useState('');
 
   const activeAccountCount = state.members.filter((m) => m.active).length;
 
   useEffect(() => {
-    if (!isManager) return;
+    if (!activeMember?.id) return;
     let active = true;
     const load = async () => {
       setLoadingDbInfo(true);
@@ -188,10 +182,10 @@ export const AuditAndProfileScreen: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [getDatabasePersistenceInfo, isManager, state.orders.length, state.shoes.length]);
+  }, [activeMember?.id, getDatabasePersistenceInfo, state.orders.length, state.shoes.length]);
 
   useEffect(() => {
-    if (!isOwner) return;
+    if (!activeMember?.id) return;
     let active = true;
     const loadSupa = async () => {
       setLoadingSupabase(true);
@@ -205,25 +199,26 @@ export const AuditAndProfileScreen: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [getSupabaseBackupStatus, isOwner]);
+  }, [activeMember?.id, getSupabaseBackupStatus]);
 
   const handleRefreshDbInfo = async () => {
     setLoadingDbInfo(true);
-    const res = await getDatabasePersistenceInfo();
+    setLoadingSupabase(true);
+    const [res, supaRes] = await Promise.all([
+      getDatabasePersistenceInfo(),
+      getSupabaseBackupStatus(),
+      refreshFirestoreSummary(),
+    ]);
     setLoadingDbInfo(false);
+    setLoadingSupabase(false);
     if (res.ok && res.info) {
       setDbInfo(res.info);
-      showToast('Status ketahanan database diperbarui.', 'success');
+      showToast('Status ketahanan & sinkronisasi database diperbarui.', 'success');
     } else if (res.error) {
       showToast(res.error, 'error');
     }
-    if (isOwner) {
-      setLoadingSupabase(true);
-      const [supaRes] = await Promise.all([getSupabaseBackupStatus(), refreshFirestoreSummary()]);
-      setLoadingSupabase(false);
-      if (supaRes.ok && supaRes.status) {
-        setSupabaseStatus(supaRes.status);
-      }
+    if (supaRes.ok && supaRes.status) {
+      setSupabaseStatus(supaRes.status);
     }
   };
 
@@ -872,7 +867,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                   checked={autoSyncFirestore}
                   onChange={(e) => setSettingsDraft((prev) => ({ ...prev, autoSyncFirestore: e.target.checked }))}
                 />
-                <span>Sinkronisasi otomatis Cloud Firestore secara real-time (anti-reset data saat server restart)</span>
+                <span>Backup otomatis langsung tiap 1 menit ke Live Database Google Drive, Cloudflare Edge &amp; Server SQLite WAL (Single Source of Truth)</span>
               </label>
               <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
                 <input
@@ -1031,23 +1026,22 @@ export const AuditAndProfileScreen: React.FC = () => {
         </ReShoesCard>
       )}
 
-      {/* Database Persistence, Backup & Restore + Simulator */}
-      {isManager && (
-        <div className="space-y-4">
-          <ReShoesCard className="space-y-3 text-xs">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--success-bg)] text-[var(--success)]">
-                  <Database className="h-5 w-5" />
+      {/* Database Persistence, Synchronization, Backup & Restore (All Roles) */}
+      <div className="space-y-4">
+        <ReShoesCard className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--success-bg)] text-[var(--success)]">
+                <Database className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-extrabold">Sinkronisasi &amp; Ketahanan Database (Semua Role)</h3>
+                  <StatusBadge
+                    label={dbInfo ? `Skema v${dbInfo.schemaVersion}` : 'SQLite WAL'}
+                    tone="success"
+                  />
                 </div>
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-sm font-extrabold">Ketahanan Database &amp; Backup Update</h3>
-                    <StatusBadge
-                      label={dbInfo ? `Skema v${dbInfo.schemaVersion}` : 'SQLite WAL'}
-                      tone="success"
-                    />
-                  </div>
                   <p className="mt-0.5 text-[var(--text-secondary)]">
                     Pembaruan aplikasi berjalan secara aditif (non-destruktif) sehingga order, sepatu, customer, upah teknisi, dan akun email tetap utuh.
                   </p>
@@ -1091,29 +1085,26 @@ export const AuditAndProfileScreen: React.FC = () => {
               </div>
             )}
 
-            {isOwner && (
-              <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
-                {/* Cloud Firestore Persistent Backend Block */}
+            <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
+              {/* Single Source of Truth (SSOT) — Live Database Google Drive (1-Min Auto-Backup) & Cloudflare Edge */}
                 <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-extrabold text-[var(--text-primary)]">
-                          Backend Cloud Firestore (Anti-Reset Otomatis)
+                          Single Source of Truth — Live Database Google Drive &amp; Cloudflare Edge (Auto-Backup Tiap 1 Menit)
                         </span>
                         <StatusBadge
                           label={
                             firestoreSyncStatus.status === 'synced'
-                              ? 'Tersinkron'
+                              ? 'SSOT Tersinkron (Auto 1 Menit)'
                               : firestoreSyncStatus.status === 'syncing'
-                                ? 'Menyinkronkan...'
-                                : firestoreSyncStatus.status === 'auth_required'
-                                  ? 'Perlu Login Gmail'
-                                  : firestoreSyncStatus.status === 'offline'
-                                    ? 'Offline'
-                                    : firestoreSyncStatus.status === 'error'
-                                      ? 'Gangguan'
-                                      : 'Siap'
+                                ? 'Menyinkronkan SSOT...'
+                                : firestoreSyncStatus.status === 'offline'
+                                  ? 'Offline'
+                                  : firestoreSyncStatus.status === 'error'
+                                    ? 'Gangguan'
+                                    : 'Siap'
                           }
                           tone={
                             firestoreSyncStatus.status === 'synced'
@@ -1125,32 +1116,18 @@ export const AuditAndProfileScreen: React.FC = () => {
                         />
                       </div>
                       <p className="text-[11px] text-[var(--text-secondary)]">
-                        Revisi Cloud <span className="font-mono-num font-bold">v{firestoreSyncStatus.cloudRevision}</span> ·{' '}
+                        Revisi SSOT <span className="font-mono-num font-bold">v{firestoreSyncStatus.cloudRevision}</span> ·{' '}
                         <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudOrdersCount}</span> order /{' '}
-                        <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudShoesCount}</span> sepatu tersimpan permanen
+                        <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudShoesCount}</span> sepatu tersimpan di{' '}
+                        <span className="font-mono-num font-semibold">reshoes-ssot-live-database.json</span> (Google Drive + Server WAL)
                         {firestoreSyncStatus.lastSyncedAt
                           ? ` · Terakhir ${formatDateTime(firestoreSyncStatus.lastSyncedAt)}`
                           : ''}
                         .
                       </p>
-                      {Boolean(firestoreSyncStatus.skippedPhotosCount) && (
-                        <p className="text-[11px] text-[var(--warning)]">
-                          {firestoreSyncStatus.skippedPhotosCount} foto beresolusi terlalu besar (&gt;850KB) dilewati di cloud agar dokumen tetap aman.
-                        </p>
-                      )}
                       {firestoreSyncStatus.error && (
                         <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[var(--error)]">
                           <span>{firestoreSyncStatus.error}</span>
-                          {firestoreSyncStatus.quotaUrl && (
-                            <a
-                              href={firestoreSyncStatus.quotaUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="underline"
-                            >
-                              Buka Firebase Console
-                            </a>
-                          )}
                         </div>
                       )}
                     </div>
@@ -1163,7 +1140,10 @@ export const AuditAndProfileScreen: React.FC = () => {
                           const res = await syncNowToFirestore(true);
                           setFirestoreActionPending(null);
                           if (res.ok) {
-                            showToast('Seluruh data workshop berhasil disinkronkan ke Cloud Firestore.', 'success');
+                            showToast(
+                              'Seluruh data workshop berhasil disinkronkan ke Live Database Google Drive & Single Source of Truth.',
+                              'success'
+                            );
                           } else if (res.error) {
                             showToast(res.error, 'error');
                           }
@@ -1171,7 +1151,9 @@ export const AuditAndProfileScreen: React.FC = () => {
                         className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-60"
                       >
                         <Cloud className="h-3.5 w-3.5" />
-                        {firestoreActionPending === 'sync' ? 'Menyinkronkan...' : 'Sinkronkan ke Firestore Sekarang'}
+                        {firestoreActionPending === 'sync'
+                          ? 'Menyinkronkan...'
+                          : 'Sinkronkan Live Database Drive & SSOT'}
                       </button>
                       <button
                         type="button"
@@ -1180,7 +1162,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                         className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold disabled:opacity-60"
                       >
                         <Upload className="h-3.5 w-3.5" />
-                        Pulihkan dari Firestore
+                        Pulihkan dari Live Database Drive / SSOT
                       </button>
                     </div>
                   </div>
@@ -1321,54 +1303,22 @@ export const AuditAndProfileScreen: React.FC = () => {
                   </div>
                 </div>
               </div>
-            )}
           </ReShoesCard>
 
-          <ReShoesCard className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--primary-tint)] text-[var(--warning)]">
-                <Sparkles className="h-5 w-5" />
+          {isOwner && (
+            <ReShoesCard className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--error-bg)] text-[var(--error)]">
+                  <Trash2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold">Reset Transaksi Operasional (Khusus Owner)</h3>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Bersihkan seluruh transaksi order, antrean, dan keuangan untuk memulai periode baru dari nol tanpa menghapus akun staf, PIN, atau katalog layanan.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-sm font-extrabold">Simulator Data Workshop &amp; Reset Lokal</h3>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  Muat data dummy 1 bulan penuh (30 hari order, antrean FIFO, QC, upah, payroll &amp; OPEX) atau demo cepat 3 order untuk uji alur workshop.
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={simulatingMonth}
-                onClick={() => {
-                  if (state.orders.length > 0) {
-                    setDemoConfirmMode('month');
-                  } else {
-                    setSimulatingMonth(true);
-                    void loadFullMonthSimulationData(false).finally(() => setSimulatingMonth(false));
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#E5B339] px-3.5 py-2 text-xs font-extrabold text-[#101C28] disabled:opacity-60"
-              >
-                <CalendarRange className="h-4 w-4" />
-                {simulatingMonth ? 'Memuat Simulasi...' : 'Simulasi 1 Bulan (30 Hari)'}
-              </button>
-              <button
-                type="button"
-                disabled={simulatingMonth}
-                onClick={() => {
-                  if (state.orders.length > 0) {
-                    setDemoConfirmMode('quick');
-                  } else {
-                    void loadDemoWorkshopData(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2 text-xs font-bold text-[var(--text-primary)] disabled:opacity-60"
-              >
-                <Sparkles className="h-4 w-4 text-[var(--brand-gold)]" />
-                Demo Cepat (3 Order)
-              </button>
-              {isOwner && (
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => setClearConfirmOpen(true)}
@@ -1377,11 +1327,10 @@ export const AuditAndProfileScreen: React.FC = () => {
                   <Trash2 className="h-4 w-4" />
                   Reset Semua Transaksi
                 </button>
-              )}
-            </div>
-          </ReShoesCard>
-        </div>
-      )}
+              </div>
+            </ReShoesCard>
+          )}
+      </div>
 
       {/* Audit Log Feed */}
       <div className="space-y-3">
@@ -1873,61 +1822,21 @@ export const AuditAndProfileScreen: React.FC = () => {
         </div>
       </ModalDialog>
 
-      {/* Demo Overwrite Confirmation Modal */}
-      <ModalDialog
-        open={demoConfirmMode !== null}
-        onClose={() => setDemoConfirmMode(null)}
-        title={demoConfirmMode === 'month' ? 'Muat Simulasi 1 Bulan (30 Hari)?' : 'Muat Demo Cepat (3 Order)?'}
-        maxWidthClass="max-w-sm"
-      >
-        <div className="space-y-3 text-xs">
-          <p className="text-[var(--text-secondary)]">
-            Saat ini sudah ada <span className="font-mono-num font-bold">{state.orders.length} order</span> di database. Jika dilanjutkan oleh Owner, sistem otomatis membuat backup pengaman <code>.db</code> terlebih dahulu lalu mengisi {demoConfirmMode === 'month' ? 'data simulasi 30 hari penuh (order harian, mitra B2B, QC, payroll & OPEX)' : 'skenario demo cepat 3 order'}. Akun email tetap aman.
-          </p>
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setDemoConfirmMode(null)}
-              className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold"
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-              disabled={simulatingMonth}
-              onClick={() => {
-                const mode = demoConfirmMode;
-                setDemoConfirmMode(null);
-                if (mode === 'month') {
-                  setSimulatingMonth(true);
-                  void loadFullMonthSimulationData(true).finally(() => setSimulatingMonth(false));
-                } else {
-                  void loadDemoWorkshopData(true);
-                }
-              }}
-              className="rounded-xl bg-[#E5B339] px-4 py-2 font-extrabold text-[#101C28] disabled:opacity-60"
-            >
-              {demoConfirmMode === 'month' ? 'Backup & Muat 30 Hari' : 'Backup & Muat Demo'}
-            </button>
-          </div>
-        </div>
-      </ModalDialog>
-
-      {/* Cloud Firestore Restore Confirmation Modal */}
+      {/* Live Database Google Drive / SSOT Restore Confirmation Modal */}
       <ModalDialog
         open={firestoreRestoreModalOpen}
         onClose={() => !firestoreActionPending && setFirestoreRestoreModalOpen(false)}
-        title="Pulihkan Database dari Cloud Firestore?"
-        subtitle="Seluruh data order, sepatu, customer, stok, keuangan, dan akun workshop akan diambil dari Cloud Firestore dan menimpa database server lokal."
+        title="Pulihkan dari Live Database Google Drive / SSOT?"
+        subtitle="Seluruh data order, sepatu, customer, stok, keuangan, dan akun workshop akan diambil dari file reshoes-ssot-live-database.json di Google Drive (atau endpoint Cloudflare/Server SSOT) dan menimpa database server lokal."
         maxWidthClass="max-w-sm"
       >
         <div className="space-y-3 text-xs">
           <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
             <div>
-              Revisi Cloud: <span className="font-mono-num font-bold">v{firestoreSyncStatus.cloudRevision}</span>
+              Revisi SSOT: <span className="font-mono-num font-bold">v{firestoreSyncStatus.cloudRevision}</span>
             </div>
             <div className="mt-1">
-              Data Cloud: <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudOrdersCount} order</span> ·{' '}
+              Data Live SSOT: <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudOrdersCount} order</span> ·{' '}
               <span className="font-mono-num font-bold">{firestoreSyncStatus.cloudShoesCount} sepatu</span>
             </div>
           </div>

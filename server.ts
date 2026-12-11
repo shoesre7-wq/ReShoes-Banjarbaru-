@@ -5,9 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import compression from 'compression';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
-import { verifyFirebaseGoogleIdToken } from './server/firebaseAuthVerify.ts';
+import { lookupVerifiedStaffInFirestore, verifyFirebaseGoogleIdToken } from './server/firebaseAuthVerify.ts';
 import {
   type PartialStateSnapshot,
   ProductionQueueEngine,
@@ -23,8 +22,51 @@ import {
   pushSupabaseBackup,
   SUPABASE_BACKUP_MIGRATION_SQL,
 } from './server/supabaseBackup.ts';
+import {
+  getSsotLiveStorageStatus,
+  hasMirrorDurableStaffOrData,
+  hasPendingSsotChanges,
+  pullSsotFromRemoteEndpoint,
+  pushSsotToRemoteEndpoint,
+  readLocalSsotMirror,
+  writeLocalSsotMirror,
+} from './server/ssotLiveStorage.ts';
 import { WORKSHOP_CLOUD_CONSTANTS } from './src/data/masterData.ts';
+import {
+  assessShoeConditionWithAi,
+  generateExecutiveFinancialNarrativeWithAi,
+  generateSystemArchitectureAiBrief,
+  runOwnerBusinessCopilot,
+} from './server/aiServices.ts';
+import { collectInternalMarketingData } from './server/marketing/internalDataConnector.ts';
+import { defaultWebResearchProvider } from './server/marketing/webResearchConnector.ts';
+import { runMarketingResearchAnalysis } from './server/marketing/marketingAnalysisEngine.ts';
+import { generateId } from './src/utils/formatters.ts';
+import { computeFullAnalytics } from './src/domain/financialEngine.ts';
+import {
+  computeBreakEvenAnalysis,
+  computeBudgetVariances,
+  computeCashFlowSummary,
+  computeFinancialForecast,
+} from './src/domain/biFinancialServices.ts';
+import {
+  computeCapacityPlanning,
+  computeDeliveryPerformance,
+  computeMaterialEfficiency,
+  computeSopCompliance,
+  computeTechnicianPerformanceScores,
+} from './src/domain/biOperationalServices.ts';
+import {
+  computeCustomerLifetimeValues,
+  computeDemandForecast,
+  computeFeedbackSummary,
+  computeLoyaltySummary,
+  computeReferralSummary,
+} from './src/domain/biCustomerAiServices.ts';
 import type {
+  FinancialPeriodFilter,
+  MarketingJobType,
+  MarketingResearchSource,
   OrderPhotoDocType,
   OrderStatus,
   OrderUpdateInput,
@@ -35,6 +77,8 @@ import type {
   ServiceTemplate,
   ShoeQueueStatus,
   ShoeStageEditItem,
+  WorkshopInvite,
+  WorkshopMember,
 } from './src/types/models.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -44,8 +88,12 @@ const PORT =
   process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT
     ? Number(process.env.DEFAULT_APP_PORT) || 3000
     : Number(process.env.PORT) || 3000;
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || randomBytes(32).toString('hex');
-const SESSION_TTL_MS = 1000 * 60 * 60 * 12;
+const SESSION_SECRET =
+  process.env.SESSION_SECRET?.trim() ||
+  createHmac('sha256', 'reshoes-banjarbaru-ssot-session-secret-v2')
+    .update(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID)
+    .digest('hex');
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const revokedTokenIds = new Set<string>();
 
 interface SessionPayload {
@@ -125,13 +173,61 @@ function extractBearerToken(headerValue?: string | null): string | null {
 
 const app = express();
 app.use(compression({ threshold: 1024 }));
-app.use('/api/backup/restore', express.json({ limit: '150mb' }));
+app.use('/api/backup/restore', express.json({ limit: '500mb' }));
+app.use('/api/backup/restore-append', express.json({ limit: '500mb' }));
+app.use('/api/backup/hydrate-production', express.json({ limit: '500mb' }));
 app.use(express.json({ limit: '25mb' }));
+function isAllowedProductionOrigin(origin: string, reqHost?: string): boolean {
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (!normalized) return false;
+
+  const extraAllowed = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (extraAllowed.includes(normalized)) return true;
+
+  try {
+    const parsed = new URL(normalized);
+    if (reqHost && parsed.host === reqHost) return true;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1') return true;
+    if (parsed.protocol === 'capacitor:' && host === 'localhost') return true;
+    if (
+      host.endsWith('.run.app') ||
+      host.endsWith('.aistudio.google.com') ||
+      host.endsWith('.googleusercontent.com') ||
+      host.endsWith('.web.app') ||
+      host.endsWith('.firebaseapp.com')
+    ) {
+      return parsed.protocol === 'https:';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Content-Security-Policy', 'frame-ancestors *');
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (isProd && origin) {
+    if (isAllowedProductionOrigin(origin, req.headers.host)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else if (req.method === 'OPTIONS') {
+      res.status(403).json({ error: 'Origin tidak diizinkan oleh kebijakan CORS produksi.', code: 'CORS_FORBIDDEN' });
+      return;
+    }
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    if (origin) res.setHeader('Vary', 'Origin');
+  }
+
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-actor-id, Authorization');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -165,6 +261,27 @@ app.use('/api/auth/login-google', authRateLimiter);
 app.use('/api/auth/login-email', authRateLimiter);
 app.use('/api/auth/setup-owner-pin', authRateLimiter);
 
+const sensitiveRateWindowMs = 60_000;
+const sensitiveMaxRequests = 180;
+const sensitiveRateMap = new Map<string, number[]>();
+function sensitiveEndpointRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  const key = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const recent = (sensitiveRateMap.get(key) ?? []).filter((ts) => now - ts < sensitiveRateWindowMs);
+  if (recent.length >= sensitiveMaxRequests) {
+    res.status(429).json({
+      error: 'Terlalu banyak permintaan ke endpoint sensitif dalam 1 menit. Tunggu sebentar.',
+      code: 'SENSITIVE_RATE_LIMITED',
+    });
+    return;
+  }
+  recent.push(now);
+  sensitiveRateMap.set(key, recent);
+  next();
+}
+app.use('/api/owner', sensitiveEndpointRateLimiter);
+app.use('/api/backup', sensitiveEndpointRateLimiter);
+
 const queueEngine = new ProductionQueueEngine();
 const httpServer = http.createServer(app);
 const wss = new WebSocketServer({
@@ -177,20 +294,127 @@ const wsClients = new Set<WebSocket>();
 
 let supabaseSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSupabaseAutoSyncAt = 0;
+let lastServerMutationAt = Date.now();
+let lastCheckpointedStateVersion = queueEngine.getStateVersion();
+let lastSupabaseSyncedVersion = queueEngine.getStateVersion();
+let lastIdleSafetyBackupVersion = queueEngine.getStateVersion();
+let lastIdleSafetyBackupAt = Date.now();
+let persistenceFlushInFlight: Promise<{ checkpointed: boolean; supabaseSynced: boolean }> | null = null;
+let isShuttingDown = false;
+
+async function flushBackendPersistence(
+  reason: string,
+  options?: { pushSupabase?: boolean; localSafetySnapshot?: boolean }
+): Promise<{ checkpointed: boolean; supabaseSynced: boolean; stateVersion: number }> {
+  if (persistenceFlushInFlight) {
+    const pending = await persistenceFlushInFlight;
+    return { ...pending, stateVersion: queueEngine.getStateVersion() };
+  }
+
+  const task = (async () => {
+    let checkpointed = false;
+    let supabaseSynced = false;
+    const currentVersion = queueEngine.getStateVersion();
+
+    if (
+      currentVersion > lastCheckpointedStateVersion ||
+      hasPendingSsotChanges(currentVersion) ||
+      reason === 'shutdown' ||
+      reason === 'client_flush' ||
+      reason === 'live_1min_autobackup'
+    ) {
+      const cp = queueEngine.checkpointDatabase();
+      if (cp.ok) {
+        lastCheckpointedStateVersion = currentVersion;
+        checkpointed = true;
+      }
+      try {
+        const snap = queueEngine.getFullSnapshot();
+        writeLocalSsotMirror(snap, reason);
+        await pushSsotToRemoteEndpoint(snap, reason);
+      } catch {
+        // Non-blocking SSOT mirror & remote edge sync
+      }
+    }
+
+    if (
+      options?.localSafetySnapshot &&
+      currentVersion > lastIdleSafetyBackupVersion &&
+      queueEngine.hasDurableWorkshopData()
+    ) {
+      try {
+        const created = queueEngine.createSafetyBackup('auto_idle');
+        if (created) {
+          lastIdleSafetyBackupVersion = currentVersion;
+          lastIdleSafetyBackupAt = Date.now();
+        }
+      } catch {
+        // Non-blocking safety snapshot
+      }
+    }
+
+    const shouldPushSupabase =
+      Boolean(options?.pushSupabase) &&
+      isSupabaseBackupConfigured() &&
+      queueEngine.isAutoBackupSupabaseEnabled() &&
+      queueEngine.hasDurableWorkshopData() &&
+      (currentVersion > lastSupabaseSyncedVersion || supabaseSyncTimer !== null);
+
+    if (shouldPushSupabase) {
+      if (supabaseSyncTimer) {
+        clearTimeout(supabaseSyncTimer);
+        supabaseSyncTimer = null;
+      }
+      try {
+        const payload = queueEngine.exportSystemBackupPayload();
+        const pushed = await pushSupabaseBackup({
+          workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
+          label: reason,
+          appBuildTag: queueEngine.getAppBuildTag(),
+          createdBy: 'Auto-Persistence',
+          payload,
+        });
+        if (pushed.ok) {
+          lastSupabaseAutoSyncAt = Date.now();
+          lastSupabaseSyncedVersion = currentVersion;
+          supabaseSynced = true;
+        }
+      } catch {
+        // Non-blocking cloud backup flush
+      }
+    }
+
+    return { checkpointed, supabaseSynced };
+  })();
+
+  persistenceFlushInFlight = task;
+  try {
+    const res = await task;
+    return { ...res, stateVersion: queueEngine.getStateVersion() };
+  } finally {
+    persistenceFlushInFlight = null;
+  }
+}
 
 function scheduleSupabaseAutoBackup(snapshot: PartialStateSnapshot | ServerStateSnapshot, event: string): void {
+  if (isShuttingDown) return;
+  if (event === 'alerts:scan' || event === 'notifications:read' || event === 'ws:connected') {
+    return;
+  }
+
+  lastServerMutationAt = Date.now();
+
   if (!isSupabaseBackupConfigured()) return;
   const autoEnabled =
     snapshot.settings && typeof snapshot.settings.autoBackupSupabase === 'boolean'
       ? snapshot.settings.autoBackupSupabase
       : queueEngine.isAutoBackupSupabaseEnabled();
   if (!autoEnabled) return;
-  if (event === 'alerts:scan' || event === 'notifications:read' || event === 'database:restored' || event === 'ws:connected') {
+  if (event === 'database:restored') {
+    lastSupabaseSyncedVersion = queueEngine.getStateVersion();
     return;
   }
-  const hasMeaningfulData =
-    (snapshot.orders?.length ?? 0) > 0 || (snapshot.customers?.length ?? 0) > 0 || event.startsWith('queue:');
-  if (!hasMeaningfulData && event !== 'member:pin_updated' && event !== 'state:patch') {
+  if (!queueEngine.hasDurableWorkshopData()) {
     return;
   }
   if (supabaseSyncTimer) {
@@ -199,20 +423,7 @@ function scheduleSupabaseAutoBackup(snapshot: PartialStateSnapshot | ServerState
   const delayMs = Date.now() - lastSupabaseAutoSyncAt < 30_000 ? 30_000 : 8_000;
   supabaseSyncTimer = setTimeout(() => {
     supabaseSyncTimer = null;
-    if (!isSupabaseBackupConfigured()) return;
-    try {
-      const payload = queueEngine.exportSystemBackupPayload();
-      lastSupabaseAutoSyncAt = Date.now();
-      void pushSupabaseBackup({
-        workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
-        label: 'auto_sync',
-        appBuildTag: queueEngine.getAppBuildTag(),
-        createdBy: 'Auto-Sync',
-        payload,
-      }).catch(() => undefined);
-    } catch {
-      // Ignore background Supabase sync error
-    }
+    void flushBackendPersistence('auto_sync', { pushSupabase: true });
   }, delayMs);
 }
 
@@ -381,6 +592,73 @@ app.post('/api/auth/setup-owner-pin', (req, res) => {
   }
 });
 
+async function authenticateEmailWithCloudFallback(params: {
+  email: string;
+  uid?: string;
+  idToken?: string;
+  displayName?: string;
+  clientMembers?: Partial<WorkshopMember>[];
+  clientInvites?: Partial<WorkshopInvite>[];
+  clientPinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+}) {
+  if (
+    (params.clientMembers && params.clientMembers.length > 0) ||
+    (params.clientInvites && params.clientInvites.length > 0) ||
+    (params.clientPinRecords && params.clientPinRecords.length > 0)
+  ) {
+    queueEngine.syncVerifiedClientDirectory({
+      verifiedEmail: params.email,
+      verifiedUid: params.uid,
+      clientMembers: params.clientMembers,
+      clientInvites: params.clientInvites,
+      clientPinRecords: params.clientPinRecords,
+    });
+  }
+
+  try {
+    return queueEngine.authenticateWithEmail(params.email, params.uid);
+  } catch (err) {
+    if (
+      err instanceof QueueEngineError &&
+      (err.code === 'EMAIL_NOT_INVITED' || err.code === 'ACCOUNT_INACTIVE')
+    ) {
+      // Fallback 1: Check local SSOT mirror on disk if server cold-booted
+      try {
+        const localMirror = readLocalSsotMirror();
+        if (localMirror.found && localMirror.snapshot) {
+          const syncedFromMirror = queueEngine.syncVerifiedClientDirectory({
+            verifiedEmail: params.email,
+            verifiedUid: params.uid,
+            clientMembers: localMirror.snapshot.members,
+            clientInvites: localMirror.snapshot.invites,
+          });
+          if (syncedFromMirror) {
+            return queueEngine.authenticateWithEmail(params.email, params.uid);
+          }
+        }
+      } catch {
+        // Ignore mirror lookup errors
+      }
+
+      // Fallback 2: Always check verified Firestore staffAccess, members, and configDocs/invites
+      if (params.idToken && params.uid) {
+        const cloudProfile = await lookupVerifiedStaffInFirestore(
+          params.idToken,
+          params.email,
+          params.uid,
+          WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
+          params.displayName
+        );
+        if (cloudProfile && cloudProfile.active) {
+          queueEngine.upsertVerifiedCloudMember(cloudProfile);
+          return queueEngine.authenticateWithEmail(params.email, params.uid);
+        }
+      }
+    }
+    throw err;
+  }
+}
+
 app.post('/api/auth/login-google', async (req, res) => {
   try {
     const body = (req.body as {
@@ -390,14 +668,21 @@ app.post('/api/auth/login-google', async (req, res) => {
         accountType?: string;
         packageName?: string;
       };
+      clientMembers?: Partial<WorkshopMember>[];
+      clientInvites?: Partial<WorkshopInvite>[];
+      clientPinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
     }) ?? {};
 
     let verifiedEmail = '';
     let verifiedUid: string | undefined;
+    let verifiedIdToken: string | undefined;
+    let verifiedName: string | undefined;
     if (body.idToken && String(body.idToken).trim()) {
-      const claims = await verifyFirebaseGoogleIdToken(String(body.idToken));
+      verifiedIdToken = String(body.idToken).trim();
+      const claims = await verifyFirebaseGoogleIdToken(verifiedIdToken);
       verifiedEmail = claims.email;
       verifiedUid = claims.uid;
+      verifiedName = claims.name;
     } else if (
       req.header('x-reshoes-native-apk') === 'com.reshoes.technician' &&
       body.androidDeviceAccount?.accountType === 'com.google' &&
@@ -418,7 +703,15 @@ app.post('/api/auth/login-google', async (req, res) => {
       return;
     }
 
-    const result = queueEngine.authenticateWithEmail(verifiedEmail, verifiedUid);
+    const result = await authenticateEmailWithCloudFallback({
+      email: verifiedEmail,
+      uid: verifiedUid,
+      idToken: verifiedIdToken,
+      displayName: verifiedName,
+      clientMembers: body.clientMembers,
+      clientInvites: body.clientInvites,
+      clientPinRecords: body.clientPinRecords,
+    });
     const token = createSessionToken(result.member, {
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
@@ -430,6 +723,7 @@ app.post('/api/auth/login-google', async (req, res) => {
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -445,7 +739,12 @@ app.post('/api/auth/login-google', async (req, res) => {
 });
 
 app.post('/api/auth/login-email', async (req, res) => {
-  const { idToken } = (req.body as { idToken?: string }) ?? {};
+  const { idToken, clientMembers, clientInvites, clientPinRecords } = (req.body as {
+    idToken?: string;
+    clientMembers?: Partial<WorkshopMember>[];
+    clientInvites?: Partial<WorkshopInvite>[];
+    clientPinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+  }) ?? {};
   if (!idToken) {
     res.status(403).json({
       error: 'Untuk masuk, wajib terhubung langsung dengan akun Gmail di HP Anda.',
@@ -454,8 +753,17 @@ app.post('/api/auth/login-email', async (req, res) => {
     return;
   }
   try {
-    const claims = await verifyFirebaseGoogleIdToken(String(idToken));
-    const result = queueEngine.authenticateWithEmail(claims.email, claims.uid);
+    const rawIdToken = String(idToken).trim();
+    const claims = await verifyFirebaseGoogleIdToken(rawIdToken);
+    const result = await authenticateEmailWithCloudFallback({
+      email: claims.email,
+      uid: claims.uid,
+      idToken: rawIdToken,
+      displayName: claims.name,
+      clientMembers,
+      clientInvites,
+      clientPinRecords,
+    });
     const token = createSessionToken(result.member, {
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
@@ -467,6 +775,7 @@ app.post('/api/auth/login-email', async (req, res) => {
       isOwnerSession: result.isOwnerSession,
       ownerMemberId: result.ownerMemberId,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -476,10 +785,26 @@ app.post('/api/auth/login-email', async (req, res) => {
 
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const { memberId, pin, idToken } = (req.body as { memberId?: string; pin?: string; idToken?: string }) ?? {};
+    const { memberId, pin, idToken, clientMembers, clientInvites, clientPinRecords } = (req.body as {
+      memberId?: string;
+      pin?: string;
+      idToken?: string;
+      clientMembers?: Partial<WorkshopMember>[];
+      clientInvites?: Partial<WorkshopInvite>[];
+      clientPinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+    }) ?? {};
     if (idToken) {
-      const claims = await verifyFirebaseGoogleIdToken(String(idToken));
-      const result = queueEngine.authenticateWithEmail(claims.email, claims.uid);
+      const rawIdToken = String(idToken).trim();
+      const claims = await verifyFirebaseGoogleIdToken(rawIdToken);
+      const result = await authenticateEmailWithCloudFallback({
+        email: claims.email,
+        uid: claims.uid,
+        idToken: rawIdToken,
+        displayName: claims.name,
+        clientMembers,
+        clientInvites,
+        clientPinRecords,
+      });
       const token = createSessionToken(result.member, {
         isOwnerSession: result.isOwnerSession,
         ownerMemberId: result.ownerMemberId,
@@ -490,9 +815,21 @@ app.post('/api/auth/login', async (req, res) => {
         isOwnerSession: result.isOwnerSession,
         ownerMemberId: result.ownerMemberId,
         needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+        cloudRestoreMode: queueEngine.getCloudRestoreMode(),
         snapshot: result.snapshot,
       });
       return;
+    }
+    if (
+      (clientMembers && clientMembers.length > 0) ||
+      (clientInvites && clientInvites.length > 0) ||
+      (clientPinRecords && clientPinRecords.length > 0)
+    ) {
+      queueEngine.syncVerifiedClientDirectory({
+        clientMembers,
+        clientInvites,
+        clientPinRecords,
+      });
     }
     const result = queueEngine.authenticateWithPin(String(memberId ?? ''), String(pin ?? ''));
     const isOwner = result.member.role === 'OWNER';
@@ -505,6 +842,8 @@ app.post('/api/auth/login', async (req, res) => {
       member: result.member,
       isOwnerSession: isOwner,
       ownerMemberId: isOwner ? result.member.id : null,
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -556,6 +895,7 @@ app.get('/api/auth/session', (req, res) => {
       isOwnerSession,
       ownerMemberId,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
       snapshot,
     });
   } catch (err) {
@@ -645,6 +985,9 @@ app.get('/api/state', (_req, res) => {
     res.json({
       snapshot: queueEngine.getFullSnapshot(),
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+      storageEpoch: queueEngine.getStorageEpoch(),
+      cloudRevision: queueEngine.getCloudRevision(),
     });
   } catch (err) {
     handleRouteError(res, err);
@@ -1212,6 +1555,28 @@ app.post('/api/backup/create', (req, res) => {
   }
 });
 
+app.post('/api/persistence/flush', async (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+    return;
+  }
+  try {
+    const reason =
+      typeof (req.body as { reason?: unknown } | undefined)?.reason === 'string'
+        ? String((req.body as { reason: string }).reason).slice(0, 40)
+        : 'client_flush';
+    const result = await flushBackendPersistence(reason, { pushSupabase: true });
+    res.json({
+      ok: true,
+      ...result,
+      flushedAt: Date.now(),
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
 app.get('/api/backup/export', (req, res) => {
   try {
     const backup = queueEngine.exportPortableBackup(actorIdFromReq(req));
@@ -1225,24 +1590,57 @@ app.post('/api/backup/restore', (req, res) => {
   try {
     const session = (req as AuthenticatedRequest).authSession;
     const result = queueEngine.restorePortableBackupWithSession(actorIdFromReq(req), req.body);
+    const ownerSessionFlag = Boolean(session?.isOwnerSession || result.sessionMember.role === 'OWNER');
+    const resolvedOwnerId = ownerSessionFlag
+      ? result.sessionMember.role === 'OWNER'
+        ? result.sessionMember.id
+        : (session?.ownerMemberId ?? null)
+      : null;
     const token = createSessionToken(result.sessionMember, {
-      isOwnerSession: true,
-      ownerMemberId:
-        result.sessionMember.role === 'OWNER'
-          ? result.sessionMember.id
-          : (session?.ownerMemberId ?? null),
+      isOwnerSession: ownerSessionFlag,
+      ownerMemberId: resolvedOwnerId,
     });
     broadcastSnapshot('database:restored', result.snapshot);
     res.json({
       snapshot: result.snapshot,
       token,
       member: result.sessionMember,
-      isOwnerSession: true,
-      ownerMemberId:
-        result.sessionMember.role === 'OWNER'
-          ? result.sessionMember.id
-          : (session?.ownerMemberId ?? null),
+      isOwnerSession: ownerSessionFlag,
+      ownerMemberId: resolvedOwnerId,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/backup/restore-append', (req, res) => {
+  try {
+    const snapshot = queueEngine.appendBackupPayloadSlice(actorIdFromReq(req), req.body);
+    broadcastSnapshot('database:restored', snapshot);
+    res.json({
+      ok: true,
+      snapshot,
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/backup/hydrate-production', (req, res) => {
+  try {
+    const result = queueEngine.hydrateProductionSliceFromCloud(actorIdFromReq(req), req.body);
+    if (result.hydrated) {
+      broadcastSnapshot('database:hydrated', result.snapshot);
+    }
+    res.json({
+      hydrated: result.hydrated,
+      cloudRestoreMode: result.cloudRestoreMode,
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      snapshot: result.snapshot,
     });
   } catch (err) {
     handleRouteError(res, err);
@@ -1251,8 +1649,15 @@ app.post('/api/backup/restore', (req, res) => {
 
 app.post('/api/backup/cloud-checked', (req, res) => {
   try {
-    queueEngine.markCloudRestoreResolved(actorIdFromReq(req));
-    res.json({ ok: true, needsCloudRestore: false });
+    const body = (req.body as { cloudRevision?: number }) ?? {};
+    queueEngine.markCloudRestoreResolved(actorIdFromReq(req), body.cloudRevision);
+    res.json({
+      ok: true,
+      needsCloudRestore: queueEngine.getNeedsCloudRestore(),
+      cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+      storageEpoch: queueEngine.getStorageEpoch(),
+      cloudRevision: queueEngine.getCloudRevision(),
+    });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -1260,8 +1665,8 @@ app.post('/api/backup/cloud-checked', (req, res) => {
 
 app.get('/api/backup/supabase/status', async (req, res) => {
   const session = (req as AuthenticatedRequest).authSession;
-  if (!session || session.role !== 'OWNER') {
-    res.status(403).json({ error: 'Hanya Owner yang dapat mengelola backup Supabase.', code: 'FORBIDDEN_OWNER_ONLY' });
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan untuk melihat status backup Supabase.', code: 'UNAUTHORIZED' });
     return;
   }
   try {
@@ -1274,8 +1679,8 @@ app.get('/api/backup/supabase/status', async (req, res) => {
 
 app.post('/api/backup/supabase/push', async (req, res) => {
   const session = (req as AuthenticatedRequest).authSession;
-  if (!session || session.role !== 'OWNER') {
-    res.status(403).json({ error: 'Hanya Owner yang dapat mencadangkan database ke Supabase.', code: 'FORBIDDEN_OWNER_ONLY' });
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan untuk mencadangkan database ke Supabase.', code: 'UNAUTHORIZED' });
     return;
   }
   try {
@@ -1286,7 +1691,7 @@ app.post('/api/backup/supabase/push', async (req, res) => {
       workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
       label: typeof label === 'string' && label.trim() ? label.trim() : 'pre_update',
       appBuildTag: queueEngine.getAppBuildTag(),
-      createdBy: actor?.displayName || 'Owner',
+      createdBy: actor?.displayName || session.role,
       payload,
     });
     if (!pushRes.ok) {
@@ -1309,8 +1714,8 @@ app.post('/api/backup/supabase/push', async (req, res) => {
 
 app.post('/api/backup/supabase/restore', async (req, res) => {
   const session = (req as AuthenticatedRequest).authSession;
-  if (!session || session.role !== 'OWNER') {
-    res.status(403).json({ error: 'Hanya Owner yang dapat memulihkan database dari Supabase.', code: 'FORBIDDEN_OWNER_ONLY' });
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan untuk memulihkan database dari Supabase.', code: 'UNAUTHORIZED' });
     return;
   }
   try {
@@ -1327,6 +1732,82 @@ app.post('/api/backup/supabase/restore', async (req, res) => {
     const snapshot = queueEngine.restorePortableBackup(actorIdFromReq(req), fetched.payload);
     broadcastSnapshot('database:restored', snapshot);
     res.json({ snapshot, summary: fetched.summary });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// =========================================================================
+// SINGLE SOURCE OF TRUTH (SSOT) LIVE STORAGE (GOOGLE DRIVE 1-MIN + CLOUDFLARE + SQLITE WAL)
+// =========================================================================
+
+app.get('/api/ssot/status', (_req, res) => {
+  try {
+    const snapshot = queueEngine.getFullSnapshot();
+    const status = getSsotLiveStorageStatus(snapshot);
+    res.json({ status });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/ssot/sync-now', async (req, res) => {
+  try {
+    const { reason } = (req.body as { reason?: string } | undefined) ?? {};
+    const safeReason = typeof reason === 'string' && reason.trim() ? reason.trim() : 'live_1min_autobackup';
+    await flushBackendPersistence(safeReason, { pushSupabase: true });
+    const payload = queueEngine.exportSystemBackupPayload();
+    const snapshot = queueEngine.getFullSnapshot();
+    const status = getSsotLiveStorageStatus(snapshot);
+    res.json({
+      ok: true,
+      status,
+      payload,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/ssot/pull-remote', async (req, res) => {
+  try {
+    const currentSnap = queueEngine.getFullSnapshot();
+    const remoteRes = await pullSsotFromRemoteEndpoint(currentSnap);
+    if (remoteRes.found && remoteRes.payload) {
+      const restored = queueEngine.restorePortableBackup(actorIdFromReq(req), remoteRes.payload);
+      writeLocalSsotMirror(restored, 'remote_ssot_pull');
+      broadcastSnapshot('database:restored', restored);
+      const fullPayload = queueEngine.exportSystemBackupPayload();
+      res.json({
+        ok: true,
+        source: 'REMOTE_ENDPOINT',
+        payload: fullPayload,
+        snapshot: restored,
+        status: getSsotLiveStorageStatus(restored),
+      });
+      return;
+    }
+
+    const localMirror = readLocalSsotMirror();
+    if (localMirror.found && localMirror.snapshot && localMirror.ordersCount > 0) {
+      const restored = queueEngine.restorePortableBackup(actorIdFromReq(req), {
+        snapshot: localMirror.snapshot,
+      });
+      broadcastSnapshot('database:restored', restored);
+      const fullPayload = queueEngine.exportSystemBackupPayload();
+      res.json({
+        ok: true,
+        source: 'LOCAL_SSOT_MIRROR',
+        payload: fullPayload,
+        snapshot: restored,
+        status: getSsotLiveStorageStatus(restored),
+      });
+      return;
+    }
+
+    res.status(404).json({
+      error: remoteRes.error || 'Belum ada snapshot SSOT remote atau mirror lokal yang dapat dipulihkan.',
+    });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -1421,26 +1902,13 @@ app.post('/api/archive/execute-reset', (req, res) => {
   }
 });
 
-const SYSTEM_INSTRUCTION = `Anda adalah Senior Financial Controller & Business Advisor profesional untuk Owner ReShoes Banjarbaru.
-ATURAN KETAT:
-1. Gunakan HANYA angka riil yang diberikan dalam data. JANGAN PERNAH mengarang atau mengasumsikan angka baru.
-2. Jika suatu pos bernilai Rp0 atau data belum lengkap, nyatakan secara jujur dan jelas.
-3. Tulis dalam Bahasa Indonesia eksekutif yang ringkas, tajam, dan mudah dipahami Owner bisnis.
-4. Struktur wajib mencakup 8 bagian:
-   1) Executive Summary
-   2) Financial Performance
-   3) Operational Performance
-   4) Financial Impact
-   5) Business Risk
-   6) Strategic Insight
-   7) Recommended Actions (spesifik & terukur)
-   8) Priority Level (Tinggi / Sedang / Rendah)
-5. Jawab langsung isi analisis tanpa basa-basi pembuka.`;
-
 app.post('/api/owner/ai-analysis', async (req, res) => {
   const session = (req as AuthenticatedRequest).authSession;
   if (!session || session.role !== 'OWNER') {
     res.status(403).json({ error: 'Hanya Owner yang dapat mengakses analisis keuangan AI.' });
+    return;
+  }
+  if (!checkAiRateLimit(session.memberId, res)) {
     return;
   }
   const { payload } = req.body as { payload?: string };
@@ -1449,47 +1917,974 @@ app.post('/api/owner/ai-analysis', async (req, res) => {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.status(503).json({
-      error: 'GEMINI_API_KEY belum dikonfigurasi di server. Gunakan narasi terstruktur deterministik di bawah atau atur GEMINI_API_KEY di panel Secrets.',
-    });
+  try {
+    const result = await generateExecutiveFinancialNarrativeWithAi(payload);
+    res.json({ text: result.text, modelUsed: result.modelUsed });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Gagal menyusun analisis keuangan eksekutif.';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post('/api/system-architecture/ai-research', async (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session) {
+    res.status(401).json({ error: 'Sesi otentikasi diperlukan untuk mengakses riset arsitektur AI.' });
     return;
   }
-
+  if (!checkAiRateLimit(session.memberId, res)) {
+    return;
+  }
+  const { focusArea } = (req.body as { focusArea?: string }) ?? {};
   try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
+    const snapshot = queueEngine.getFullSnapshot();
+    const research = await generateSystemArchitectureAiBrief({
+      snapshot,
+      focusArea,
+    });
+    res.json(research);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Gagal menyusun riset arsitektur dan alur kerja AI.';
+    res.status(500).json({ error: message });
+  }
+});
+
+// =========================================================================
+// STRICTLY OWNER-ONLY BUSINESS INTELLIGENCE & OPERATIONAL ECOSYSTEM APIS
+// =========================================================================
+
+function requireOwnerSession(req: Request, res: Response): SessionPayload | null {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session || session.role !== 'OWNER') {
+    res.status(403).json({
+      error: 'Akses ditolak: Modul Business Intelligence & Command Center khusus untuk Owner.',
+      code: 'FORBIDDEN_OWNER_ONLY',
+    });
+    return null;
+  }
+  return session;
+}
+
+const aiRateLimitWindow = new Map<string, { count: number; resetAt: number }>();
+
+function checkAiRateLimit(actorKey: string, res: Response): boolean {
+  const now = Date.now();
+  const bucket = aiRateLimitWindow.get(actorKey);
+  if (!bucket || bucket.resetAt <= now) {
+    aiRateLimitWindow.set(actorKey, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (bucket.count >= 25) {
+    res.status(429).json({ error: 'Batas permintaan AI per menit tercapai. Tunggu sebentar lalu coba lagi.' });
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
+app.get('/api/owner/bi/overview', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const rawFilter = typeof req.query.periodFilter === 'string' ? req.query.periodFilter : 'THIS_MONTH';
+    const validFilters: FinancialPeriodFilter[] = [
+      'TODAY',
+      'YESTERDAY',
+      'THIS_WEEK',
+      'THIS_MONTH',
+      'LAST_MONTH',
+      'THIS_QUARTER',
+      'THIS_YEAR',
+      'CUSTOM',
+    ];
+    const periodFilter: FinancialPeriodFilter = validFilters.includes(rawFilter as FinancialPeriodFilter)
+      ? (rawFilter as FinancialPeriodFilter)
+      : 'THIS_MONTH';
+    const customStartMillis = req.query.customStartMillis ? Number(req.query.customStartMillis) : undefined;
+    const customEndMillis = req.query.customEndMillis ? Number(req.query.customEndMillis) : undefined;
+    const horizonDays = req.query.horizonDays === '90' ? 90 : req.query.horizonDays === '7' ? 7 : 30;
+
+    const snap = queueEngine.getFullSnapshot();
+    const analytics = computeFullAnalytics({
+      orders: snap.orders,
+      shoes: snap.shoes,
+      earnings: snap.earnings,
+      operatingExpenses: snap.operatingExpenses,
+      otherEntries: snap.otherFinancialEntries,
+      qcInspections: snap.qcInspections,
+      inventoryItems: snap.inventoryItems,
+      target: snap.ownerTarget,
+      filter: periodFilter,
+      customStartMillis,
+      customEndMillis,
+    });
+    const cashFlow = computeCashFlowSummary({
+      window: analytics.window,
+      cashAccounts: snap.cashAccounts,
+      cashTransactions: snap.cashTransactions,
+      paymentTransactions: snap.paymentTransactions,
+      payrollPayments: snap.payrollPayments,
+      operatingExpenses: snap.operatingExpenses,
+      inventoryMovements: snap.inventoryMovements,
+      otherFinancialEntries: snap.otherFinancialEntries,
+    });
+    const bep = computeBreakEvenAnalysis({
+      analytics,
+      operatingExpenses: snap.operatingExpenses,
+    });
+    const budgetVariances = computeBudgetVariances({
+      budgets: snap.financialBudgets,
+      revisions: snap.budgetRevisions,
+      analytics,
+      operatingExpenses: snap.operatingExpenses,
+    });
+    const activeTechniciansCount = snap.technicians.filter((t) => t.active).length;
+    const forecast = computeFinancialForecast({
+      horizonDays,
+      orders: snap.orders,
+      shoes: snap.shoes,
+      operatingExpenses: snap.operatingExpenses,
+      activeTechniciansCount,
+      capacityConfig: snap.capacityConfig,
+    });
+    const capacity = computeCapacityPlanning({
+      technicians: snap.technicians,
+      assignments: snap.assignments,
+      shoes: snap.shoes,
+      templates: snap.templates,
+      capacityConfig: snap.capacityConfig,
+    });
+    const techScores = computeTechnicianPerformanceScores({
+      technicians: snap.technicians,
+      assignments: snap.assignments,
+      qcInspections: snap.qcInspections,
+      reworkRecords: snap.reworkRecords,
+      holdRequests: snap.holdRequests,
+      weights: snap.techScoreWeights,
+      window: analytics.window,
+    });
+    const materialEfficiency = computeMaterialEfficiency({
+      recipes: snap.serviceMaterialRecipes,
+      consumptionRecords: snap.materialConsumptionRecords,
+      inventoryItems: snap.inventoryItems,
+      activeCatalogCount: snap.catalogItems.filter((c) => c.active).length,
+      window: analytics.window,
+    });
+    const sopCompliance = computeSopCompliance({
+      templates: snap.sopTemplates,
+      executions: snap.sopExecutionRecords,
+      window: analytics.window,
+    });
+    const deliveryPerformance = computeDeliveryPerformance({
+      deliveries: snap.deliveryJobs,
+      window: analytics.window,
+    });
+    const loyaltySummary = computeLoyaltySummary({
+      config: snap.loyaltyConfig,
+      memberships: snap.customerMemberships,
+      transactions: snap.loyaltyTransactions,
+      window: analytics.window,
+    });
+    const clvSummary = computeCustomerLifetimeValues({
+      customers: snap.customers,
+      orders: snap.orders,
+      shoes: snap.shoes,
+    });
+    const feedbackSummary = computeFeedbackSummary(snap.customerFeedback);
+    const referralSummary = computeReferralSummary(snap.referralRecords);
+    const demandForecast = computeDemandForecast({
+      shoes: snap.shoes,
+      activeTechniciansCount,
+      capacityConfig: snap.capacityConfig,
     });
 
-    const prompt = `Berikut data keuangan & operasional aktual ReShoes Banjarbaru yang telah terverifikasi (akrual, bebas double-counting):
-${payload}
-
-Susun narasi analisis keuangan eksekutif sesuai kerangka What Happened, So What, Why It Happened, dan Now What dalam 8 bagian wajib.`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-      },
+    res.json({
+      biSecurityModel: 'STRICT_OWNER_ONLY',
+      generatedAt: Date.now(),
+      analytics,
+      cashFlow,
+      bep,
+      budgetVariances,
+      forecast,
+      capacity,
+      techScores,
+      materialEfficiency,
+      sopCompliance,
+      deliveryPerformance,
+      loyaltySummary,
+      clvSummary,
+      feedbackSummary,
+      referralSummary,
+      demandForecast,
+      openAnomaliesCount: snap.anomalyAlerts.filter((a) => a.status === 'OPEN' || a.status === 'INVESTIGATING').length,
     });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
 
-    const text = response.text?.trim() ?? '';
-    if (!text) {
-      res.status(502).json({ error: 'Model AI tidak mengembalikan teks analisis. Coba ulangi.' });
+app.post('/api/owner/bi/cash-accounts', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.upsertCashAccount(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:cash_account', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/cash-transactions', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.recordCashTransaction(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:cash_tx', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/budgets', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.createFinancialBudget(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:budget_created', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/budgets/:id/approve', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const { lock } = (req.body || {}) as { lock?: boolean };
+    const snapshot = queueEngine.approveFinancialBudget(actorIdFromReq(req), req.params.id, lock !== false);
+    broadcastSnapshot('bi:budget_approved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/budgets/:id/revise', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.reviseFinancialBudget(actorIdFromReq(req), req.params.id, req.body);
+    broadcastSnapshot('bi:budget_revised', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.put('/api/owner/bi/tech-weights', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.updateTechScoreWeights(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:tech_weights', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.put('/api/owner/bi/capacity-config', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.updateCapacityConfig(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:capacity_config', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/bom-recipes', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.upsertBomRecipe(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:bom_recipe', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/owner/bi/bom-recipes/:id', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.deleteBomRecipe(actorIdFromReq(req), req.params.id);
+    broadcastSnapshot('bi:bom_recipe_deleted', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/material-consumption/:id/reverse', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const { reason } = (req.body || {}) as { reason: string };
+    const snapshot = queueEngine.reverseMaterialConsumption(actorIdFromReq(req), req.params.id, reason);
+    broadcastSnapshot('bi:bom_reversed', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/bi/material-consumption/:id/actual', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const { actualQty, notes } = (req.body || {}) as { actualQty: number; notes?: string };
+    const snapshot = queueEngine.adjustMaterialConsumptionActual(actorIdFromReq(req), req.params.id, {
+      actualQty,
+      notes,
+    });
+    broadcastSnapshot('bi:bom_actual_adjusted', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/sop-templates', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.upsertSopTemplate(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:sop_template', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/sop-executions', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.recordSopExecution(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:sop_execution', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/sop-executions/:id/verify', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.verifySopExecutionQc(actorIdFromReq(req), req.params.id);
+    broadcastSnapshot('bi:sop_verified', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/deliveries', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.createDeliveryJob(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:delivery_created', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/bi/deliveries/:id/status', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.updateDeliveryJobStatus(actorIdFromReq(req), req.params.id, req.body);
+    broadcastSnapshot('bi:delivery_status', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.put('/api/owner/bi/loyalty-config', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.updateLoyaltyConfig(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:loyalty_config', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/loyalty/points', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.adjustOrRedeemLoyaltyPoints(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:loyalty_points', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/feedback', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.createCustomerFeedback(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:feedback_created', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/bi/feedback/:id', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.moderateCustomerFeedback(actorIdFromReq(req), req.params.id, req.body);
+    broadcastSnapshot('bi:feedback_moderated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/referrals', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.createReferralRecord(actorIdFromReq(req), req.body);
+    broadcastSnapshot('bi:referral_created', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/referrals/:id/decision', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const { action, reason } = (req.body || {}) as { action: 'REWARD' | 'REJECT'; reason?: string };
+    const snapshot = queueEngine.rewardOrRejectReferral(actorIdFromReq(req), req.params.id, action, reason);
+    broadcastSnapshot('bi:referral_decided', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/anomalies/scan', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.scanAndStoreAnomalies(actorIdFromReq(req));
+    broadcastSnapshot('bi:anomalies_scanned', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/bi/anomalies/:id', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.updateAnomalyStatus(actorIdFromReq(req), req.params.id, req.body);
+    broadcastSnapshot('bi:anomaly_updated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/copilot', async (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  if (!checkAiRateLimit(session.memberId, res)) return;
+  try {
+    const { question, periodFilter = 'THIS_MONTH', customStartMillis, customEndMillis } = (req.body || {}) as {
+      question?: string;
+      periodFilter?: FinancialPeriodFilter;
+      customStartMillis?: number;
+      customEndMillis?: number;
+    };
+    const cleanedQuestion = (question || '').trim();
+    if (!cleanedQuestion || cleanedQuestion.length > 1000) {
+      res.status(400).json({ error: 'Pertanyaan Copilot wajib diisi (maks 1000 karakter).' });
       return;
     }
 
-    res.json({ text });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Gagal terhubung ke layanan Gemini AI.';
-    res.status(500).json({ error: message });
+    const snap = queueEngine.getFullSnapshot();
+    const analytics = computeFullAnalytics({
+      orders: snap.orders,
+      shoes: snap.shoes,
+      earnings: snap.earnings,
+      operatingExpenses: snap.operatingExpenses,
+      otherEntries: snap.otherFinancialEntries,
+      qcInspections: snap.qcInspections,
+      inventoryItems: snap.inventoryItems,
+      target: snap.ownerTarget,
+      filter: periodFilter,
+      customStartMillis,
+      customEndMillis,
+    });
+    const cashFlow = computeCashFlowSummary({
+      window: analytics.window,
+      cashAccounts: snap.cashAccounts,
+      cashTransactions: snap.cashTransactions,
+      paymentTransactions: snap.paymentTransactions,
+      payrollPayments: snap.payrollPayments,
+      operatingExpenses: snap.operatingExpenses,
+      inventoryMovements: snap.inventoryMovements,
+      otherFinancialEntries: snap.otherFinancialEntries,
+    });
+    const bep = computeBreakEvenAnalysis({
+      analytics,
+      operatingExpenses: snap.operatingExpenses,
+    });
+    const capacity = computeCapacityPlanning({
+      technicians: snap.technicians,
+      assignments: snap.assignments,
+      shoes: snap.shoes,
+      templates: snap.templates,
+      capacityConfig: snap.capacityConfig,
+    });
+    const clv = computeCustomerLifetimeValues({
+      customers: snap.customers,
+      orders: snap.orders,
+      shoes: snap.shoes,
+    });
+    const demand = computeDemandForecast({
+      shoes: snap.shoes,
+      activeTechniciansCount: capacity.activeTechsCount,
+      capacityConfig: snap.capacityConfig,
+    });
+
+    const result = await runOwnerBusinessCopilot({
+      question: cleanedQuestion,
+      context: {
+        periodLabel: analytics.window.label,
+        recognizedRevenueRp: analytics.current.recognizedRevenueRp,
+        directCostsRp: analytics.current.totalDirectCostsRp,
+        operatingExpensesRp: analytics.current.totalOpexRp,
+        netProfitRp: analytics.current.netProfitRp,
+        netProfitMarginPct: analytics.current.netProfitMarginPct,
+        closingCashRp: cashFlow.closingCashRp,
+        netCashFlowRp: cashFlow.netCashFlowRp,
+        cashRunwayDays: cashFlow.cashRunwayDays,
+        bepRevenueRp: bep.bepRevenueRp,
+        bepReached: bep.bepReached,
+        openAnomaliesCount: snap.anomalyAlerts.filter((a) => a.status === 'OPEN' || a.status === 'INVESTIGATING').length,
+        activeTechsCount: capacity.activeTechsCount,
+        wipTotalStages: capacity.wipTotalStages,
+        utilizationPct: capacity.utilizationPct,
+        loyaltyMembersCount: snap.customerMemberships.length,
+        avgClvRp: clv.avgHistoricalClvRp,
+        next30dPredictedPairs: demand.next30dTotalPairs,
+      },
+    });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/bi/shoe-assessment', async (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  if (!checkAiRateLimit(session.memberId, res)) return;
+  try {
+    const { imageDataUrl, brandHint, notes, orderId, shoeId } = (req.body || {}) as {
+      imageDataUrl?: string;
+      brandHint?: string;
+      notes?: string;
+      orderId?: string | null;
+      shoeId?: string | null;
+    };
+    if (!imageDataUrl || typeof imageDataUrl !== 'string') {
+      res.status(400).json({ error: 'Foto sepatu wajib dilampirkan untuk analisa AI.' });
+      return;
+    }
+    const snap = queueEngine.getFullSnapshot();
+    const assessment = await assessShoeConditionWithAi({
+      imageDataUrl,
+      brandHint: brandHint || '',
+      notes,
+      catalogItems: snap.catalogItems,
+      orderId,
+      shoeId,
+    });
+    const nextSnapshot = queueEngine.saveAiShoeAssessment(actorIdFromReq(req), assessment);
+    broadcastSnapshot('bi:shoe_assessment', nextSnapshot);
+    res.json({ assessment, snapshot: nextSnapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/bi/shoe-assessment/:id/approve', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.approveAiShoeAssessment(actorIdFromReq(req), req.params.id, req.body);
+    broadcastSnapshot('bi:shoe_assessment_approved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// =========================================================================
+// RESHOES AI MARKETING INTELLIGENCE AGENT APIS (STRICTLY OWNER-ONLY)
+// =========================================================================
+
+function parsePeriodFilterParam(raw: unknown): FinancialPeriodFilter {
+  const valid: FinancialPeriodFilter[] = [
+    'TODAY',
+    'YESTERDAY',
+    'THIS_WEEK',
+    'THIS_MONTH',
+    'LAST_MONTH',
+    'THIS_QUARTER',
+    'THIS_YEAR',
+    'CUSTOM',
+  ];
+  return typeof raw === 'string' && valid.includes(raw as FinancialPeriodFilter)
+    ? (raw as FinancialPeriodFilter)
+    : 'THIS_MONTH';
+}
+
+app.get('/api/owner/marketing/overview', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam(req.query.periodFilter);
+    const customStartMillis = req.query.customStartMillis ? Number(req.query.customStartMillis) : undefined;
+    const customEndMillis = req.query.customEndMillis ? Number(req.query.customEndMillis) : undefined;
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const snap = queueEngine.getFullSnapshot();
+    const internal = collectInternalMarketingData(snap, settings, {
+      periodFilter,
+      customStartMillis,
+      customEndMillis,
+    });
+    const webStatus = defaultWebResearchProvider.getStatus(settings);
+    res.json({
+      internal,
+      webStatus,
+      settings,
+      reports: snap.marketingReports,
+      insights: snap.marketingInsights,
+      recommendations: snap.marketingRecommendations,
+      campaigns: snap.marketingCampaigns,
+      experiments: snap.marketingExperiments,
+      jobs: snap.marketingResearchJobs,
+      sources: snap.marketingResearchSources,
+      logs: snap.marketingAgentLogs,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/transactions', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam(req.query.periodFilter);
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const internal = collectInternalMarketingData(queueEngine.getFullSnapshot(), settings, { periodFilter });
+    res.json({
+      periodLabel: internal.periodLabel,
+      dataCoverage: internal.dataCoverage,
+      transactionsAndRevenue: internal.transactionsAndRevenue,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/customers/segments', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam(req.query.periodFilter);
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const internal = collectInternalMarketingData(queueEngine.getFullSnapshot(), settings, { periodFilter });
+    res.json({
+      periodLabel: internal.periodLabel,
+      piiMaskingApplied: internal.piiMaskingApplied,
+      customerSegments: internal.customerSegments,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/services/performance', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam(req.query.periodFilter);
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const internal = collectInternalMarketingData(queueEngine.getFullSnapshot(), settings, { periodFilter });
+    res.json({
+      periodLabel: internal.periodLabel,
+      servicesPerformance: internal.servicesPerformance,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/campaigns', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snap = queueEngine.getFullSnapshot();
+    res.json({
+      campaigns: snap.marketingCampaigns,
+      experiments: snap.marketingExperiments,
+      recommendations: snap.marketingRecommendations,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/reviews', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam(req.query.periodFilter);
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const internal = collectInternalMarketingData(queueEngine.getFullSnapshot(), settings, { periodFilter });
+    res.json({
+      periodLabel: internal.periodLabel,
+      reviewsAndFeedback: internal.reviewsAndFeedback,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/inventory', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam(req.query.periodFilter);
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const internal = collectInternalMarketingData(queueEngine.getFullSnapshot(), settings, { periodFilter });
+    res.json({
+      periodLabel: internal.periodLabel,
+      inventoryReadiness: internal.inventoryReadiness,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/capacity', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam(req.query.periodFilter);
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const internal = collectInternalMarketingData(queueEngine.getFullSnapshot(), settings, { periodFilter });
+    res.json({
+      periodLabel: internal.periodLabel,
+      capacityAndOperations: internal.capacityAndOperations,
+      triggers: internal.triggers,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/owner/marketing/status', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const snap = queueEngine.getFullSnapshot();
+    const internal = collectInternalMarketingData(snap, settings);
+    const webStatus = defaultWebResearchProvider.getStatus(settings);
+    res.json({
+      settings,
+      webStatus,
+      dataCoverage: internal.dataCoverage,
+      activeTriggersCount: internal.triggers.length,
+      lastJob: snap.marketingResearchJobs[0] ?? null,
+      lastReport: snap.marketingReports[0] ?? null,
+      logs: snap.marketingAgentLogs.slice(0, 30),
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/marketing/research/run', async (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  if (!checkAiRateLimit(session.memberId, res)) return;
+  try {
+    const body = (req.body || {}) as {
+      focusTopic?: string;
+      queryText?: string;
+      jobType?: MarketingJobType;
+      includeWebResearch?: boolean;
+      periodFilter?: FinancialPeriodFilter;
+    };
+    const snap = queueEngine.getFullSnapshot();
+    const actor = snap.members.find((m) => m.id === session.memberId);
+    const result = await runMarketingResearchAnalysis({
+      engine: queueEngine,
+      actorId: session.memberId,
+      actorName: actor?.displayName || 'Owner ReShoes',
+      focusTopic: body.focusTopic,
+      queryText: body.queryText,
+      jobType: body.jobType ?? 'MANUAL_QUERY',
+      includeWebResearch: body.includeWebResearch,
+      periodFilter: parsePeriodFilterParam(body.periodFilter),
+    });
+    if (!result.deduplicated) {
+      broadcastSnapshot('marketing:research_completed', result.snapshot);
+    }
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/marketing/triggers/scan', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const periodFilter = parsePeriodFilterParam((req.body as { periodFilter?: FinancialPeriodFilter } | undefined)?.periodFilter);
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const internal = collectInternalMarketingData(queueEngine.getFullSnapshot(), settings, { periodFilter });
+    const snapshot = queueEngine.appendMarketingLog(session.memberId, {
+      jobId: null,
+      action: 'MKT_TRIGGER_SCAN',
+      status: 'SUCCESS',
+      message: `Scan sinyal event marketing selesai (${internal.triggers.length} pemicu aktif terdeteksi).`,
+    });
+    broadcastSnapshot('marketing:triggers_scanned', snapshot);
+    res.json({ triggers: internal.triggers, snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/marketing/sources/verify', async (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  if (!checkAiRateLimit(session.memberId, res)) return;
+  try {
+    const body = (req.body || {}) as { url?: string; sourceId?: string; jobId?: string };
+    const rawUrl = String(body.url || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({ error: 'URL sumber wajib diisi untuk verifikasi.' });
+      return;
+    }
+    const settings = queueEngine.getMarketingAgentSettings(session.memberId);
+    const openResult = await defaultWebResearchProvider.open(rawUrl, settings);
+    const snap = queueEngine.getFullSnapshot();
+    const existing = body.sourceId
+      ? snap.marketingResearchSources.find((s) => s.id === body.sourceId)
+      : snap.marketingResearchSources.find((s) => s.url === openResult.url);
+
+    const sourceRecord: MarketingResearchSource = existing
+      ? {
+          ...existing,
+          title: openResult.ok ? openResult.title : existing.title,
+          domain: openResult.domain ?? existing.domain ?? null,
+          snippet: openResult.ok ? openResult.excerpt.slice(0, 400) : existing.snippet,
+        }
+      : {
+          id: generateId('msrc'),
+          jobId: body.jobId || snap.marketingResearchJobs[0]?.id || 'manual_verify',
+          sourceType: 'WEB_URL',
+          title: openResult.title,
+          url: openResult.url,
+          domain: openResult.domain,
+          snippet: openResult.excerpt.slice(0, 400) || openResult.errorMessage || 'Verifikasi URL manual oleh Owner.',
+          accessedAt: openResult.accessedAt,
+          verificationStatus: openResult.verificationStatus,
+          trustTier: 'GENERAL_WEB',
+          relevanceNotes: openResult.errorMessage ?? 'Diverifikasi langsung melalui konektor aman (SSRF Guard).',
+        };
+
+    const nextSnapshot = queueEngine.recordMarketingSourceVerification(
+      session.memberId,
+      sourceRecord,
+      openResult.verificationStatus,
+      openResult.errorMessage ?? 'Diverifikasi langsung oleh Owner (HTTP 200 OK).'
+    );
+    broadcastSnapshot('marketing:source_verified', nextSnapshot);
+    res.json({ openResult, snapshot: nextSnapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/marketing/recommendations/:id', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.decideMarketingRecommendation(actorIdFromReq(req), req.params.id, req.body);
+    broadcastSnapshot('marketing:rec_updated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/marketing/campaigns', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.upsertMarketingCampaign(actorIdFromReq(req), req.body);
+    broadcastSnapshot('marketing:campaign_saved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/marketing/campaigns/:id', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.upsertMarketingCampaign(actorIdFromReq(req), { ...req.body, id: req.params.id });
+    broadcastSnapshot('marketing:campaign_saved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/marketing/experiments', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.upsertMarketingExperiment(actorIdFromReq(req), req.body);
+    broadcastSnapshot('marketing:experiment_saved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/marketing/experiments/:id', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.upsertMarketingExperiment(actorIdFromReq(req), { ...req.body, id: req.params.id });
+    broadcastSnapshot('marketing:experiment_saved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.put('/api/owner/marketing/settings', (req, res) => {
+  if (!requireOwnerSession(req, res)) return;
+  try {
+    const snapshot = queueEngine.updateMarketingAgentSettings(actorIdFromReq(req), req.body);
+    broadcastSnapshot('marketing:settings_updated', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
   }
 });
 
@@ -1517,9 +2912,45 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 });
 
 async function runSupabaseStartupLifecycle(): Promise<void> {
-  if (!isSupabaseBackupConfigured()) return;
   try {
-    if (queueEngine.freshDatabaseOnBoot) {
+    if (queueEngine.freshDatabaseOnBoot || !queueEngine.hasDurableWorkshopData()) {
+      const localMirror = readLocalSsotMirror();
+      if (
+        localMirror.found &&
+        localMirror.snapshot &&
+        (localMirror.ordersCount > 0 || hasMirrorDurableStaffOrData(localMirror.snapshot))
+      ) {
+        queueEngine.restoreSystemBackupPayload(
+          { snapshot: localMirror.snapshot },
+          'Auto-restore Local SSOT Mirror saat boot'
+        );
+        console.log(`[SSOT Boot Recovery] Restored ${localMirror.ordersCount} orders from local SSOT mirror.`);
+        return;
+      }
+
+      const remoteRes = await pullSsotFromRemoteEndpoint(queueEngine.getFullSnapshot());
+      if (remoteRes.found && remoteRes.payload) {
+        const rawPayload = remoteRes.payload as Record<string, unknown>;
+        const normalizedPayload =
+          rawPayload.snapshot && typeof rawPayload.snapshot === 'object'
+            ? (rawPayload as {
+                snapshot: Partial<import('./server/queueEngine').ServerStateSnapshot>;
+                pinRecords?: { memberId: string; pinHash: string; updatedAt?: number }[];
+              })
+            : {
+                snapshot: rawPayload as Partial<import('./server/queueEngine').ServerStateSnapshot>,
+              };
+        queueEngine.restoreSystemBackupPayload(
+          normalizedPayload,
+          'Auto-restore Remote Edge SSOT saat boot'
+        );
+        console.log('[SSOT Boot Recovery] Restored workshop database from Remote Edge SSOT.');
+        return;
+      }
+    }
+
+    if (!isSupabaseBackupConfigured()) return;
+    if (queueEngine.freshDatabaseOnBoot || !queueEngine.hasDurableWorkshopData()) {
       const latest = await fetchLatestPopulatedSupabaseBackup(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID);
       if (latest && (latest.payload.snapshot.orders.length > 0 || (latest.payload.pinRecords?.length ?? 0) > 0)) {
         queueEngine.restoreSystemBackupPayload(
@@ -1550,11 +2981,6 @@ async function runSupabaseStartupLifecycle(): Promise<void> {
 }
 
 async function startServer() {
-  await Promise.race([
-    runSupabaseStartupLifecycle(),
-    new Promise<void>((resolve) => setTimeout(resolve, 8_000)),
-  ]);
-
   const distDir = path.join(__dirname, 'dist');
   const hasDistBuild = fs.existsSync(path.join(distDir, 'index.html'));
   const isProduction =
@@ -1583,16 +3009,23 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    const viteReadyPromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      })
+    );
+    app.use((req, res, next) => {
+      viteReadyPromise
+        .then((vite) => {
+          vite.middlewares(req, res, next);
+        })
+        .catch(next);
     });
-    app.use(vite.middlewares);
   }
 
-  // Periodic background overdue & reminder scanner (60s)
-  setInterval(() => {
+  // Periodic background overdue, reminder & idle persistence scanner (60s)
+  const backgroundScannerTimer = setInterval(() => {
     try {
       const result = queueEngine.scanOverdueAndReminders('QUEUE_DELTA');
       if (result.createdCount > 0) {
@@ -1601,10 +3034,74 @@ async function startServer() {
     } catch {
       // Ignore background scan failure
     }
+
+    // 1-Minute Live Auto-Backup & Single Source of Truth (SSOT) flush
+    const now = Date.now();
+    const currentVersion = queueEngine.getStateVersion();
+    const isDirty =
+      currentVersion > lastCheckpointedStateVersion ||
+      currentVersion > lastSupabaseSyncedVersion ||
+      hasPendingSsotChanges(currentVersion);
+    const isIdle = now - lastServerMutationAt >= 60_000;
+    const shouldRefreshLocalSafety =
+      currentVersion > lastIdleSafetyBackupVersion &&
+      isIdle &&
+      now - lastIdleSafetyBackupAt >= 15 * 60_000;
+
+    if (isDirty) {
+      void flushBackendPersistence('live_1min_autobackup', {
+        pushSupabase: true,
+        localSafetySnapshot: shouldRefreshLocalSafety,
+      });
+    }
   }, 60_000);
+
+  const handleGracefulShutdown = async (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    clearInterval(backgroundScannerTimer);
+    if (supabaseSyncTimer) {
+      clearTimeout(supabaseSyncTimer);
+      supabaseSyncTimer = null;
+    }
+    console.log(`[ReShoes Shutdown] ${signal} diterima — melakukan flush database & backup sebelum berhenti...`);
+    try {
+      await Promise.race([
+        flushBackendPersistence('shutdown', { pushSupabase: true }),
+        new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
+      ]);
+    } catch {
+      // Non-blocking shutdown flush
+    }
+    try {
+      for (const client of wsClients) {
+        try {
+          client.close(1001, 'Server shutting down cleanly');
+        } catch {
+          // Ignore individual WS close error
+        }
+      }
+      queueEngine.closeGracefully();
+      await Promise.race([
+        new Promise<void>((resolve) => httpServer.close(() => resolve())),
+        new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+      ]);
+    } catch {
+      // Ignore close error
+    }
+    process.exit(0);
+  };
+
+  process.once('SIGTERM', () => {
+    void handleGracefulShutdown('SIGTERM');
+  });
+  process.once('SIGINT', () => {
+    void handleGracefulShutdown('SIGINT');
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ReShoes Technician server + Realtime WS listening on http://0.0.0.0:${PORT}`);
+    void runSupabaseStartupLifecycle();
   });
 }
 

@@ -16,20 +16,63 @@ import {
   RESHOES_MASTER_CATALOG,
   WORKSHOP_CLOUD_CONSTANTS,
 } from '../src/data/masterData.ts';
+import { detectFinancialAnomalies } from '../src/domain/biFinancialServices.ts';
+import { resolveLoyaltyTier } from '../src/domain/biCustomerAiServices.ts';
 import { APP_ROLE_LABELS } from '../src/types/models.ts';
 import type {
+  AiShoeAssessment,
+  AnomalyAlert,
+  AnomalyAlertStatus,
   AppRole,
   ArchiveBatch,
   AssignmentStatus,
   AuditLog,
+  BiOutboxEvent,
+  BomConsumptionPolicy,
+  BudgetPeriodType,
+  BudgetRevision,
+  BudgetStatus,
+  BudgetTargetType,
+  CapacityConfig,
+  CashAccount,
+  CashAccountType,
+  CashTransaction,
+  CashTransactionCategory,
+  CashTransactionDirection,
   Customer,
+  CustomerFeedback,
+  CustomerMembership,
+  DeliveryCourierType,
+  DeliveryJob,
+  DeliveryJobStatus,
+  DeliveryStatusHistoryItem,
+  FeedbackComplaintCategory,
+  FeedbackResolutionStatus,
   FinancialAdjustment,
+  FinancialBudget,
   FinancialPeriodSnapshot,
   GoogleSyncLog,
   HoldRequest,
   InventoryItem,
   InventoryMovement,
+  LoyaltyConfig,
+  LoyaltyTransaction,
+  MarketingAgentLog,
+  MarketingAgentSettings,
+  MarketingCampaignDraft,
+  MarketingCampaignStatus,
+  MarketingChannelType,
+  MarketingExperiment,
+  MarketingExperimentStatus,
+  MarketingInsight,
+  MarketingRecommendation,
+  MarketingRecommendationStatus,
+  MarketingReport,
+  MarketingResearchJob,
+  MarketingResearchSource,
+  MarketingSourceVerificationStatus,
   MasterServiceItem,
+  MaterialConsumptionRecord,
   NewShoeInput,
   OperatingExpense,
   Order,
@@ -56,17 +99,23 @@ import type {
   ProductionNotificationType,
   ProductionQueueOverride,
   QcInspection,
+  ReferralRecord,
   ReworkDefectCategory,
   ReworkRecord,
   ServiceCode,
+  ServiceMaterialRecipe,
   ServiceTemplate,
   Shoe,
   ShoeQueueStatus,
   ShoeServiceLine,
   ShoeStageEditItem,
   ShoeStatus,
+  SopExecutionCheckResult,
+  SopExecutionRecord,
+  SopTemplate,
   StageProgressHistory,
   SystemSettings,
+  TechScoreWeights,
   Technician,
   TechnicianEarning,
   TechnicianLevelCode,
@@ -82,6 +131,7 @@ import {
   currentPeriodMonth,
   generateId,
   resolveInventoryItemIdForShoe,
+  scrubDummySimulationFromSnapshot,
 } from '../src/utils/formatters.ts';
 
 export interface ServerStateSnapshot {
@@ -123,13 +173,45 @@ export interface ServerStateSnapshot {
   notifications: ProductionNotification[];
   queueOverrides: ProductionQueueOverride[];
   productionAuditLogs: ProductionAuditLog[];
+  cashAccounts: CashAccount[];
+  cashTransactions: CashTransaction[];
+  financialBudgets: FinancialBudget[];
+  budgetRevisions: BudgetRevision[];
+  techScoreWeights: TechScoreWeights;
+  capacityConfig: CapacityConfig;
+  serviceMaterialRecipes: ServiceMaterialRecipe[];
+  materialConsumptionRecords: MaterialConsumptionRecord[];
+  sopTemplates: SopTemplate[];
+  sopExecutionRecords: SopExecutionRecord[];
+  deliveryJobs: DeliveryJob[];
+  loyaltyConfig: LoyaltyConfig;
+  customerMemberships: CustomerMembership[];
+  loyaltyTransactions: LoyaltyTransaction[];
+  customerFeedback: CustomerFeedback[];
+  referralRecords: ReferralRecord[];
+  anomalyAlerts: AnomalyAlert[];
+  aiAssessments: AiShoeAssessment[];
+  outboxEvents: BiOutboxEvent[];
+  marketingResearchJobs: MarketingResearchJob[];
+  marketingResearchSources: MarketingResearchSource[];
+  marketingReports: MarketingReport[];
+  marketingInsights: MarketingInsight[];
+  marketingRecommendations: MarketingRecommendation[];
+  marketingCampaigns: MarketingCampaignDraft[];
+  marketingExperiments: MarketingExperiment[];
+  marketingAgentSettings: MarketingAgentSettings;
+  marketingAgentLogs: MarketingAgentLog[];
   serverTimestamp: number;
   stateVersion?: number;
+  storageEpoch?: string;
+  cloudRevision?: number;
 }
 
 export type PartialStateSnapshot = Partial<ServerStateSnapshot> & {
   serverTimestamp: number;
   stateVersion: number;
+  storageEpoch?: string;
+  cloudRevision?: number;
   isPartialSnapshot?: boolean;
   isRowPatchSnapshot?: boolean;
   baseStateVersion?: number;
@@ -166,6 +248,7 @@ interface TxDeltaBucket {
 }
 
 export type SnapshotResponseMode = 'FULL' | 'QUEUE_DELTA';
+export type CloudRestoreMode = 'NONE' | 'FULL_REQUIRED' | 'PARTIAL_TECH';
 
 export class QueueEngineError extends Error {
   statusCode: number;
@@ -182,81 +265,171 @@ const MANAGER_ROLES = new Set(['OWNER', 'ADMIN', 'QC_INSPECTOR']);
 
 export const MAX_OPEN_QUEUE_PAIRS = 5;
 
-const CURRENT_APP_SCHEMA_VERSION = 4;
-const CURRENT_APP_BUILD_TAG = '2026.12.04-r1';
+const CURRENT_APP_SCHEMA_VERSION = 5;
+const CURRENT_APP_BUILD_TAG = '2026.12.08-bi';
 
 export class ProductionQueueEngine {
   private db: DatabaseSync;
   private dbFilePath: string;
   private stateVersion = 1;
+  private storageEpoch: string;
+  private cloudRevision = 0;
   private cachedSessionLookup: { version: number; byId: Map<string, WorkshopMember> } | null = null;
   private kvCache = new Map<string, unknown>();
   private txDelta: TxDeltaBucket | null = null;
   public readonly freshDatabaseOnBoot: boolean;
   public readonly upgradedOnBoot: boolean;
   private needsCloudRestore: boolean;
+  private cloudRestoreMode: CloudRestoreMode;
 
   constructor(dbFilePath?: string) {
-    const envPath = process.env.RESHOES_DB_PATH?.trim();
+    const rawEnvPath = process.env.RESHOES_DB_PATH?.trim();
+    const envPath = rawEnvPath && !/^\d+$/.test(rawEnvPath) ? rawEnvPath : '';
     const targetPath =
       dbFilePath ??
       (envPath || path.join(process.cwd(), 'data', 'reshoes_production.db'));
     const fallbackPath = path.join(os.tmpdir(), 'reshoes_data', 'reshoes_production.db');
     let activePath = targetPath;
-    let openedDb: DatabaseSync;
-    try {
-      if (activePath !== ':memory:') {
-        fs.mkdirSync(path.dirname(activePath), { recursive: true });
-        if (!dbFilePath && !envPath && !fs.existsSync(activePath)) {
-          this.adoptLegacyDatabaseIfPresent(activePath);
+
+    const configureAndVerifyWritable = (candidatePath: string): DatabaseSync => {
+      if (candidatePath !== ':memory:') {
+        fs.mkdirSync(path.dirname(candidatePath), { recursive: true });
+        if (!dbFilePath && !envPath && !fs.existsSync(candidatePath)) {
+          this.adoptLegacyDatabaseIfPresent(candidatePath);
         }
       }
-      openedDb = new DatabaseSync(activePath);
+      let db = new DatabaseSync(candidatePath);
+      try {
+        if (candidatePath !== ':memory:' && !this.isDatabaseHealthy(db)) {
+          this.db = db;
+          this.recoverCorruptDatabase(candidatePath);
+          db = this.db;
+        }
+        db.exec('PRAGMA journal_mode = WAL;');
+        db.exec('PRAGMA synchronous = NORMAL;');
+        db.exec('PRAGMA temp_store = MEMORY;');
+        db.exec('PRAGMA cache_size = -16000;');
+        db.exec('PRAGMA foreign_keys = ON;');
+        this.db = db;
+        this.initSchema();
+        db.exec(
+          "INSERT INTO app_kv (key, value_json, updated_at) VALUES ('__writable_probe__', '1', 0) ON CONFLICT(key) DO UPDATE SET updated_at = 0;"
+        );
+        return db;
+      } catch (innerErr) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close failure
+        }
+        throw innerErr;
+      }
+    };
+
+    let openedDb: DatabaseSync;
+    try {
+      openedDb = configureAndVerifyWritable(activePath);
     } catch (err) {
       if (activePath === ':memory:' || dbFilePath) {
         throw err;
       }
       console.warn(
-        `[ReShoes DB] Fallback ke ${fallbackPath} karena gagal membuka ${activePath}: ${
+        `[ReShoes DB] Fallback ke ${fallbackPath} karena gagal menulis ke ${activePath}: ${
           err instanceof Error ? err.message : String(err)
         }`
       );
+      const previousPath = activePath;
       activePath = fallbackPath;
       fs.mkdirSync(path.dirname(activePath), { recursive: true });
-      openedDb = new DatabaseSync(activePath);
+      try {
+        if (previousPath !== activePath && fs.existsSync(previousPath) && !fs.existsSync(activePath)) {
+          fs.copyFileSync(previousPath, activePath);
+          fs.chmodSync(activePath, 0o666);
+        }
+      } catch {
+        // Ignore copy error if source cannot be copied
+      }
+      openedDb = configureAndVerifyWritable(activePath);
     }
     this.dbFilePath = activePath;
     this.db = openedDb;
-    if (activePath !== ':memory:' && !this.isDatabaseHealthy(this.db)) {
-      this.recoverCorruptDatabase(activePath);
-    }
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA temp_store = MEMORY;');
-    this.db.exec('PRAGMA cache_size = -16000;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.initSchema();
+    const persistedVersionRaw = Number(this.getKv<number>('state_version', 1));
+    this.stateVersion = Number.isFinite(persistedVersionRaw) && persistedVersionRaw >= 1 ? Math.floor(persistedVersionRaw) : 1;
+    const persistedEpoch = this.getKv<string>('storage_epoch', '');
+    this.storageEpoch = typeof persistedEpoch === 'string' && persistedEpoch.trim().length > 0
+      ? persistedEpoch.trim()
+      : generateId('ssot_epoch');
+    const persistedCloudRevRaw = Number(this.getKv<number>('cloud_revision', 0));
+    this.cloudRevision = Number.isFinite(persistedCloudRevRaw) && persistedCloudRevRaw >= 0 ? Math.floor(persistedCloudRevRaw) : 0;
+    const bootNow = Date.now();
+    this.setKv('state_version', this.stateVersion, bootNow);
+    this.setKv('storage_epoch', this.storageEpoch, bootNow);
+    this.setKv('cloud_revision', this.cloudRevision, bootNow);
     const hasSettingsRow = Boolean(this.db.prepare("SELECT 1 FROM app_kv WHERE key = 'settings' LIMIT 1").get());
     const hasAnyOrders = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c > 0;
     const hasAnyPins = (this.db.prepare('SELECT COUNT(*) AS c FROM member_pins').get() as { c: number }).c > 0;
     this.freshDatabaseOnBoot = !hasSettingsRow && !hasAnyOrders && !hasAnyPins;
     this.needsCloudRestore = this.freshDatabaseOnBoot;
+    this.cloudRestoreMode = this.freshDatabaseOnBoot ? 'FULL_REQUIRED' : 'NONE';
     this.upgradedOnBoot = this.createPreUpdateBackupIfNeeded();
     this.seedDefaultsIfEmpty();
     this.migrateLegacyPinsAndBootstrap();
+    this.purgeDummySimulationRecordsOnBoot();
+  }
+
+  private purgeDummySimulationRecordsOnBoot(): void {
+    if (this.freshDatabaseOnBoot) return;
+    try {
+      const currentSnap = this.getFullSnapshot();
+      const { scrubbed, hadDummyRecords } = scrubDummySimulationFromSnapshot(
+        currentSnap as unknown as Record<string, unknown>
+      );
+      if (hadDummyRecords) {
+        const pins = this.db
+          .prepare('SELECT member_id AS memberId, pin_hash AS pinHash, updated_at AS updatedAt FROM member_pins')
+          .all() as Array<{ memberId: string; pinHash: string; updatedAt: number }>;
+        this.restoreBackupInternal(
+          null,
+          {
+            snapshot: scrubbed as unknown as Partial<ServerStateSnapshot>,
+            pinRecords: pins,
+          },
+          'Sistem membersihkan otomatis sisa data simulasi dummy'
+        );
+      }
+    } catch {
+      // Ignore boot scrub error
+    }
   }
 
   getNeedsCloudRestore(): boolean {
     return this.needsCloudRestore;
   }
 
-  markCloudRestoreResolved(actorId: string | undefined): void {
-    this.requireManager(actorId);
+  getCloudRestoreMode(): CloudRestoreMode {
+    return this.cloudRestoreMode;
+  }
+
+  markCloudRestoreResolved(actorId: string | undefined, cloudRevision?: number): void {
+    this.requireActor(actorId);
     this.needsCloudRestore = false;
+    this.cloudRestoreMode = 'NONE';
+    if (typeof cloudRevision === 'number' && Number.isFinite(cloudRevision) && cloudRevision > this.cloudRevision) {
+      this.cloudRevision = Math.floor(cloudRevision);
+      this.setKv('cloud_revision', this.cloudRevision, Date.now());
+    }
   }
 
   getStateVersion(): number {
     return this.stateVersion;
+  }
+
+  getStorageEpoch(): string {
+    return this.storageEpoch;
+  }
+
+  getCloudRevision(): number {
+    return this.cloudRevision;
   }
 
   getActiveMemberForSession(memberId: string): { member: WorkshopMember | null; hasActiveOwner: (ownerId: string) => boolean } {
@@ -386,30 +559,29 @@ export class ProductionQueueEngine {
     const candidates = [
       path.join(process.cwd(), 'reshoes_production.db'),
       path.join(process.cwd(), '1111111'),
+      path.join(process.cwd(), '11111'),
     ];
     for (const candidate of candidates) {
       if (candidate === targetPath || !fs.existsSync(candidate)) continue;
       try {
-        const probe = new DatabaseSync(candidate);
+        const probe = new DatabaseSync(candidate, { readOnly: true });
         let canAdopt = false;
         try {
           if (this.isDatabaseHealthy(probe)) {
             const ordersCount = (probe.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
             const pinsCount = (probe.prepare('SELECT COUNT(*) AS c FROM member_pins').get() as { c: number }).c;
             canAdopt = ordersCount > 0 || pinsCount > 0;
-            if (canAdopt) {
-              try {
-                probe.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-              } catch {
-                // Ignore checkpoint warning
-              }
-            }
           }
         } finally {
           probe.close();
         }
         if (canAdopt) {
           fs.copyFileSync(candidate, targetPath);
+          try {
+            fs.chmodSync(targetPath, 0o666);
+          } catch {
+            // Ignore chmod warning
+          }
           return;
         }
       } catch {
@@ -419,6 +591,11 @@ export class ProductionQueueEngine {
     const backup = this.findHealthyBackupFile(targetPath);
     if (backup) {
       fs.copyFileSync(backup, targetPath);
+      try {
+        fs.chmodSync(targetPath, 0o666);
+      } catch {
+        // Ignore chmod warning
+      }
     }
   }
 
@@ -549,6 +726,15 @@ export class ProductionQueueEngine {
         member_id TEXT PRIMARY KEY,
         pin_hash TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS bi_outbox_events (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        aggregate_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        data_json TEXT NOT NULL
       );
     `);
   }
@@ -885,6 +1071,8 @@ export class ProductionQueueEngine {
   private runTx<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     const prevVersion = this.stateVersion;
+    const prevEpoch = this.storageEpoch;
+    const prevCloudRevision = this.cloudRevision;
     this.stateVersion += 1;
     this.txDelta = {
       baseStateVersion: prevVersion,
@@ -903,11 +1091,17 @@ export class ProductionQueueEngine {
     };
     try {
       const result = fn();
+      const txNow = Date.now();
+      this.setKv('state_version', this.stateVersion, txNow);
+      this.setKv('storage_epoch', this.storageEpoch, txNow);
+      this.setKv('cloud_revision', this.cloudRevision, txNow);
       this.db.exec('COMMIT');
       this.cachedSessionLookup = null;
       return result;
     } catch (err) {
       this.stateVersion = prevVersion;
+      this.storageEpoch = prevEpoch;
+      this.cloudRevision = prevCloudRevision;
       this.kvCache.clear();
       try {
         this.db.exec('ROLLBACK');
@@ -946,6 +1140,124 @@ export class ProductionQueueEngine {
       throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ADMIN_ONLY', 'Aksi ini hanya diizinkan untuk Owner atau Admin.');
     }
     return actor;
+  }
+
+  private requireOwner(actorId?: string): WorkshopMember {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Akses dan aksi Business Intelligence ini khusus untuk Owner.');
+    }
+    return actor;
+  }
+
+  private defaultCashAccounts(now = Date.now()): CashAccount[] {
+    return [
+      {
+        id: 'cash_acc_drawer',
+        name: 'Kas Laci Kasir (Tunai)',
+        accountType: 'CASH_DRAWER',
+        openingBalanceRp: 0,
+        currentBalanceRp: 0,
+        active: true,
+        notes: 'Akun kas operasional harian kasir',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'cash_acc_bank',
+        name: 'Rekening Bank Workshop',
+        accountType: 'BANK_TRANSFER',
+        openingBalanceRp: 0,
+        currentBalanceRp: 0,
+        active: true,
+        notes: 'Rekening transfer bank & mitra',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'cash_acc_qris',
+        name: 'Dompet QRIS Settlement',
+        accountType: 'QRIS_WALLET',
+        openingBalanceRp: 0,
+        currentBalanceRp: 0,
+        active: true,
+        notes: 'Penerimaan QRIS & non-tunai',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
+  }
+
+  private defaultTechScoreWeights(now = Date.now()): TechScoreWeights {
+    return {
+      productivityWeight: 25,
+      qualityWeight: 35,
+      onTimeWeight: 20,
+      reworkControlWeight: 20,
+      excludeHoldTime: true,
+      excludeExternalDefects: true,
+      updatedAt: now,
+    };
+  }
+
+  private defaultCapacityConfig(now = Date.now()): CapacityConfig {
+    return {
+      workHoursPerDay: 8,
+      workDaysPerWeek: 6,
+      utilizationTargetPct: 85,
+      maxOvertimePct: 20,
+      updatedAt: now,
+    };
+  }
+
+  private defaultLoyaltyConfig(now = Date.now()): LoyaltyConfig {
+    return {
+      enabled: true,
+      pointsPerRp: 10000,
+      rpValuePerPoint: 500,
+      minSpendForPointsRp: 50000,
+      pointExpiryDays: 365,
+      silverMinPoints: 30,
+      goldMinPoints: 100,
+      vipMinPoints: 250,
+      excludeDiscountedOrders: false,
+      updatedAt: now,
+    };
+  }
+
+  private defaultSopTemplates(now = Date.now()): SopTemplate[] {
+    return [
+      {
+        id: 'sop_deep_clean_v1',
+        serviceCode: 'DEEP_CLEAN',
+        stageCode: 'CLEANING',
+        title: 'SOP Standar Deep Cleaning & Sterilisasi',
+        version: 1,
+        items: [
+          { id: 'sop_dc_1', label: 'Cek kondisi awal material & lepas tali/insole', mandatory: true, requiresPhoto: true, requiresNote: false },
+          { id: 'sop_dc_2', label: 'Gunakan cleaner sesuai material (soft brush untuk suede/knit)', mandatory: true, requiresPhoto: false, requiresNote: false },
+          { id: 'sop_dc_3', label: 'Pengeringan suhu ruang + deodorizer & cek bau sisa', mandatory: true, requiresPhoto: true, requiresNote: true },
+        ],
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'sop_reglue_v1',
+        serviceCode: 'REGLUE',
+        stageCode: 'REGLUE',
+        title: 'SOP Reglue & Pressing Sol Struktural',
+        version: 1,
+        items: [
+          { id: 'sop_rg_1', label: 'Amplaskan & bersihkan residu lem lama hingga bersih', mandatory: true, requiresPhoto: true, requiresNote: false },
+          { id: 'sop_rg_2', label: 'Aplikasi primer + lem PU 2 lapis & curing press', mandatory: true, requiresPhoto: false, requiresNote: true },
+          { id: 'sop_rg_3', label: 'Uji tarik tepi sol keliling bebas celah', mandatory: true, requiresPhoto: true, requiresNote: false },
+        ],
+        active: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
   }
 
   private getAllShoes(): Shoe[] {
@@ -1326,6 +1638,8 @@ export class ProductionQueueEngine {
           notificationsPatch: Array.from(tx.notifications.values()),
           serverTimestamp: now,
           stateVersion: this.stateVersion,
+          storageEpoch: this.storageEpoch,
+          cloudRevision: this.cloudRevision,
         };
       }
       const patch: PartialStateSnapshot = {
@@ -1342,6 +1656,8 @@ export class ProductionQueueEngine {
         auditLogsPatch: tx.auditLogs,
         serverTimestamp: now,
         stateVersion: this.stateVersion,
+        storageEpoch: this.storageEpoch,
+        cloudRevision: this.cloudRevision,
       };
       if (options?.includeQcAndEarnings) {
         patch.qcInspectionsPatch = tx.qcInspections;
@@ -1377,6 +1693,8 @@ export class ProductionQueueEngine {
         notifications,
         serverTimestamp: now,
         stateVersion: this.stateVersion,
+        storageEpoch: this.storageEpoch,
+        cloudRevision: this.cloudRevision,
       };
     }
 
@@ -1407,6 +1725,8 @@ export class ProductionQueueEngine {
       auditLogs: this.getKv<AuditLog[]>('auditLogs', []).slice(0, 150),
       serverTimestamp: now,
       stateVersion: this.stateVersion,
+      storageEpoch: this.storageEpoch,
+      cloudRevision: this.cloudRevision,
     };
 
     if (options?.includeQcAndEarnings) {
@@ -1513,8 +1833,38 @@ export class ProductionQueueEngine {
       notifications,
       queueOverrides,
       productionAuditLogs,
+      cashAccounts: this.getKv('cashAccounts', this.defaultCashAccounts(now)),
+      cashTransactions: this.getKv('cashTransactions', []),
+      financialBudgets: this.getKv('financialBudgets', []),
+      budgetRevisions: this.getKv('budgetRevisions', []),
+      techScoreWeights: this.getKv('techScoreWeights', this.defaultTechScoreWeights(now)),
+      capacityConfig: this.getKv('capacityConfig', this.defaultCapacityConfig(now)),
+      serviceMaterialRecipes: this.getKv('serviceMaterialRecipes', []),
+      materialConsumptionRecords: this.getKv('materialConsumptionRecords', []),
+      sopTemplates: this.getKv('sopTemplates', this.defaultSopTemplates(now)),
+      sopExecutionRecords: this.getKv('sopExecutionRecords', []),
+      deliveryJobs: this.getKv('deliveryJobs', []),
+      loyaltyConfig: this.getKv('loyaltyConfig', this.defaultLoyaltyConfig(now)),
+      customerMemberships: this.getKv('customerMemberships', []),
+      loyaltyTransactions: this.getKv('loyaltyTransactions', []),
+      customerFeedback: this.getKv('customerFeedback', []),
+      referralRecords: this.getKv('referralRecords', []),
+      anomalyAlerts: this.getKv('anomalyAlerts', []),
+      aiAssessments: this.getKv('aiAssessments', []),
+      outboxEvents: this.getKv('outboxEvents', []),
+      marketingResearchJobs: this.getKv('marketingResearchJobs', []),
+      marketingResearchSources: this.getKv('marketingResearchSources', []),
+      marketingReports: this.getKv('marketingReports', []),
+      marketingInsights: this.getKv('marketingInsights', []),
+      marketingRecommendations: this.getKv('marketingRecommendations', []),
+      marketingCampaigns: this.getKv('marketingCampaigns', []),
+      marketingExperiments: this.getKv('marketingExperiments', []),
+      marketingAgentSettings: this.getKv('marketingAgentSettings', this.defaultMarketingAgentSettings(now)),
+      marketingAgentLogs: this.getKv('marketingAgentLogs', []),
       serverTimestamp: now,
       stateVersion: this.stateVersion,
+      storageEpoch: this.storageEpoch,
+      cloudRevision: this.cloudRevision,
     };
   }
 
@@ -1525,6 +1875,7 @@ export class ProductionQueueEngine {
     invitesCount: number;
     ownerEmail: string;
     needsCloudRestore: boolean;
+    cloudRestoreMode: CloudRestoreMode;
   } {
     const members = this.sanitizeMembers(this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers()));
     const invites = this.getKv<WorkshopInvite[]>('invites', []);
@@ -1537,7 +1888,230 @@ export class ProductionQueueEngine {
       invitesCount: pendingInvites.length,
       ownerEmail: owner?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL,
       needsCloudRestore: this.needsCloudRestore,
+      cloudRestoreMode: this.cloudRestoreMode,
     };
+  }
+
+  upsertVerifiedCloudMember(profile: {
+    id: string;
+    firebaseUid?: string | null;
+    email: string;
+    displayName: string;
+    role: AppRole;
+    slotCode?: string;
+    linkedTechnicianId?: string | null;
+    hasPin?: boolean;
+    pinUpdatedAt?: number | null;
+    active?: boolean;
+    createdAt?: number;
+    updatedAt?: number;
+  }): WorkshopMember {
+    const cleanedEmail = (profile.email ?? '').trim().toLowerCase();
+    const cleanedId = (profile.id ?? '').trim();
+    if (!cleanedEmail || !cleanedEmail.includes('@') || !cleanedId) {
+      throw new QueueEngineError(400, 'INVALID_CLOUD_MEMBER', 'Data akun cloud tidak valid.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const members = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
+      const invites = this.getKv<WorkshopInvite[]>('invites', []);
+      const existing = members.find(
+        (m) => m.email.trim().toLowerCase() === cleanedEmail || m.id === cleanedId
+      );
+      const memberId = existing?.id ?? cleanedId;
+      const role = profile.role;
+      const defaultSlot =
+        role === 'OWNER' ? 'OWNER' : role === 'ADMIN' ? 'ADMIN' : role === 'QC_INSPECTOR' ? 'QC' : 'TEK';
+      const nextMember: WorkshopMember = {
+        id: memberId,
+        uid: existing?.uid ?? memberId,
+        firebaseUid: (profile.firebaseUid ?? existing?.firebaseUid) || null,
+        email: cleanedEmail,
+        displayName: (profile.displayName || existing?.displayName || cleanedEmail.split('@')[0]).trim(),
+        role,
+        slotCode: (profile.slotCode || existing?.slotCode || defaultSlot).trim(),
+        linkedTechnicianId:
+          profile.linkedTechnicianId !== undefined
+            ? profile.linkedTechnicianId
+            : (existing?.linkedTechnicianId ?? null),
+        hasPin: existing?.hasPin ?? Boolean(profile.hasPin),
+        pinUpdatedAt: existing?.pinUpdatedAt ?? profile.pinUpdatedAt ?? null,
+        active: profile.active !== false,
+        createdAt: existing?.createdAt ?? profile.createdAt ?? now,
+        updatedAt: now,
+      };
+      const nextMembers = existing
+        ? members.map((m) => (m.id === memberId ? nextMember : m))
+        : [...members, nextMember];
+      const nextInvites = invites.map((inv) =>
+        inv.email.trim().toLowerCase() === cleanedEmail && inv.active && !inv.claimedByUid
+          ? { ...inv, active: false, claimedByUid: memberId }
+          : inv
+      );
+      this.setKv('members', nextMembers, now);
+      this.setKv('invites', nextInvites, now);
+      this.insertAuditLog(
+        nextMember,
+        'SYNC_CLOUD_MEMBER',
+        'WorkshopMember',
+        memberId,
+        `Sinkronisasi akses cloud staff ${nextMember.displayName} (${cleanedEmail}) sebagai ${APP_ROLE_LABELS[role]}`
+      );
+      return nextMember;
+    });
+  }
+
+  syncVerifiedClientDirectory(params: {
+    verifiedEmail?: string;
+    verifiedUid?: string;
+    clientMembers?: Partial<WorkshopMember>[];
+    clientInvites?: Partial<WorkshopInvite>[];
+    clientPinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+  }): boolean {
+    const cleanEmail = (params.verifiedEmail ?? '').trim().toLowerCase();
+    const rawMembers = Array.isArray(params.clientMembers) ? params.clientMembers : [];
+    const rawInvites = Array.isArray(params.clientInvites) ? params.clientInvites : [];
+    const rawPins = Array.isArray(params.clientPinRecords) ? params.clientPinRecords : [];
+    if (rawMembers.length === 0 && rawInvites.length === 0 && rawPins.length === 0) {
+      return false;
+    }
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const currentMembers = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
+      const currentInvites = this.getKv<WorkshopInvite[]>('invites', []);
+      let changed = false;
+
+      const mergedMembers = [...currentMembers];
+      for (const candidate of rawMembers) {
+        if (!candidate || typeof candidate !== 'object') continue;
+        const candEmail = typeof candidate.email === 'string' ? candidate.email.trim().toLowerCase() : '';
+        const candId = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+        if (!candEmail || !candEmail.includes('@') || !candId) continue;
+
+        const validRoles: AppRole[] = ['OWNER', 'ADMIN', 'QC_INSPECTOR', 'TECHNICIAN'];
+        const role: AppRole = validRoles.includes(candidate.role as AppRole)
+          ? (candidate.role as AppRole)
+          : 'TECHNICIAN';
+
+        // Never allow non-bootstrap email to claim OWNER role via client directory sync
+        if (
+          role === 'OWNER' &&
+          candEmail !== WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL.toLowerCase()
+        ) {
+          continue;
+        }
+
+        const existingIdx = mergedMembers.findIndex(
+          (m) => m.id === candId || m.email.trim().toLowerCase() === candEmail
+        );
+        const existing = existingIdx >= 0 ? mergedMembers[existingIdx] : undefined;
+
+        // Protect active Owner record from being overwritten with a different email
+        if (existing && existing.role === 'OWNER' && candEmail !== existing.email.trim().toLowerCase()) {
+          continue;
+        }
+
+        const defaultSlot =
+          role === 'OWNER' ? 'OWNER' : role === 'ADMIN' ? 'ADMIN' : role === 'QC_INSPECTOR' ? 'QC' : 'TEK';
+        const nextMember: WorkshopMember = {
+          id: existing?.id ?? candId,
+          uid: existing?.uid ?? candId,
+          firebaseUid:
+            (cleanEmail && candEmail === cleanEmail && params.verifiedUid
+              ? params.verifiedUid
+              : candidate.firebaseUid ?? existing?.firebaseUid) || null,
+          email: candEmail,
+          displayName: String(candidate.displayName || existing?.displayName || candEmail.split('@')[0]).trim(),
+          role,
+          slotCode: String(candidate.slotCode || existing?.slotCode || defaultSlot).trim(),
+          linkedTechnicianId:
+            candidate.linkedTechnicianId !== undefined
+              ? candidate.linkedTechnicianId
+              : (existing?.linkedTechnicianId ?? null),
+          hasPin: existing?.hasPin ?? Boolean(candidate.hasPin),
+          pinUpdatedAt: existing?.pinUpdatedAt ?? candidate.pinUpdatedAt ?? null,
+          active: candidate.active !== false,
+          createdAt: existing?.createdAt ?? candidate.createdAt ?? now,
+          updatedAt: Math.max(existing?.updatedAt ?? 0, candidate.updatedAt ?? now),
+        };
+
+        if (existingIdx >= 0) {
+          const prev = mergedMembers[existingIdx];
+          if (
+            prev.email.trim().toLowerCase() !== nextMember.email ||
+            prev.displayName !== nextMember.displayName ||
+            prev.role !== nextMember.role ||
+            prev.active !== nextMember.active ||
+            prev.linkedTechnicianId !== nextMember.linkedTechnicianId ||
+            prev.firebaseUid !== nextMember.firebaseUid
+          ) {
+            mergedMembers[existingIdx] = nextMember;
+            changed = true;
+          }
+        } else {
+          mergedMembers.push(nextMember);
+          changed = true;
+        }
+      }
+
+      const mergedInvites = [...currentInvites];
+      for (const inv of rawInvites) {
+        if (!inv || typeof inv !== 'object') continue;
+        const invEmail = typeof inv.email === 'string' ? inv.email.trim().toLowerCase() : '';
+        const invId = typeof inv.id === 'string' && inv.id.trim() ? inv.id.trim() : generateId('inv');
+        if (!invEmail || !invEmail.includes('@')) continue;
+
+        const validRoles: AppRole[] = ['OWNER', 'ADMIN', 'QC_INSPECTOR', 'TECHNICIAN'];
+        const role: AppRole = validRoles.includes(inv.role as AppRole)
+          ? (inv.role as AppRole)
+          : 'TECHNICIAN';
+        if (role === 'OWNER') continue;
+
+        const exists = mergedInvites.some(
+          (curr) => curr.id === invId || (curr.email.trim().toLowerCase() === invEmail && curr.active)
+        );
+        if (!exists) {
+          const defaultSlot = role === 'ADMIN' ? 'ADMIN' : role === 'QC_INSPECTOR' ? 'QC' : 'TEK';
+          mergedInvites.push({
+            id: invId,
+            email: invEmail,
+            displayName: String(inv.displayName || invEmail.split('@')[0]).trim(),
+            role,
+            slotCode: String(inv.slotCode || defaultSlot).trim(),
+            linkedTechnicianId: inv.linkedTechnicianId ?? null,
+            active: inv.active !== false,
+            claimedByUid: inv.claimedByUid ?? null,
+            createdByUid: String(inv.createdByUid || 'acc_owner'),
+            createdAt: typeof inv.createdAt === 'number' ? inv.createdAt : now,
+          });
+          changed = true;
+        }
+      }
+
+      for (const pinRec of rawPins) {
+        if (!pinRec || typeof pinRec.memberId !== 'string' || typeof pinRec.pinHash !== 'string') continue;
+        const mId = pinRec.memberId.trim();
+        const pHash = pinRec.pinHash.trim();
+        if (!mId || !pHash.includes(':')) continue;
+        const existingPin = this.db.prepare('SELECT member_id FROM member_pins WHERE member_id = ?').get(mId);
+        if (!existingPin) {
+          this.db
+            .prepare('INSERT INTO member_pins (member_id, pin_hash, updated_at) VALUES (?, ?, ?)')
+            .run(mId, pHash, typeof pinRec.updatedAt === 'number' ? pinRec.updatedAt : now);
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        this.setKv('members', mergedMembers, now);
+        this.setKv('invites', mergedInvites, now);
+        this.stateVersion += 1;
+        this.setKv('state_version', this.stateVersion, now);
+        this.cachedSessionLookup = null;
+      }
+      return changed;
+    });
   }
 
   authenticateWithEmail(rawEmail: string, firebaseUid?: string): {
@@ -2139,6 +2713,34 @@ export class ProductionQueueEngine {
       'printerSettings',
       'whatsappTemplates',
       'whatsappLogs',
+      'cashAccounts',
+      'cashTransactions',
+      'financialBudgets',
+      'budgetRevisions',
+      'techScoreWeights',
+      'capacityConfig',
+      'serviceMaterialRecipes',
+      'materialConsumptionRecords',
+      'sopTemplates',
+      'sopExecutionRecords',
+      'deliveryJobs',
+      'loyaltyConfig',
+      'customerMemberships',
+      'loyaltyTransactions',
+      'customerFeedback',
+      'referralRecords',
+      'anomalyAlerts',
+      'aiAssessments',
+      'outboxEvents',
+      'marketingResearchJobs',
+      'marketingResearchSources',
+      'marketingReports',
+      'marketingInsights',
+      'marketingRecommendations',
+      'marketingCampaigns',
+      'marketingExperiments',
+      'marketingAgentSettings',
+      'marketingAgentLogs',
     ];
     this.runTx(() => {
       const now = Date.now();
@@ -2408,8 +3010,9 @@ export class ProductionQueueEngine {
       this.saveOrder(newOrder);
 
       const nextPaymentTxs = [...paymentTxs];
+      let initialPaymentTx: PaymentTransaction | null = null;
       if (paid > 0) {
-        nextPaymentTxs.unshift({
+        initialPaymentTx = {
           id: generateId('ptx'),
           orderId,
           orderNumber,
@@ -2425,7 +3028,8 @@ export class ProductionQueueEngine {
           actorId: actor.id,
           actorName: actor.displayName,
           createdAt: now,
-        });
+        };
+        nextPaymentTxs.unshift(initialPaymentTx);
       }
 
       const maxGlobalRow = this.db.prepare('SELECT COALESCE(MAX(global_queue_seq), 0) AS max_seq FROM shoes').get() as {
@@ -2691,6 +3295,10 @@ export class ProductionQueueEngine {
         `Order ${orderNumber} [${entityType}] masuk antrean (${createdShoes.length} pair, total Rp${totalBill.toLocaleString('id-ID')})`
       );
 
+      if (initialPaymentTx) {
+        this.processLoyaltyAndReferralOnPayment(newOrder, initialPaymentTx, actor, now);
+      }
+
       if (idempotencyKey) {
         this.db
           .prepare(
@@ -2700,6 +3308,7 @@ export class ProductionQueueEngine {
       }
 
       this.needsCloudRestore = false;
+      this.cloudRestoreMode = 'NONE';
       return { order: newOrder, shoes: createdShoes, snapshot: this.getFullSnapshot(), deduplicated: false };
     });
   }
@@ -3001,6 +3610,8 @@ export class ProductionQueueEngine {
         createdAt: now,
       });
 
+      this.processBomConsumptionForTrigger(started, 'ON_STAGE_START', actor, now);
+
       return { assignment: started, snapshot: this.resolveSnapshotForMode(params.snapshotMode) };
     });
   }
@@ -3152,6 +3763,8 @@ export class ProductionQueueEngine {
           createdAt: now,
         });
 
+        this.processBomConsumptionForTrigger(updatedTask, 'ON_STAGE_COMPLETE', actor, now);
+
         this.notifyManagers({
           workOrderId: task.shoeId,
           shoeCode: task.shoeCode,
@@ -3162,6 +3775,7 @@ export class ProductionQueueEngine {
           deepLinkScreen: 'qc',
         });
       } else {
+        this.processBomConsumptionForTrigger(updatedTask, 'ON_STAGE_COMPLETE', actor, now);
         finalAsg = this.applyApprovalInternal(updatedTask, actor, cleanedNotes, true, now);
         autoApproved = true;
       }
@@ -3378,6 +3992,7 @@ export class ProductionQueueEngine {
       });
     }
 
+    this.processBomConsumptionForTrigger(approvedAsg, 'ON_QC_APPROVED', inspector, now);
     this.recomputeAllStageQueues(asg.stageQueueKey ?? `${asg.serviceCode}:${asg.stageCode}`);
     return approvedAsg;
   }
@@ -3879,6 +4494,15 @@ export class ProductionQueueEngine {
       };
       this.setKv('paymentTransactions', [newTx, ...txs], now);
 
+      const updatedOrder: Order = {
+        ...order,
+        amountPaidRp: nextPaid,
+        paymentStatus: nextStatus,
+        paymentMethod: method,
+        updatedAt: now,
+      };
+      this.processLoyaltyAndReferralOnPayment(updatedOrder, newTx, actor, now);
+
       this.insertAuditLog(
         actor,
         'RECORD_POS_PAYMENT',
@@ -3954,6 +4578,8 @@ export class ProductionQueueEngine {
         paymentStatus: nextStatus,
         updatedAt: now,
       });
+
+      this.reverseLoyaltyOnPaymentReversal(order, orig, reversalTx, actor, now);
 
       this.insertAuditLog(
         actor,
@@ -4658,7 +5284,10 @@ export class ProductionQueueEngine {
         this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ? ORDER BY global_queue_seq ASC').all(order.id) as Array<{ data_json: string }>
       ).map((r) => JSON.parse(r.data_json) as Shoe);
 
+      const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
       const shoePatchMap = new Map((input.shoes ?? []).map((s) => [s.id, s]));
+      const affectedQueueKeys = new Set<string>();
+
       const updatedShoes: Shoe[] = orderShoes.map((shoe) => {
         const patch = shoePatchMap.get(shoe.id);
         const nextBrand = patch?.brand?.trim() || shoe.brand;
@@ -4669,14 +5298,165 @@ export class ProductionQueueEngine {
           patch && patch.initialConditionNotes !== undefined
             ? (patch.initialConditionNotes?.trim() || null)
             : shoe.initialConditionNotes ?? null;
-        const nextPrice = patch ? Math.max(0, Number(patch.posPriceRp) || 0) : shoe.posPriceRp;
-        const nextMatCost = patch ? Math.max(0, Number(patch.directMaterialCostRp) || 0) : shoe.directMaterialCostRp;
+
+        // Check if service catalog lines were edited on this POS order
+        const hasEditedServiceLines = Array.isArray(patch?.serviceLines) && patch.serviceLines.length > 0;
+        const nextServiceLines: ShoeServiceLine[] = hasEditedServiceLines
+          ? patch!.serviceLines!.map((l) => ({
+              ...l,
+              posPriceRp: Math.max(0, Number(l.posPriceRp) || 0),
+              directMaterialCostRp: Math.max(0, Number(l.directMaterialCostRp) || 0),
+              otherDirectCostRp: Math.max(0, Number(l.otherDirectCostRp) || 0),
+              inventoryUsageQty: Math.max(0, Number(l.inventoryUsageQty) || 0),
+            }))
+          : (shoe.serviceLines ?? []);
+
+        const nextPrimaryLine = nextServiceLines[0];
+        const nextServiceCode: ServiceCode =
+          patch?.serviceCode ?? nextPrimaryLine?.serviceCode ?? shoe.serviceCode;
+        const nextServiceCatalogCode =
+          patch?.serviceCatalogCode ?? nextPrimaryLine?.serviceCatalogCode ?? shoe.serviceCatalogCode;
+        const nextFinancialCategory =
+          patch?.financialCategory ?? nextPrimaryLine?.financialCategory ?? shoe.financialCategory;
+        const nextServiceName =
+          patch?.serviceName?.trim() ||
+          (hasEditedServiceLines
+            ? nextServiceLines.map((l) => l.catalogDisplayName).filter(Boolean).join(' + ')
+            : shoe.serviceName);
+
+        const nextPrice = hasEditedServiceLines
+          ? nextServiceLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0)
+          : patch
+            ? Math.max(0, Number(patch.posPriceRp) || 0)
+            : shoe.posPriceRp;
+        const nextMatCost = hasEditedServiceLines
+          ? nextServiceLines.reduce((sum, l) => sum + Math.max(0, l.directMaterialCostRp), 0)
+          : patch
+            ? Math.max(0, Number(patch.directMaterialCostRp) || 0)
+            : shoe.directMaterialCostRp;
         const nextShoeDeadline =
           patch?.deadlineMillis && Number.isFinite(patch.deadlineMillis) && patch.deadlineMillis > 0
             ? Number(patch.deadlineMillis)
             : input.deadlineMillis
               ? nextDeadline
               : shoe.deadlineMillis;
+
+        const nextSummary = `${nextBrand}${nextModel ? ` ${nextModel}` : ''} (${nextColor || '-'})`;
+        const shoeAssignments = (
+          this.db.prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ? ORDER BY stage_order ASC').all(shoe.id) as Array<{
+            data_json: string;
+          }>
+        ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+
+        let nextTotalStages = shoe.totalStages;
+        let nextCurrentStageIdx = shoe.currentStageIndex;
+        let nextShoeStatus: ShoeStatus = shoe.status;
+
+        const servicesChanged =
+          hasEditedServiceLines &&
+          JSON.stringify(nextServiceLines.map((l) => l.serviceCatalogCode)) !==
+            JSON.stringify((shoe.serviceLines ?? []).map((l) => l.serviceCatalogCode));
+
+        const shouldRegenerateStages =
+          Boolean(patch?.regenerateStages) || (servicesChanged && patch?.regenerateStages !== false);
+
+        if (shouldRegenerateStages && hasEditedServiceLines) {
+          const approvedStages = shoeAssignments.filter((a) => a.status === 'APPROVED');
+          shoeAssignments.forEach((old) => {
+            if (old.status !== 'APPROVED') {
+              affectedQueueKeys.add(old.stageQueueKey ?? `${old.serviceCode}:${old.stageCode}`);
+              this.db.prepare('DELETE FROM work_assignments WHERE id = ?').run(old.id);
+            }
+          });
+
+          const flattened: Array<{ line: ShoeServiceLine; displayName: string; stg: ServiceTemplate['stageConfigs'][number] }> = [];
+          nextServiceLines.forEach((line) => {
+            const tpl =
+              templates.find((t) => t.code === line.serviceCode && t.active) ??
+              templates.find((t) => t.code === line.serviceCode) ??
+              templates[0];
+            const displayName = line.catalogDisplayName?.trim() || tpl.name;
+            const activeStages = [...tpl.stageConfigs].filter((st) => st.active).sort((a, b) => a.orderIndex - b.orderIndex);
+            activeStages.forEach((stg) => flattened.push({ line, displayName, stg }));
+          });
+
+          const existingApprovedSig = new Set(approvedStages.map((a) => `${a.serviceCode}:${a.stageCode}`));
+          const remainingToSchedule = flattened.filter((f) => !existingApprovedSig.has(`${f.line.serviceCode}:${f.stg.stageCode}`));
+          const finalSchedule = remainingToSchedule.length > 0 ? remainingToSchedule : approvedStages.length === 0 ? flattened : [];
+
+          approvedStages.forEach((asg, idx) => {
+            this.saveAssignment({
+              ...asg,
+              shoeSummary: nextSummary,
+              stageOrder: idx,
+              updatedAt: now,
+            });
+          });
+
+          finalSchedule.forEach((item, idx) => {
+            const stageOrder = approvedStages.length + idx;
+            const stageQueueKey = `${item.line.serviceCode}:${item.stg.stageCode}`;
+            affectedQueueKeys.add(stageQueueKey);
+            const maxQRow = this.db
+              .prepare('SELECT COALESCE(MAX(queue_number), 0) AS max_q FROM work_assignments WHERE stage_queue_key = ? AND archived = 0')
+              .get(stageQueueKey) as { max_q: number };
+
+            this.saveAssignment({
+              id: generateId('asg'),
+              orderId: order.id,
+              orderNumber: order.orderNumber,
+              shoeId: shoe.id,
+              shoeCode: shoe.shoeCode,
+              shoeSummary: nextSummary,
+              serviceCode: item.line.serviceCode,
+              serviceName: item.displayName,
+              stageCode: item.stg.stageCode,
+              stageName: nextServiceLines.length > 1 ? `${item.stg.name} (${item.displayName})` : item.stg.name,
+              stageOrder,
+              requiredSkill: item.stg.requiredSkill,
+              estimatedMinutes: item.stg.estimatedMinutes,
+              wageSnapshotRp: item.stg.tariffRp,
+              requireQc: item.stg.requireQc,
+              requirePhotoBefore: item.stg.requirePhotoBefore,
+              requirePhotoProcess: item.stg.requirePhotoProcess,
+              requirePhotoAfter: item.stg.requirePhotoAfter,
+              status: idx === 0 ? 'WAITING' : 'LOCKED',
+              technicianId: null,
+              technicianName: null,
+              assignedToAccountId: null,
+              workNotes: null,
+              qcRejectionReason: null,
+              reworkCount: 0,
+              photoCount: 0,
+              archived: false,
+              archiveBatchId: null,
+              deadlineMillis: nextShoeDeadline,
+              queueNumber: maxQRow.max_q + 1,
+              stageQueueKey,
+              claimedAtMillis: null,
+              startedAtMillis: null,
+              completedAtMillis: null,
+              approvedAtMillis: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+          });
+
+          nextTotalStages = Math.max(1, approvedStages.length + finalSchedule.length);
+          nextCurrentStageIdx = Math.min(approvedStages.length, nextTotalStages);
+          nextShoeStatus = finalSchedule.length === 0 && approvedStages.length > 0 ? 'COMPLETED' : approvedStages.length > 0 ? 'WAITING' : 'WAITING';
+        } else {
+          shoeAssignments.forEach((asg) => {
+            if (!asg.archived) {
+              this.saveAssignment({
+                ...asg,
+                shoeSummary: nextSummary,
+                deadlineMillis: asg.status === 'APPROVED' ? asg.deadlineMillis : nextShoeDeadline,
+                updatedAt: now,
+              });
+            }
+          });
+        }
 
         const nextShoe: Shoe = {
           ...shoe,
@@ -4689,6 +5469,14 @@ export class ProductionQueueEngine {
           model: nextModel,
           color: nextColor,
           material: nextMaterial,
+          serviceCode: nextServiceCode,
+          serviceName: nextServiceName,
+          serviceCatalogCode: nextServiceCatalogCode,
+          financialCategory: nextFinancialCategory,
+          serviceLines: nextServiceLines,
+          totalStages: nextTotalStages,
+          currentStageIndex: nextCurrentStageIdx,
+          status: nextShoeStatus,
           initialConditionNotes: nextNotes,
           posPriceRp: nextPrice,
           directMaterialCostRp: nextMatCost,
@@ -4696,23 +5484,10 @@ export class ProductionQueueEngine {
           updatedAt: now,
         };
         this.saveShoe(nextShoe);
-
-        const nextSummary = `${nextShoe.brand}${nextShoe.model ? ` ${nextShoe.model}` : ''} (${nextShoe.color || '-'})`;
-        const shoeAssignments = (
-          this.db.prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ?').all(shoe.id) as Array<{ data_json: string }>
-        ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
-        shoeAssignments.forEach((asg) => {
-          if (!asg.archived) {
-            this.saveAssignment({
-              ...asg,
-              shoeSummary: nextSummary,
-              deadlineMillis: asg.status === 'APPROVED' ? asg.deadlineMillis : nextShoeDeadline,
-              updatedAt: now,
-            });
-          }
-        });
         return nextShoe;
       });
+
+      affectedQueueKeys.forEach((k) => this.recomputeAllStageQueues(k));
 
       const expressFeeRp = Math.max(0, Number(input.expressFeeRp ?? order.expressFeeRp) || 0);
       const deliveryFeeRp = Math.max(0, Number(input.deliveryFeeRp ?? order.deliveryFeeRp) || 0);
@@ -4764,6 +5539,7 @@ export class ProductionQueueEngine {
       };
       this.saveOrder(updatedOrder);
 
+      this.recordOutboxEvent('ORDER_UPDATED', order.id, `order_upd:${order.id}:${now}`, `Update order ${order.orderNumber} total Rp${totalBillRp}`, now);
       this.insertAuditLog(
         actor,
         'UPDATE_ORDER_DETAILS',
@@ -5160,259 +5936,18 @@ export class ProductionQueueEngine {
     });
   }
 
-  loadDemoWorkshopData(actorId: string | undefined, forceOverwrite = false): ServerStateSnapshot {
-    const actor = this.requireManager(actorId);
-    const existingOrderCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
-    if (existingOrderCount > 0) {
-      if (actor.role !== 'OWNER' || !forceOverwrite) {
-        throw new QueueEngineError(
-          409,
-          'EXISTING_DATABASE_PROTECTED',
-          `Database sudah memiliki ${existingOrderCount} order aktif. Pembuatan data simulasi diblokir agar data produksi Anda tidak terhapus.`
-        );
-      }
-    }
-    this.createSafetyBackup('pre_demo_load');
-    this.runTx(() => {
-      this.db.exec(`
-        DELETE FROM qc_inspections;
-        DELETE FROM technician_earnings;
-        DELETE FROM production_stage_history;
-        DELETE FROM production_queue_overrides;
-        DELETE FROM notifications;
-        DELETE FROM work_assignments;
-        DELETE FROM shoes;
-        DELETE FROM orders;
-        DELETE FROM idempotency_keys;
-      `);
-      const now = Date.now();
-      const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
-      this.setKv('settings', { ...settings, orderSequence: 0, updatedAt: now }, now);
-      this.setKv('workPhotos', [], now);
-      this.setKv('orderPhotos', [], now);
-    });
-
-    const now = Date.now();
-    const hour = 3_600_000;
-    const day = 86_400_000;
-
-    // 1. Order pertama (ORD-0001): 2 pasang Reglue + Deep Clean (masuk lebih awal -> Antrean #1)
-    const o1 = this.createOrderWithShoes(actor.id, {
-      customerName: 'Raka Pratama',
-      customerPhone: '081234509876',
-      notes: 'Sepatu lari & sneaker harian, sol depan renggang',
-      deadlineHours: 36,
-      createdAtOverride: now - 5 * hour,
-      shoes: [
-        {
-          brand: 'Adidas',
-          model: 'Samba OG',
-          color: 'Hitam/Gum',
-          material: 'Suede & Leather',
-          serviceCode: 'REGLUE',
-          initialConditionNotes: 'Outsole depan renggang perlu buffing & bonding',
-          serviceCatalogCode: 'REGLUE_TOTAL',
-          catalogDisplayName: 'Reglue Total',
-          financialCategory: 'REPAIR_STRUCTURAL',
-          posPriceRp: 125_000,
-          directMaterialCostRp: 26_000,
-          inventoryUsageQty: 0,
-        },
-        {
-          brand: 'Nike',
-          model: 'Pegasus 40',
-          color: 'Putih/Biru',
-          material: 'Mesh',
-          serviceCode: 'DEEP_CLEAN',
-          initialConditionNotes: 'Noda lumpur di toebox & midsole',
-          serviceCatalogCode: 'DEEP_CLEAN_WHITE_MESH',
-          catalogDisplayName: 'Deep Clean - White Mesh',
-          financialCategory: 'DEEP_CLEANING',
-          posPriceRp: 80_000,
-          directMaterialCostRp: 14_000,
-          inventoryUsageQty: 0,
-        },
-      ],
-      billing: {
-        expressFeeRp: 0,
-        deliveryFeeRp: 0,
-        discountRp: 0,
-        amountPaidRp: 205_000,
-        paymentMethod: 'QRIS',
-        orderSource: 'POS_COUNTER',
-      },
-    });
-
-    // 2. Order kedua (ORD-0002): 1 pasang Reglue masuk belakangan -> Antrean #2 (terkunci FIFO di Buffing sampai RS-001 claim/selesai)
-    this.createOrderWithShoes(actor.id, {
-      customerName: 'Nadia Kusuma',
-      customerPhone: '081998877665',
-      notes: 'Reglue minor sisi kanan & kiri',
-      deadlineHours: 48,
-      createdAtOverride: now - 3 * hour,
-      shoes: [
-        {
-          brand: 'Vans',
-          model: 'Old Skool',
-          color: 'Hitam/Putih',
-          material: 'Canvas & Suede',
-          serviceCode: 'REGLUE',
-          initialConditionNotes: 'Foxing tape samping terlepas',
-          serviceCatalogCode: 'REGLUE_VULCANIZED',
-          catalogDisplayName: 'Reglue Vulcanized',
-          financialCategory: 'REPAIR_STRUCTURAL',
-          posPriceRp: 110_000,
-          directMaterialCostRp: 22_000,
-          inventoryUsageQty: 0,
-        },
-      ],
-      billing: {
-        expressFeeRp: 0,
-        deliveryFeeRp: 20_000,
-        discountRp: 0,
-        amountPaidRp: 100_000,
-        paymentMethod: 'Transfer Bank',
-        orderSource: 'WHATSAPP',
-      },
-    });
-
-    // 3. Order ketiga (ORD-0003): Swap Sole Vibram & Unyellowing untuk menunjukkan workflow paralel independen
-    const o3 = this.createOrderWithShoes(actor.id, {
-      customerName: 'Bagas Wijaya',
-      customerPhone: '085611223344',
-      notes: 'Swap sole Vibram + unyellowing midsole Jordan',
-      deadlineHours: 60,
-      createdAtOverride: now - 2 * hour,
-      shoes: [
-        {
-          brand: 'Salomon',
-          model: 'XT-6',
-          color: 'Olive',
-          material: 'Synthetics',
-          serviceCode: 'SWAP_SOLE',
-          initialConditionNotes: 'Ganti tapak Vibram full',
-          serviceCatalogCode: 'CUSTOM_SOLE_VIBRAM',
-          catalogDisplayName: 'Custom Sole - Vibram',
-          financialCategory: 'REPAIR_STRUCTURAL',
-          posPriceRp: 450_000,
-          directMaterialCostRp: 210_000,
-          inventoryUsageQty: 1,
-        },
-        {
-          brand: 'Jordan',
-          model: '1 Low',
-          color: 'Putih/Merah',
-          material: 'Leather',
-          serviceCode: 'UNYELLOWING',
-          initialConditionNotes: 'Midsole menguning perlu UV box',
-          serviceCatalogCode: 'UNYELLOWING',
-          catalogDisplayName: 'Unyellowing',
-          financialCategory: 'RESTORATION_RECOLORING',
-          posPriceRp: 90_000,
-          directMaterialCostRp: 22_000,
-          inventoryUsageQty: 0,
-        },
-      ],
-      billing: {
-        expressFeeRp: 35_000,
-        deliveryFeeRp: 0,
-        discountRp: 25_000,
-        amountPaidRp: 300_000,
-        paymentMethod: 'QRIS',
-        orderSource: 'POS_COUNTER',
-      },
-    });
-
-    // Simulasikan progres nyata untuk ORD-0001 Deep Clean (Nike Pegasus) selesai 2 tahap awal agar terlihat variasi status
-    const snap1 = this.getFullSnapshot();
-    const deepCleanFirstStage = snap1.assignments.find(
-      (a) => a.orderId === o1.order.id && a.serviceCode === 'DEEP_CLEAN' && a.stageCode === 'INSPECTION'
+  loadDemoWorkshopData(actorId: string | undefined, _forceOverwrite = false): ServerStateSnapshot {
+    this.requireManager(actorId);
+    throw new QueueEngineError(
+      409,
+      'EXISTING_DATABASE_PROTECTED',
+      'Fitur simulasi data dummy telah dihapus secara permanen dari sistem produksi.'
     );
-    if (deepCleanFirstStage) {
-      const placeholderImg =
-        'data:image/svg+xml;utf8,' +
-        encodeURIComponent(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240"><rect width="100%" height="100%" fill="#101C28"/><text x="50%" y="50%" fill="#E5B339" font-family="sans-serif" font-size="16" text-anchor="middle">ReShoes SOP Photo</text></svg>'
-        );
-      this.claimStageTask({ actorId: 'acc_tek_02', assignmentId: deepCleanFirstStage.id, technicianId: 'tech_02' });
-      this.startStageTask({ actorId: 'acc_tek_02', assignmentId: deepCleanFirstStage.id });
-      this.uploadWorkPhoto({
-        actorId: 'acc_tek_02',
-        assignmentId: deepCleanFirstStage.id,
-        photoType: 'BEFORE',
-        imageDataUrl: placeholderImg,
-        fileSizeBytes: 512,
-        caption: 'Kondisi awal sebelum cleaning',
-      });
-      this.completeStageTask({
-        actorId: 'acc_tek_02',
-        assignmentId: deepCleanFirstStage.id,
-        workNotes: 'Material mesh aman, noda lumpur siap masuk dry cleaning.',
-      });
-    }
-
-    // Klaim tahap 1 Swap Sole (Inspection) oleh Andi agar terlihat status IN_PROGRESS pada dashboard
-    const swapInspection = snap1.assignments.find(
-      (a) => a.orderId === o3.order.id && a.serviceCode === 'SWAP_SOLE' && a.stageCode === 'INSPECTION'
-    );
-    if (swapInspection) {
-      this.claimStageTask({ actorId: 'acc_tek_01', assignmentId: swapInspection.id, technicianId: 'tech_01' });
-      this.startStageTask({ actorId: 'acc_tek_01', assignmentId: swapInspection.id });
-    }
-
-    // Seed 2 OPEX contoh jika belum ada
-    const currentOpex = this.getKv<OperatingExpense[]>('operatingExpenses', []);
-    if (currentOpex.length === 0) {
-      this.setKv(
-        'operatingExpenses',
-        [
-          {
-            id: 'opex_d1',
-            expenseDateMillis: now - 3 * day,
-            categoryCode: 'RENT_UTILITIES',
-            categoryName: 'Sewa & Utilitas',
-            title: 'Listrik & Air Workshop',
-            description: 'Tagihan utilitas bulanan workshop utama',
-            amountRp: 120_000,
-            paymentMethod: 'Transfer Bank',
-            vendorName: 'PLN & PDAM',
-            status: 'APPROVED',
-            createdById: 'acc_owner',
-            createdByName: 'Owner ReShoes',
-            approvedById: 'acc_owner',
-            createdAt: now - 3 * day,
-            updatedAt: now - 3 * day,
-          },
-          {
-            id: 'opex_d2',
-            expenseDateMillis: now - day,
-            categoryCode: 'PACKAGING_CONSUMABLES',
-            categoryName: 'Packaging & Perlengkapan',
-            title: 'Paper Bag & Silica Gel',
-            description: 'Restock packaging serah terima order',
-            amountRp: 45_000,
-            paymentMethod: 'QRIS',
-            vendorName: 'Toko Kemasan Jaya',
-            status: 'APPROVED',
-            createdById: 'acc_owner',
-            createdByName: 'Owner ReShoes',
-            approvedById: 'acc_owner',
-            createdAt: now - day,
-            updatedAt: now - day,
-          },
-        ],
-        now
-      );
-    }
-
-    this.needsCloudRestore = false;
-    this.insertAuditLog(actor, 'LOAD_DEMO_DATA', 'System', 'demo', `${APP_ROLE_LABELS[actor.role]} memuat skenario antrean FIFO workshop`);
-    return this.getFullSnapshot();
   }
 
   loadFullMonthSimulationData(
     actorId: string | undefined,
-    opts?: { forceOverwrite?: boolean; days?: number }
+    _options?: boolean | { days?: number; forceOverwrite?: boolean }
   ): {
     snapshot: ServerStateSnapshot;
     summary: {
@@ -5425,1061 +5960,12 @@ export class ProductionQueueEngine {
       opexCount: number;
     };
   } {
-    const actor = this.requireManager(actorId);
-    const forceOverwrite = Boolean(opts?.forceOverwrite);
-    const daysSpan = Math.min(60, Math.max(7, Math.round(opts?.days ?? 30)));
-    const existingOrderCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
-    if (existingOrderCount > 0) {
-      if (actor.role !== 'OWNER' || !forceOverwrite) {
-        throw new QueueEngineError(
-          409,
-          'EXISTING_DATABASE_PROTECTED',
-          `Database sudah memiliki ${existingOrderCount} order aktif. Simulasi 1 bulan penuh diblokir agar data produksi Anda tidak terhapus.`
-        );
-      }
-    }
-
-    this.createSafetyBackup('pre_month_simulation');
-    const baseNow = Date.now();
-    const hour = 3_600_000;
-    const day = 86_400_000;
-    const dummyImg =
-      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-
-    // Reset only operational tables & operational KV (preserve accounts, member_pins, master templates/technicians/settings)
-    this.runTx(() => {
-      this.db.exec(`
-        DELETE FROM qc_inspections;
-        DELETE FROM technician_earnings;
-        DELETE FROM production_stage_history;
-        DELETE FROM production_queue_overrides;
-        DELETE FROM notifications;
-        DELETE FROM production_audit_logs;
-        DELETE FROM work_assignments;
-        DELETE FROM shoes;
-        DELETE FROM orders;
-        DELETE FROM idempotency_keys;
-      `);
-      const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(baseNow));
-      this.setKv('settings', { ...settings, orderSequence: 0, queueSequenceCounter: 0, updatedAt: baseNow }, baseNow);
-      this.setKv('inventoryMovements', [], baseNow);
-      this.setKv('pairInventoryUsage', [], baseNow);
-      this.setKv('paymentTransactions', [], baseNow);
-      this.setKv('holdRequests', [], baseNow);
-      this.setKv('reworkRecords', [], baseNow);
-      this.setKv('workPhotos', [], baseNow);
-      this.setKv('orderPhotos', [], baseNow);
-      this.setKv('payrolls', [], baseNow);
-      this.setKv('payrollPayments', [], baseNow);
-      this.setKv('adjustments', [], baseNow);
-      this.setKv('operatingExpenses', [], baseNow);
-      this.setKv('otherFinancialEntries', [], baseNow);
-      this.setKv('customers', [], baseNow);
-
-      const existingPartners = this.getKv<Partner[]>('partners', []);
-      if (existingPartners.length === 0) {
-        this.setKv(
-          'partners',
-          [
-            {
-              id: 'prt_sim_01',
-              partnerCode: 'MTR-001',
-              partnerName: 'SneakerHub Banjarbaru',
-              contactPerson: 'Fajar Hidayat',
-              phone: '081255001122',
-              address: 'Jl. A. Yani KM 34, Banjarbaru',
-              partnerType: 'RESELLER',
-              paymentTerms: 'Termin 14 Hari',
-              status: 'ACTIVE',
-              notes: 'Mitra reseller rutin mingguan',
-              pricingRules: [],
-              createdAt: baseNow - daysSpan * day,
-              updatedAt: baseNow - daysSpan * day,
-            },
-            {
-              id: 'prt_sim_02',
-              partnerCode: 'MTR-002',
-              partnerName: 'Outlet Sepatu Martapura',
-              contactPerson: 'Sari Wulandari',
-              phone: '081344556677',
-              address: 'Jl. Sekumpul Raya No. 18, Martapura',
-              partnerType: 'LAUNDRY_PARTNER',
-              paymentTerms: 'DP 50% + Pelunasan Ambil',
-              status: 'ACTIVE',
-              notes: 'Fokus deep clean & repaint',
-              pricingRules: [],
-              createdAt: baseNow - daysSpan * day,
-              updatedAt: baseNow - daysSpan * day,
-            },
-            {
-              id: 'prt_sim_03',
-              partnerCode: 'MTR-003',
-              partnerName: 'Komunitas Lari Kalsel',
-              contactPerson: 'Hendro Susilo',
-              phone: '085266778899',
-              address: 'Lapangan Murjani, Banjarbaru',
-              partnerType: 'COMMUNITY',
-              paymentTerms: 'Cash / QRIS Kolektif',
-              status: 'ACTIVE',
-              notes: 'Order sepatu lari pasca event',
-              pricingRules: [],
-              createdAt: baseNow - daysSpan * day,
-              updatedAt: baseNow - daysSpan * day,
-            },
-          ] satisfies Partner[],
-          baseNow
-        );
-      }
-    });
-
-    const retailCustomers = [
-      { name: 'Raka Pratama', phone: '081234509876' },
-      { name: 'Nadia Kusuma', phone: '081998877665' },
-      { name: 'Bagas Wijaya', phone: '085611223344' },
-      { name: 'Dewi Anggraini', phone: '081277889900' },
-      { name: 'Arif Rahman', phone: '085712345678' },
-      { name: 'Sinta Permata', phone: '082198765432' },
-      { name: 'Yoga Mahendra', phone: '081355667788' },
-      { name: 'Lestari Putri', phone: '085233445566' },
-      { name: 'Ilham Akbar', phone: '081290123456' },
-      { name: 'Maya Sari', phone: '087811223344' },
-      { name: 'Reza Pahlevi', phone: '081144556677' },
-      { name: 'Farhan Nugroho', phone: '082211009988' },
-    ];
-
-    const shoeTemplates: Array<() => NewShoeInput> = [
-      () => ({
-        brand: 'Nike',
-        model: 'Pegasus 40',
-        color: 'Putih/Biru',
-        material: 'Mesh',
-        serviceCode: 'DEEP_CLEAN',
-        initialConditionNotes: 'Noda lumpur di toebox & midsole',
-        serviceCatalogCode: 'DEEP_CLEAN_WHITE_MESH',
-        catalogDisplayName: 'Deep Clean - White Mesh',
-        financialCategory: 'DEEP_CLEANING',
-        posPriceRp: 80_000,
-        directMaterialCostRp: 14_000,
-        inventoryUsageQty: 0,
-      }),
-      () => ({
-        brand: 'Adidas',
-        model: 'Samba OG',
-        color: 'Hitam/Gum',
-        material: 'Suede & Leather',
-        serviceCode: 'REGLUE',
-        initialConditionNotes: 'Outsole depan renggang perlu buffing & bonding',
-        serviceCatalogCode: 'REGLUE_TOTAL',
-        catalogDisplayName: 'Reglue Total',
-        financialCategory: 'REPAIR_STRUCTURAL',
-        posPriceRp: 125_000,
-        directMaterialCostRp: 26_000,
-        inventoryUsageQty: 0,
-      }),
-      () => ({
-        brand: 'Vans',
-        model: 'Old Skool',
-        color: 'Hitam/Putih',
-        material: 'Canvas & Suede',
-        serviceCode: 'REPAINT',
-        initialConditionNotes: 'Warna canvas memudar perlu repaint ulang',
-        serviceCatalogCode: 'REPAINT_CANVAS',
-        catalogDisplayName: 'Repaint Canvas / Suede',
-        financialCategory: 'RESTORATION_RECOLORING',
-        posPriceRp: 150_000,
-        directMaterialCostRp: 32_000,
-        inventoryUsageQty: 0,
-      }),
-      () => ({
-        brand: 'Jordan',
-        model: '1 Low',
-        color: 'Putih/Merah',
-        material: 'Leather',
-        serviceCode: 'UNYELLOWING',
-        initialConditionNotes: 'Midsole menguning oksidasi',
-        serviceCatalogCode: 'UNYELLOWING',
-        catalogDisplayName: 'Unyellowing',
-        financialCategory: 'RESTORATION_RECOLORING',
-        posPriceRp: 90_000,
-        directMaterialCostRp: 22_000,
-        inventoryUsageQty: 0,
-      }),
-      () => ({
-        brand: 'Salomon',
-        model: 'XT-6',
-        color: 'Olive',
-        material: 'Synthetics',
-        serviceCode: 'SWAP_SOLE',
-        initialConditionNotes: 'Ganti tapak Vibram full',
-        serviceCatalogCode: 'CUSTOM_SOLE_VIBRAM',
-        catalogDisplayName: 'Custom Sole - Vibram',
-        financialCategory: 'REPAIR_STRUCTURAL',
-        posPriceRp: 450_000,
-        directMaterialCostRp: 210_000,
-        inventoryUsageQty: 1,
-      }),
-      () => ({
-        brand: 'New Balance',
-        model: '550',
-        color: 'Putih/Hijau',
-        material: 'Leather',
-        serviceCode: 'DEEP_CLEAN',
-        initialConditionNotes: 'Paket Deep Clean + Unyellowing midsole',
-        serviceCatalogCode: 'DEEP_CLEAN_STANDARD',
-        catalogDisplayName: 'Deep Clean + Unyellowing',
-        financialCategory: 'DEEP_CLEANING',
-        posPriceRp: 155_000,
-        directMaterialCostRp: 34_000,
-        inventoryUsageQty: 0,
-        services: [
-          {
-            serviceCatalogCode: 'DEEP_CLEAN_STANDARD',
-            catalogDisplayName: 'Deep Clean Standard',
-            serviceCode: 'DEEP_CLEAN',
-            financialCategory: 'DEEP_CLEANING',
-            posPriceRp: 70_000,
-            directMaterialCostRp: 12_000,
-            inventoryUsageQty: 0,
-          },
-          {
-            serviceCatalogCode: 'UNYELLOWING',
-            catalogDisplayName: 'Unyellowing Midsole',
-            serviceCode: 'UNYELLOWING',
-            financialCategory: 'RESTORATION_RECOLORING',
-            posPriceRp: 85_000,
-            directMaterialCostRp: 22_000,
-            inventoryUsageQty: 0,
-          },
-        ],
-      }),
-    ];
-
-    const partnerSeeds = this.getKv<Partner[]>('partners', []);
-    const techAccountMap: Record<ServiceCode, { accountId: string; techId: string }> = {
-      REGLUE: { accountId: 'acc_tek_01', techId: 'tech_01' },
-      SWAP_SOLE: { accountId: 'acc_tek_01', techId: 'tech_01' },
-      DEEP_CLEAN: { accountId: 'acc_tek_02', techId: 'tech_02' },
-      REPAINT: { accountId: 'acc_tek_03', techId: 'tech_03' },
-      UNYELLOWING: { accountId: 'acc_tek_04', techId: 'tech_04' },
-    };
-
-    const paymentMethods = ['QRIS', 'Transfer Bank', 'Tunai'] as const;
-    const sources = ['POS_COUNTER', 'WHATSAPP', 'RESELLER'] as const;
-
-    const getAssignmentsForShoe = (shoeId: string): WorkAssignment[] =>
-      (
-        this.db
-          .prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ? ORDER BY stage_order ASC')
-          .all(shoeId) as Array<{ data_json: string }>
-      ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
-
-    const orderDateOverrideMap = new Map<string, number>();
-    const shoeCompletionTimeMap = new Map<string, number>();
-    const assignmentTimeMap = new Map<string, { claimed: number; started: number; completed: number; approved: number }>();
-
-    const completeAssignmentFast = (asg: WorkAssignment, doneAtMillis: number, rejectOnce = false) => {
-      const handler = techAccountMap[asg.serviceCode] ?? { accountId: 'acc_tek_01', techId: 'tech_01' };
-      this.claimStageTask({ actorId: handler.accountId, assignmentId: asg.id, technicianId: handler.techId });
-      this.startStageTask({ actorId: handler.accountId, assignmentId: asg.id });
-      if (asg.requirePhotoBefore) {
-        this.uploadWorkPhoto({
-          actorId: handler.accountId,
-          assignmentId: asg.id,
-          photoType: 'BEFORE',
-          imageDataUrl: dummyImg,
-          fileSizeBytes: 128,
-        });
-      }
-      if (asg.requirePhotoProcess) {
-        this.uploadWorkPhoto({
-          actorId: handler.accountId,
-          assignmentId: asg.id,
-          photoType: 'PROCESS',
-          imageDataUrl: dummyImg,
-          fileSizeBytes: 128,
-        });
-      }
-      if (asg.requirePhotoAfter) {
-        this.uploadWorkPhoto({
-          actorId: handler.accountId,
-          assignmentId: asg.id,
-          photoType: 'AFTER',
-          imageDataUrl: dummyImg,
-          fileSizeBytes: 128,
-        });
-      }
-      this.completeStageTask({
-        actorId: handler.accountId,
-        assignmentId: asg.id,
-        workNotes: `Pengerjaan ${asg.stageName} selesai sesuai SOP.`,
-      });
-      if (rejectOnce) {
-        this.qcDecision({
-          actorId: actor.id,
-          assignmentId: asg.id,
-          approved: false,
-          rejectionReason: 'Detail lem/finishing sisi samping perlu dirapikan ulang',
-          defectCategory: 'WORKMANSHIP',
-          additionalMaterialCostRp: 5_000,
-          additionalLaborCostRp: 5_000,
-        });
-        this.startStageTask({ actorId: handler.accountId, assignmentId: asg.id });
-        this.completeStageTask({
-          actorId: handler.accountId,
-          assignmentId: asg.id,
-          workNotes: `Perbaikan rework ${asg.stageName} tuntas & rapi.`,
-        });
-      }
-      if (asg.requireQc) {
-        this.qcDecision({
-          actorId: actor.id,
-          assignmentId: asg.id,
-          approved: true,
-          notes: `QC ${asg.stageName} lolos standar ReShoes`,
-        });
-      }
-      assignmentTimeMap.set(asg.id, {
-        claimed: doneAtMillis - 45 * 60_000,
-        started: doneAtMillis - 40 * 60_000,
-        completed: doneAtMillis - 10 * 60_000,
-        approved: doneAtMillis,
-      });
-    };
-
-    const holdTargetShoeIds: string[] = [];
-    const settlementPlan: Array<{ orderId: string; remainingRp: number; method: string; paidAtMillis: number }> = [];
-    const historicalShoeJobs: Array<{
-      orderId: string;
-      shoe: Shoe;
-      completionTime: number;
-      rejectFirstStage: boolean;
-    }> = [];
-
-    const flushHistoricalCompletions = () => {
-      if (historicalShoeJobs.length === 0) return;
-      this.runTx(() => {
-        const technicians = this.getKv<Technician[]>('technicians', []);
-        const reworkList = this.getKv<ReworkRecord[]>('reworkRecords', []);
-        const insertQcStmt = this.db.prepare(
-          'INSERT INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)'
-        );
-        const insertEarnStmt = this.db.prepare(
-          'INSERT OR IGNORE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
-        );
-
-        const completedOrderIds = new Set<string>();
-        historicalShoeJobs.forEach(({ orderId, shoe, completionTime, rejectFirstStage }) => {
-          completedOrderIds.add(orderId);
-          const stages = getAssignmentsForShoe(shoe.id);
-          stages.forEach((asg, stIdx) => {
-            const stageDoneTime = completionTime - (stages.length - 1 - stIdx) * 3 * hour;
-            const handler = techAccountMap[asg.serviceCode] ?? { accountId: 'acc_tek_01', techId: 'tech_01' };
-            const techObj = technicians.find((t) => t.id === handler.techId);
-            const techName = techObj?.name ?? 'Teknisi';
-            const wageInfo = this.computeTaskWage(asg, techObj);
-            const rejectOnce = rejectFirstStage && stIdx === 0;
-
-            if (rejectOnce) {
-              const rejAt = stageDoneTime - 2 * hour;
-              const rejQc: QcInspection = {
-                id: generateId('qc'),
-                assignmentId: asg.id,
-                shoeId: asg.shoeId,
-                shoeCode: asg.shoeCode,
-                serviceName: asg.serviceName,
-                stageName: asg.stageName,
-                technicianId: handler.techId,
-                technicianName: techName,
-                inspectorId: actor.id,
-                inspectorName: actor.displayName,
-                result: 'REJECTED',
-                notes: null,
-                rejectionReason: 'Detail lem/finishing sisi samping perlu dirapikan ulang',
-                createdAt: rejAt,
-              };
-              insertQcStmt.run(rejQc.id, rejQc.assignmentId, rejQc.shoeId, rejQc.createdAt, JSON.stringify(rejQc));
-              reworkList.unshift({
-                id: generateId('rwk'),
-                shoeId: shoe.id,
-                shoeCode: shoe.shoeCode,
-                orderId: shoe.orderId,
-                originalServiceName: asg.serviceName,
-                originalTechnicianId: handler.techId,
-                originalTechnicianName: techName,
-                reworkReason: 'Detail lem/finishing sisi samping perlu dirapikan ulang',
-                defectCategory: 'WORKMANSHIP',
-                responsibleTechnicianId: handler.techId,
-                responsibleTechnicianName: techName,
-                additionalMaterialCostRp: 5_000,
-                additionalLaborCostRp: 5_000,
-                reworkDateMillis: rejAt,
-                inspectorId: actor.id,
-                inspectorName: actor.displayName,
-                createdAt: rejAt,
-              });
-            }
-
-            const qcRecord: QcInspection = {
-              id: generateId('qc'),
-              assignmentId: asg.id,
-              shoeId: asg.shoeId,
-              shoeCode: asg.shoeCode,
-              serviceName: asg.serviceName,
-              stageName: asg.stageName,
-              technicianId: handler.techId,
-              technicianName: techName,
-              inspectorId: actor.id,
-              inspectorName: asg.requireQc ? actor.displayName : 'Auto QC SOP',
-              result: 'APPROVED',
-              notes: asg.requireQc ? `QC ${asg.stageName} lolos standar ReShoes` : 'Auto-approved (tahap non-QC)',
-              rejectionReason: null,
-              createdAt: stageDoneTime,
-            };
-            insertQcStmt.run(qcRecord.id, qcRecord.assignmentId, qcRecord.shoeId, qcRecord.createdAt, JSON.stringify(qcRecord));
-
-            const pm = currentPeriodMonth(stageDoneTime);
-            const earningRecord: TechnicianEarning = {
-              id: generateId('earn'),
-              technicianId: handler.techId,
-              technicianName: techName,
-              technicianLevel: wageInfo.level,
-              wageMethod: wageInfo.method,
-              wageRateSnapshotRp: wageInfo.rateSnapshotRp,
-              approvalStatus: 'APPROVED',
-              assignmentId: asg.id,
-              shoeId: asg.shoeId,
-              shoeCode: asg.shoeCode,
-              serviceName: asg.serviceName,
-              stageName: asg.stageName,
-              amountRp: wageInfo.amountRp,
-              periodMonth: pm,
-              payrollId: null,
-              paidStatus: 'UNPAID',
-              earnedAtMillis: stageDoneTime,
-              createdAt: stageDoneTime,
-            };
-            insertEarnStmt.run(
-              earningRecord.id,
-              earningRecord.assignmentId,
-              earningRecord.technicianId,
-              earningRecord.periodMonth,
-              earningRecord.createdAt,
-              JSON.stringify(earningRecord)
-            );
-
-            const claimedAt = stageDoneTime - 45 * 60_000;
-            const startedAt = stageDoneTime - 40 * 60_000;
-            const completedAt = stageDoneTime - 10 * 60_000;
-            this.saveAssignment({
-              ...asg,
-              status: 'APPROVED',
-              technicianId: handler.techId,
-              technicianName: techName,
-              assignedToAccountId: handler.accountId,
-              wageSnapshotRp: wageInfo.amountRp,
-              workNotes: `Pengerjaan ${asg.stageName} selesai sesuai SOP.`,
-              reworkCount: rejectOnce ? 1 : 0,
-              claimedAtMillis: claimedAt,
-              startedAtMillis: startedAt,
-              completedAtMillis: completedAt,
-              approvedAtMillis: stageDoneTime,
-              updatedAt: stageDoneTime,
-            });
-            assignmentTimeMap.set(asg.id, {
-              claimed: claimedAt,
-              started: startedAt,
-              completed: completedAt,
-              approved: stageDoneTime,
-            });
-          });
-
-          this.saveShoe({
-            ...shoe,
-            status: 'COMPLETED',
-            queueStatus: 'COMPLETED',
-            currentStageIndex: stages.length,
-            totalStages: stages.length,
-            recognizedRevenueAtMillis: completionTime,
-            updatedAt: completionTime,
-          });
-        });
-
-        this.setKv('reworkRecords', reworkList, baseNow);
-
-        const allHistOrders = (this.db.prepare('SELECT data_json FROM orders').all() as Array<{ data_json: string }>).map(
-          (r) => JSON.parse(r.data_json) as Order
-        );
-        allHistOrders.forEach((o) => {
-          if (completedOrderIds.has(o.id)) {
-            const cAt = orderDateOverrideMap.get(o.id) ?? o.createdAt;
-            this.saveOrder({
-              ...o,
-              status: 'COMPLETED',
-              recognizedAtMillis: cAt + 26 * hour,
-              updatedAt: cAt + 26 * hour,
-            });
-          }
-        });
-      });
-      this.recomputeAllStageQueues();
-    };
-
-    // Phase 1: Historical days (daysSpan - 1 down to 4) -> completed orders
-    let orderIdx = 0;
-    let flushedHistorical = false;
-    for (let dayOffset = daysSpan - 1; dayOffset >= 0; dayOffset -= 1) {
-      if (dayOffset <= 3 && !flushedHistorical) {
-        flushHistoricalCompletions();
-        flushedHistorical = true;
-      }
-      const dayTs = baseNow - dayOffset * day;
-      const dayOfWeek = new Date(dayTs).getDay();
-      // 1 order on slower weekdays, 2 orders on busy days / weekends / final days
-      const ordersToday = dayOffset <= 2 ? 2 : dayOfWeek === 5 || dayOfWeek === 6 || dayOffset % 3 === 0 ? 2 : 1;
-
-      for (let slot = 0; slot < ordersToday; slot += 1) {
-        orderIdx += 1;
-        const createdMillis = dayTs - (slot === 0 ? 5 * hour : 2 * hour);
-        const isPartnerOrder = orderIdx % 5 === 0 && partnerSeeds.length > 0;
-        const partner = isPartnerOrder ? partnerSeeds[(orderIdx / 5) % partnerSeeds.length] : undefined;
-        const customer = retailCustomers[orderIdx % retailCustomers.length];
-
-        const pairsCount = dayOffset <= 3 ? 1 : orderIdx % 4 === 0 ? 2 : 1;
-        const shoes: NewShoeInput[] = [];
-        if (dayOffset === 3 && slot === 0) {
-          shoes.push(shoeTemplates[1]()); // REGLUE (stage 1 BONDING has requireQc: true -> PENDING_QC showcase)
-        } else if (dayOffset === 3 && slot === 1) {
-          shoes.push(shoeTemplates[2]()); // REPAINT (stage 0 PREPARATION has requireQc: true -> REWORK showcase)
-        } else if (dayOffset === 2 && slot === 0) {
-          shoes.push(shoeTemplates[4]()); // SWAP_SOLE (HOLD showcase)
-        } else if (dayOffset === 2 && slot === 1) {
-          shoes.push(shoeTemplates[3]()); // UNYELLOWING (IN_PROGRESS showcase)
-        } else {
-          for (let p = 0; p < pairsCount; p += 1) {
-            const tplFn = shoeTemplates[(orderIdx + p) % shoeTemplates.length];
-            shoes.push(tplFn());
-          }
-        }
-
-        const subtotal = shoes.reduce(
-          (s, sh) => s + (sh.services ? sh.services.reduce((a, l) => a + l.posPriceRp, 0) : sh.posPriceRp),
-          0
-        );
-        const expressFeeRp = orderIdx % 7 === 0 ? 35_000 : 0;
-        const deliveryFeeRp = orderIdx % 6 === 0 ? 15_000 : 0;
-        const discountRp = isPartnerOrder ? Math.round(subtotal * 0.1) : orderIdx % 9 === 0 ? 15_000 : 0;
-        const totalBill = Math.max(0, subtotal + expressFeeRp + deliveryFeeRp - discountRp);
-        const method = paymentMethods[orderIdx % paymentMethods.length];
-
-        // Leave ~3 unpaid/DP completed orders for realistic AR aging, rest DP 50% or 100% paid
-        const leaveReceivable = (dayOffset === 24 || dayOffset === 14 || dayOffset === 5) && slot === 0;
-        const initialPaid = leaveReceivable
-          ? Math.round(totalBill * 0.5)
-          : dayOffset >= 4
-            ? Math.round(totalBill * 0.5)
-            : orderIdx % 2 === 0
-              ? totalBill
-              : Math.round(totalBill * 0.5);
-
-        const deadlineDays = expressFeeRp > 0 ? 1 : isPartnerOrder ? 4 : 3;
-        const created = this.createOrderWithShoes(actor.id, {
-          customerName: partner ? partner.partnerName : customer.name,
-          customerPhone: partner ? partner.phone : customer.phone,
-          notes: partner
-            ? `Batch Mitra ${partner.partnerName} (${pairsCount} pasang)`
-            : `Order simulasi harian ke-${orderIdx}`,
-          deadlineDays,
-          createdAtOverride: createdMillis,
-          shoes,
-          billing: {
-            entityType: partner ? 'PARTNER' : 'CUSTOMER',
-            partnerId: partner?.id ?? null,
-            expressFeeRp,
-            deliveryFeeRp,
-            discountRp,
-            amountPaidRp: initialPaid,
-            paymentMethod: method,
-            orderSource: partner ? 'B2B' : sources[orderIdx % sources.length],
-          },
-        });
-        orderDateOverrideMap.set(created.order.id, createdMillis);
-
-        const orderShoes = created.snapshot.shoes
-          .filter((s) => s.orderId === created.order.id)
-          .sort((a, b) => (a.globalQueueSeq ?? 0) - (b.globalQueueSeq ?? 0));
-
-        if (dayOffset >= 4) {
-          const completionTime = Math.min(baseNow - 2 * hour, createdMillis + 28 * hour);
-          orderShoes.forEach((sh, shIdx) => {
-            const shCompletion = completionTime + shIdx * 2 * hour;
-            shoeCompletionTimeMap.set(sh.id, shCompletion);
-            historicalShoeJobs.push({
-              orderId: created.order.id,
-              shoe: sh,
-              completionTime: shCompletion,
-              rejectFirstStage: (orderIdx === 12 || orderIdx === 21) && shIdx === 0,
-            });
-          });
-          if (!leaveReceivable && totalBill > initialPaid) {
-            settlementPlan.push({
-              orderId: created.order.id,
-              remainingRp: totalBill - initialPaid,
-              method,
-              paidAtMillis: completionTime + hour,
-            });
-          }
-        } else if (dayOffset === 2 || dayOffset === 3) {
-          // In-progress, PENDING_QC, REWORK, HOLD showcase
-          orderShoes.forEach((sh, shIdx) => {
-            const stages = getAssignmentsForShoe(sh.id);
-            const firstStage = stages[0];
-            if (!firstStage) return;
-            const handler = techAccountMap[firstStage.serviceCode] ?? { accountId: 'acc_tek_01', techId: 'tech_01' };
-            if (dayOffset === 3 && slot === 0 && shIdx === 0) {
-              // Complete stage 0 + leave stage 1 PENDING_QC
-              completeAssignmentFast(firstStage, createdMillis + 6 * hour, false);
-              const refreshed = getAssignmentsForShoe(sh.id).find((a) => a.stageOrder === 1);
-              if (refreshed) {
-                this.claimStageTask({ actorId: handler.accountId, assignmentId: refreshed.id, technicianId: handler.techId });
-                this.startStageTask({ actorId: handler.accountId, assignmentId: refreshed.id });
-                if (refreshed.requirePhotoBefore) {
-                  this.uploadWorkPhoto({
-                    actorId: handler.accountId,
-                    assignmentId: refreshed.id,
-                    photoType: 'BEFORE',
-                    imageDataUrl: dummyImg,
-                    fileSizeBytes: 128,
-                  });
-                }
-                if (refreshed.requirePhotoProcess) {
-                  this.uploadWorkPhoto({
-                    actorId: handler.accountId,
-                    assignmentId: refreshed.id,
-                    photoType: 'PROCESS',
-                    imageDataUrl: dummyImg,
-                    fileSizeBytes: 128,
-                  });
-                }
-                if (refreshed.requirePhotoAfter) {
-                  this.uploadWorkPhoto({
-                    actorId: handler.accountId,
-                    assignmentId: refreshed.id,
-                    photoType: 'AFTER',
-                    imageDataUrl: dummyImg,
-                    fileSizeBytes: 128,
-                  });
-                }
-                this.completeStageTask({
-                  actorId: handler.accountId,
-                  assignmentId: refreshed.id,
-                  workNotes: 'Siap diperiksa QC Inspector.',
-                });
-              }
-            } else if (dayOffset === 3 && slot === 1 && shIdx === 0) {
-              // Active REWORK stage
-              this.claimStageTask({ actorId: handler.accountId, assignmentId: firstStage.id, technicianId: handler.techId });
-              this.startStageTask({ actorId: handler.accountId, assignmentId: firstStage.id });
-              if (firstStage.requirePhotoBefore) {
-                this.uploadWorkPhoto({
-                  actorId: handler.accountId,
-                  assignmentId: firstStage.id,
-                  photoType: 'BEFORE',
-                  imageDataUrl: dummyImg,
-                  fileSizeBytes: 128,
-                });
-              }
-              if (firstStage.requirePhotoProcess) {
-                this.uploadWorkPhoto({
-                  actorId: handler.accountId,
-                  assignmentId: firstStage.id,
-                  photoType: 'PROCESS',
-                  imageDataUrl: dummyImg,
-                  fileSizeBytes: 128,
-                });
-              }
-              if (firstStage.requirePhotoAfter) {
-                this.uploadWorkPhoto({
-                  actorId: handler.accountId,
-                  assignmentId: firstStage.id,
-                  photoType: 'AFTER',
-                  imageDataUrl: dummyImg,
-                  fileSizeBytes: 128,
-                });
-              }
-              this.completeStageTask({
-                actorId: handler.accountId,
-                assignmentId: firstStage.id,
-                workNotes: 'Percobaan pertama sebelum pengecekan QC.',
-              });
-              this.qcDecision({
-                actorId: actor.id,
-                assignmentId: firstStage.id,
-                approved: false,
-                rejectionReason: 'Midsole bagian tumit masih perlu pembersihan ulang',
-                defectCategory: 'WORKMANSHIP',
-              });
-            } else if (dayOffset === 2 && slot === 0 && shIdx === 0) {
-              // Put on HOLD
-              this.supervisorHoldRelease({
-                actorId: actor.id,
-                shoeId: sh.id,
-                queueStatus: 'HOLD',
-                reason: 'Menunggu konfirmasi customer penggantian insole',
-              });
-              holdTargetShoeIds.push(sh.id);
-            } else if (dayOffset === 2 && slot === 1 && shIdx === 0) {
-              // Actively IN_PROGRESS by technician + create 1 pending hold request on second pair if present
-              this.claimStageTask({ actorId: handler.accountId, assignmentId: firstStage.id, technicianId: handler.techId });
-              this.startStageTask({ actorId: handler.accountId, assignmentId: firstStage.id });
-            }
-          });
-        }
-        // dayOffset 1 & 0 remain READY/WAITING in active FIFO queue!
-      }
-    }
-
-    if (!flushedHistorical) {
-      flushHistoricalCompletions();
-    }
-
-    // Apply settlement payments for historical completed orders
-    settlementPlan.forEach((p) => {
-      this.recordPosPayment(actor.id, p.orderId, p.remainingRp, p.method, 'Pelunasan saat pengambilan sepatu');
-    });
-
-    // Backdate historical timestamps consistently so 30-day charts, AR aging & technician KPIs reflect the full month
-    this.runTx(() => {
-      const settlementTimeByOrder = new Map(settlementPlan.map((p) => [p.orderId, p.paidAtMillis]));
-      const allOrders = (this.db.prepare('SELECT data_json FROM orders').all() as Array<{ data_json: string }>).map(
-        (r) => JSON.parse(r.data_json) as Order
-      );
-      allOrders.forEach((o) => {
-        const createdAt = orderDateOverrideMap.get(o.id) ?? o.createdAt;
-        const settledAt = settlementTimeByOrder.get(o.id);
-        this.saveOrder({
-          ...o,
-          createdAt,
-          recognizedAtMillis: o.status === 'COMPLETED' ? (settledAt ?? createdAt + 26 * hour) : o.recognizedAtMillis,
-          updatedAt: o.status === 'COMPLETED' ? (settledAt ?? createdAt + 26 * hour) : o.updatedAt,
-        });
-      });
-
-      const allShoes = this.getAllShoes();
-      allShoes.forEach((sh) => {
-        const doneAt = shoeCompletionTimeMap.get(sh.id);
-        if (doneAt) {
-          this.saveShoe({
-            ...sh,
-            recognizedRevenueAtMillis: doneAt,
-            updatedAt: doneAt,
-          });
-        }
-      });
-
-      const asgToTime = new Map<string, number>();
-      this.getAllAssignments().forEach((asg) => {
-        const tm = assignmentTimeMap.get(asg.id);
-        if (tm) {
-          asgToTime.set(asg.id, tm.approved);
-          this.saveAssignment({
-            ...asg,
-            claimedAtMillis: tm.claimed,
-            startedAtMillis: tm.started,
-            completedAtMillis: tm.completed,
-            approvedAtMillis: tm.approved,
-            updatedAt: tm.approved,
-          });
-        }
-      });
-
-      const earningRows = this.db.prepare('SELECT id, data_json FROM technician_earnings').all() as Array<{
-        id: string;
-        data_json: string;
-      }>;
-      const updateEarningStmt = this.db.prepare(
-        'UPDATE technician_earnings SET period_month = ?, created_at = ?, data_json = ? WHERE id = ?'
-      );
-      earningRows.forEach((r) => {
-        const e = JSON.parse(r.data_json) as TechnicianEarning;
-        const t = asgToTime.get(e.assignmentId) ?? e.earnedAtMillis;
-        const pm = currentPeriodMonth(t);
-        updateEarningStmt.run(pm, t, JSON.stringify({ ...e, earnedAtMillis: t, createdAt: t, periodMonth: pm }), r.id);
-      });
-
-      const qcRows = this.db.prepare('SELECT id, data_json FROM qc_inspections').all() as Array<{
-        id: string;
-        data_json: string;
-      }>;
-      const updateQcStmt = this.db.prepare('UPDATE qc_inspections SET created_at = ?, data_json = ? WHERE id = ?');
-      qcRows.forEach((r) => {
-        const q = JSON.parse(r.data_json) as QcInspection;
-        const t = asgToTime.get(q.assignmentId) ?? q.createdAt;
-        updateQcStmt.run(t, JSON.stringify({ ...q, createdAt: t }), r.id);
-      });
-
-      const ptx = this.getKv<PaymentTransaction[]>('paymentTransactions', []).map((tx) => {
-        const orderCreated = orderDateOverrideMap.get(tx.orderId);
-        const settledAt = settlementTimeByOrder.get(tx.orderId);
-        const targetTs = tx.transactionType === 'PAYMENT' && settledAt ? settledAt : (orderCreated ?? tx.paymentDateMillis);
-        return {
-          ...tx,
-          paymentDateMillis: targetTs,
-          createdAt: targetTs,
-        };
-      });
-      this.setKv('paymentTransactions', ptx, baseNow);
-
-      // Seed 8 realistic OPEX records spread across the 30-day window
-      const opexSeed: OperatingExpense[] = [
-        {
-          id: 'opex_m1',
-          expenseDateMillis: baseNow - 28 * day,
-          categoryCode: 'RENT_UTILITIES',
-          categoryName: 'Sewa & Utilitas',
-          title: 'Sewa Tempat Workshop Bulanan',
-          description: 'Sewa ruko operasional ReShoes Banjarbaru',
-          amountRp: 2_250_000,
-          paymentMethod: 'Transfer Bank',
-          vendorName: 'Bpk. Ahmad (Pemilik Ruko)',
-          status: 'APPROVED',
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          approvedById: actor.id,
-          createdAt: baseNow - 28 * day,
-          updatedAt: baseNow - 28 * day,
-        },
-        {
-          id: 'opex_m2',
-          expenseDateMillis: baseNow - 24 * day,
-          categoryCode: 'RENT_UTILITIES',
-          categoryName: 'Sewa & Utilitas',
-          title: 'Listrik, Air & Internet Fiber',
-          description: 'Tagihan utilitas workshop & WiFi kasir',
-          amountRp: 485_000,
-          paymentMethod: 'Transfer Bank',
-          vendorName: 'PLN, PDAM & IndiHome',
-          status: 'APPROVED',
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          approvedById: actor.id,
-          createdAt: baseNow - 24 * day,
-          updatedAt: baseNow - 24 * day,
-        },
-        {
-          id: 'opex_m3',
-          expenseDateMillis: baseNow - 20 * day,
-          categoryCode: 'PACKAGING_CONSUMABLES',
-          categoryName: 'Packaging & Perlengkapan',
-          title: 'Restock Paper Bag, Silica Gel & Wrap',
-          description: 'Perlengkapan serah terima 1 bulan',
-          amountRp: 240_000,
-          paymentMethod: 'QRIS',
-          vendorName: 'Toko Kemasan Borneo',
-          status: 'APPROVED',
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          approvedById: actor.id,
-          createdAt: baseNow - 20 * day,
-          updatedAt: baseNow - 20 * day,
-        },
-        {
-          id: 'opex_m4',
-          expenseDateMillis: baseNow - 16 * day,
-          categoryCode: 'MARKETING_PROMO',
-          categoryName: 'Marketing & Promosi',
-          title: 'Iklan Instagram & Promo Banjarbaru',
-          description: 'Kampanye Ads area Banjarbaru & Martapura',
-          amountRp: 350_000,
-          paymentMethod: 'Transfer Bank',
-          vendorName: 'Meta Ads',
-          status: 'APPROVED',
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          approvedById: actor.id,
-          createdAt: baseNow - 16 * day,
-          updatedAt: baseNow - 16 * day,
-        },
-        {
-          id: 'opex_m5',
-          expenseDateMillis: baseNow - 12 * day,
-          categoryCode: 'EQUIPMENT_MAINTENANCE',
-          categoryName: 'Pemeliharaan Peralatan',
-          title: 'Servis Mesin Press & Pengering UV',
-          description: 'Kalibrasi suhu UV box & karet press sol',
-          amountRp: 175_000,
-          paymentMethod: 'Tunai',
-          vendorName: 'Teknisi Mesin Banua',
-          status: 'APPROVED',
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          approvedById: actor.id,
-          createdAt: baseNow - 12 * day,
-          updatedAt: baseNow - 12 * day,
-        },
-        {
-          id: 'opex_m6',
-          expenseDateMillis: baseNow - 8 * day,
-          categoryCode: 'DELIVERY_TRANSPORT',
-          categoryName: 'Transportasi & Antar-Jemput',
-          title: 'BBM & Kurir Antar-Jemput Pelanggan',
-          description: 'Operasional pickup & delivery radius kota',
-          amountRp: 160_000,
-          paymentMethod: 'Tunai',
-          vendorName: 'Operasional Kurir',
-          status: 'APPROVED',
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          approvedById: actor.id,
-          createdAt: baseNow - 8 * day,
-          updatedAt: baseNow - 8 * day,
-        },
-        {
-          id: 'opex_m7',
-          expenseDateMillis: baseNow - 3 * day,
-          categoryCode: 'PACKAGING_CONSUMABLES',
-          categoryName: 'Packaging & Perlengkapan',
-          title: 'Sikat Suede, Lap Microfiber & Primer',
-          description: 'Penambahan consumable workshop tengah bulan',
-          amountRp: 195_000,
-          paymentMethod: 'QRIS',
-          vendorName: 'Supplier Care Jaya',
-          status: 'APPROVED',
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          approvedById: actor.id,
-          createdAt: baseNow - 3 * day,
-          updatedAt: baseNow - 3 * day,
-        },
-        {
-          id: 'opex_m8',
-          expenseDateMillis: baseNow - day,
-          categoryCode: 'ADMIN_OFFICE',
-          categoryName: 'Administrasi & Kantor',
-          title: 'Kertas Thermal & Tinta Nota POS',
-          description: 'Menunggu approval Owner',
-          amountRp: 85_000,
-          paymentMethod: 'Tunai',
-          vendorName: 'ATK Martapura',
-          status: 'DRAFT',
-          createdById: 'acc_admin',
-          createdByName: 'Admin Workshop & QC',
-          approvedById: null,
-          createdAt: baseNow - day,
-          updatedAt: baseNow - day,
-        },
-      ];
-      this.setKv('operatingExpenses', opexSeed, baseNow);
-
-      const otherEntries: OtherFinancialEntry[] = [
-        {
-          id: 'oth_m1',
-          entryDateMillis: baseNow - 15 * day,
-          entryType: 'OTHER_INCOME',
-          title: 'Penjualan Tali Sepatu & Foam Cleaner Botol',
-          notes: 'Penjualan aksesoris retail di konter kasir',
-          amountRp: 275_000,
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          createdAt: baseNow - 15 * day,
-        },
-        {
-          id: 'oth_m2',
-          entryDateMillis: baseNow - 5 * day,
-          entryType: 'TAX_EXPENSE',
-          title: 'PPh Final UMKM 0.5% (Simulasi Bulanan)',
-          notes: 'Estimasi pajak bulanan',
-          amountRp: 45_000,
-          createdById: actor.id,
-          createdByName: actor.displayName,
-          createdAt: baseNow - 5 * day,
-        },
-      ];
-      this.setKv('otherFinancialEntries', otherEntries, baseNow);
-
-      if (holdTargetShoeIds.length > 0) {
-        const heldShoe = allShoes.find((s) => s.id === holdTargetShoeIds[0]);
-        if (heldShoe) {
-          this.setKv(
-            'holdRequests',
-            [
-              {
-                id: 'hreq_sim_01',
-                shoeId: heldShoe.id,
-                shoeCode: heldShoe.shoeCode,
-                orderId: heldShoe.orderId,
-                orderNumber: heldShoe.orderNumber,
-                technicianId: 'tech_01',
-                technicianName: 'Andi',
-                requestedByAccountId: 'acc_tek_01',
-                reason: 'Menunggu konfirmasi customer penggantian insole',
-                requestedDurationMinutes: 120,
-                status: 'APPROVED',
-                reviewedById: actor.id,
-                reviewedByName: actor.displayName,
-                reviewNotes: 'Disetujui sampai customer balas WA',
-                reviewedAt: baseNow - day,
-                releasedAt: null,
-                createdAt: baseNow - 2 * day,
-                updatedAt: baseNow - day,
-              } as HoldRequest,
-            ],
-            baseNow
-          );
-        }
-      }
-    });
-
-    // Generate payroll slips for each period month that has earnings & record 1 sample payment
-    const distinctMonths = Array.from(
-      new Set(
-        (
-          this.db.prepare('SELECT DISTINCT period_month FROM technician_earnings').all() as Array<{ period_month: string }>
-        ).map((r) => r.period_month)
-      )
-    ).sort();
-    distinctMonths.forEach((pm) => {
-      this.generateMonthlyPayroll(actor.id, pm);
-    });
-    const generatedPayrolls = this.getKv<Payroll[]>('payrolls', []);
-    if (generatedPayrolls.length > 0) {
-      const firstPay = generatedPayrolls[0];
-      if (firstPay.outstandingRp > 0) {
-        this.recordPayrollPayment(actor.id, {
-          payrollId: firstPay.id,
-          amountRp: Math.round(firstPay.outstandingRp * 0.5),
-          method: 'Transfer Bank',
-          referenceNote: 'Pembayaran bertahap gaji teknisi (simulasi)',
-        });
-      }
-    }
-
-    this.recomputeAllStageQueues();
-    this.insertAuditLog(
-      actor,
-      'LOAD_MONTH_SIMULATION',
-      'System',
-      'simulation_30d',
-      `${APP_ROLE_LABELS[actor.role]} memuat simulasi penuh ${daysSpan} hari`
+    this.requireManager(actorId);
+    throw new QueueEngineError(
+      409,
+      'EXISTING_DATABASE_PROTECTED',
+      'Fitur simulasi data dummy telah dihapus secara permanen dari sistem produksi.'
     );
-
-    const snapshot = this.getFullSnapshot();
-    const completedShoesCount = snapshot.shoes.filter((s) => s.status === 'COMPLETED').length;
-    const activeQueueCount = snapshot.shoes.filter(
-      (s) => !s.archived && s.status !== 'COMPLETED' && s.status !== 'ARCHIVED'
-    ).length;
-
-    return {
-      snapshot,
-      summary: {
-        daysSpan,
-        ordersCount: snapshot.orders.length,
-        shoesCount: snapshot.shoes.length,
-        completedShoesCount,
-        activeQueueCount,
-        earningsCount: snapshot.earnings.length,
-        opexCount: snapshot.operatingExpenses.length,
-      },
-    };
   }
 
   clearAllOperationalData(actorId: string | undefined): ServerStateSnapshot {
@@ -7064,6 +6550,7 @@ export class ProductionQueueEngine {
     schemaVersion: number;
     persistentFile: boolean;
     needsCloudRestore: boolean;
+    cloudRestoreMode: CloudRestoreMode;
     backupsCount: number;
     lastBackupAt: number | null;
     counts: {
@@ -7074,7 +6561,7 @@ export class ProductionQueueEngine {
       earnings: number;
     };
   } {
-    this.requireManager(actorId);
+    this.requireActor(actorId);
     const backupDir = this.getBackupDir();
     let backupsCount = 0;
     let lastBackupAt: number | null = null;
@@ -7094,6 +6581,7 @@ export class ProductionQueueEngine {
       schemaVersion: this.getKv<number>('schema_version', CURRENT_APP_SCHEMA_VERSION),
       persistentFile: this.dbFilePath !== ':memory:',
       needsCloudRestore: this.needsCloudRestore,
+      cloudRestoreMode: this.cloudRestoreMode,
       backupsCount,
       lastBackupAt,
       counts: {
@@ -7111,11 +6599,14 @@ export class ProductionQueueEngine {
     info: ReturnType<ProductionQueueEngine['getDatabasePersistenceInfo']>;
   } {
     const actor = this.requireActor(actorId);
-    if (actor.role !== 'OWNER') {
-      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat membuat checkpoint backup database.');
-    }
     const backupFile = this.createSafetyBackup('manual_checkpoint');
-    this.insertAuditLog(actor, 'MANUAL_DB_BACKUP', 'System', 'backup', 'Owner membuat backup pengaman database (.db)');
+    this.insertAuditLog(
+      actor,
+      'MANUAL_DB_BACKUP',
+      'System',
+      'backup',
+      `${APP_ROLE_LABELS[actor.role]} (${actor.displayName}) membuat backup pengaman database (.db)`
+    );
     return {
       backupFile: backupFile ? path.basename(backupFile) : null,
       info: this.getDatabasePersistenceInfo(actorId),
@@ -7149,11 +6640,8 @@ export class ProductionQueueEngine {
     snapshot: ServerStateSnapshot;
     pinRecords: Array<{ memberId: string; pinHash: string; updatedAt: number }>;
   } {
-    const actor = this.requireActor(actorId);
-    if (actor.role !== 'OWNER') {
-      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat mengekspor backup penuh database.');
-    }
-    this.createSafetyBackup('owner_export');
+    this.requireActor(actorId);
+    this.createSafetyBackup('portable_export');
     return this.exportSystemBackupPayload();
   }
 
@@ -7170,8 +6658,11 @@ export class ProductionQueueEngine {
       if (obj.snapshot && typeof obj.snapshot === 'object' && !Array.isArray(obj.snapshot)) {
         const snap = obj.snapshot as Partial<ServerStateSnapshot>;
         if (Array.isArray(snap.orders)) {
+          const { scrubbed } = scrubDummySimulationFromSnapshot(
+            snap as unknown as Record<string, unknown>
+          );
           return {
-            snapshot: snap,
+            snapshot: scrubbed as Partial<ServerStateSnapshot>,
             pinRecords: Array.isArray(obj.pinRecords)
               ? (obj.pinRecords as Array<{ memberId: string; pinHash: string; updatedAt?: number }>)
               : undefined,
@@ -7179,8 +6670,9 @@ export class ProductionQueueEngine {
         }
       }
       if (Array.isArray(obj.orders)) {
+        const { scrubbed } = scrubDummySimulationFromSnapshot(obj);
         return {
-          snapshot: obj as Partial<ServerStateSnapshot>,
+          snapshot: scrubbed as Partial<ServerStateSnapshot>,
           pinRecords: Array.isArray(obj.pinRecords)
             ? (obj.pinRecords as Array<{ memberId: string; pinHash: string; updatedAt?: number }>)
             : undefined,
@@ -7217,6 +6709,290 @@ export class ProductionQueueEngine {
     return this.restoreBackupInternal(null, payload, sourceLabel).snapshot;
   }
 
+  hydrateProductionSliceFromCloud(
+    actorId: string | undefined,
+    rawPayload: unknown
+  ): {
+    hydrated: boolean;
+    cloudRestoreMode: CloudRestoreMode;
+    snapshot: ServerStateSnapshot;
+  } {
+    const actor = this.requireActor(actorId);
+    const payload = this.normalizeBackupPayload(rawPayload);
+    const s = payload.snapshot;
+    if (!s || !Array.isArray(s.orders)) {
+      throw new QueueEngineError(400, 'INVALID_BACKUP_FILE', 'Payload sinkronisasi produksi tidak valid.');
+    }
+
+    return this.runTx(() => {
+      const existingOrderCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
+      if (this.cloudRestoreMode !== 'FULL_REQUIRED' || existingOrderCount > 0) {
+        return {
+          hydrated: false,
+          cloudRestoreMode: this.cloudRestoreMode,
+          snapshot: this.getFullSnapshot(),
+        };
+      }
+
+      const now = Date.now();
+      const defaultSettings = createDefaultSystemSettings(now);
+      if (s.settings && typeof s.settings === 'object') {
+        this.setKv('settings', { ...defaultSettings, ...s.settings, updatedAt: s.settings.updatedAt ?? now }, now);
+      }
+      const defaultPrinter = createDefaultPrinterSettings(now);
+      if (s.printerSettings && typeof s.printerSettings === 'object') {
+        this.setKv('printerSettings', { ...defaultPrinter, ...s.printerSettings }, now);
+      }
+      const defaultTarget = createDefaultOwnerTarget(now);
+      if (s.ownerTarget && typeof s.ownerTarget === 'object') {
+        this.setKv('ownerTarget', { ...defaultTarget, ...s.ownerTarget }, now);
+      }
+
+      const techAllowedArrayKeys: Array<keyof ServerStateSnapshot> = [
+        'technicians',
+        'templates',
+        'catalogItems',
+        'inventoryItems',
+        'inventoryMovements',
+        'pairInventoryUsage',
+        'holdRequests',
+        'reworkRecords',
+        'googleSyncLogs',
+        'workPhotos',
+        'orderPhotos',
+        'archiveBatches',
+        'auditLogs',
+        'whatsappTemplates',
+      ];
+      techAllowedArrayKeys.forEach((k) => {
+        const val = s[k];
+        if (Array.isArray(val) && val.length > 0) {
+          this.setKv(k, val, now);
+        }
+      });
+
+      const seenOrderIds = new Set<string>();
+      const seenOrderNumbers = new Set<string>();
+      let restoredOrdersCount = 0;
+      const ordersList = Array.isArray(s.orders) ? s.orders : [];
+      for (let i = 0; i < ordersList.length; i++) {
+        const rawOrder = ordersList[i];
+        if (!rawOrder || typeof rawOrder !== 'object') continue;
+        const orderId = String(rawOrder.id || generateId('ord'));
+        if (seenOrderIds.has(orderId)) continue;
+        let orderNumber = String(rawOrder.orderNumber || `ORD-${orderId.slice(-6)}`).trim();
+        if (seenOrderNumbers.has(orderNumber)) {
+          orderNumber = `${orderNumber}-DUP${i + 1}`;
+        }
+        seenOrderIds.add(orderId);
+        seenOrderNumbers.add(orderNumber);
+        this.saveOrder({
+          ...rawOrder,
+          id: orderId,
+          orderNumber,
+          createdAt: Number.isFinite(rawOrder.createdAt) ? rawOrder.createdAt : now,
+          updatedAt: Number.isFinite(rawOrder.updatedAt) ? rawOrder.updatedAt : now,
+          status: rawOrder.status || 'OPEN',
+          archived: Boolean(rawOrder.archived),
+        });
+        restoredOrdersCount += 1;
+      }
+
+      const seenShoeIds = new Set<string>();
+      const seenShoeCodes = new Set<string>();
+      let restoredShoesCount = 0;
+      const shoesList = Array.isArray(s.shoes) ? s.shoes : [];
+      for (let i = 0; i < shoesList.length; i++) {
+        const rawShoe = shoesList[i];
+        if (!rawShoe || typeof rawShoe !== 'object') continue;
+        const orderId = String(rawShoe.orderId || '');
+        if (!seenOrderIds.has(orderId)) continue;
+        const shoeId = String(rawShoe.id || generateId('shoe'));
+        if (seenShoeIds.has(shoeId)) continue;
+        let shoeCode = String(rawShoe.shoeCode || `WO-${shoeId.slice(-6)}`).trim();
+        if (seenShoeCodes.has(shoeCode)) {
+          shoeCode = `${shoeCode}-DUP${i + 1}`;
+        }
+        seenShoeIds.add(shoeId);
+        seenShoeCodes.add(shoeCode);
+        this.saveShoe({
+          ...rawShoe,
+          id: shoeId,
+          orderId,
+          shoeCode,
+          serviceCode: rawShoe.serviceCode || 'DEEP_CLEAN',
+          globalQueueSeq: Number.isFinite(rawShoe.globalQueueSeq) ? rawShoe.globalQueueSeq : i + 1,
+          queueStatus: rawShoe.queueStatus || 'ACTIVE',
+          archived: Boolean(rawShoe.archived),
+          createdAt: Number.isFinite(rawShoe.createdAt) ? rawShoe.createdAt : now,
+          updatedAt: Number.isFinite(rawShoe.updatedAt) ? rawShoe.updatedAt : now,
+        });
+        restoredShoesCount += 1;
+      }
+
+      const seenAssignmentIds = new Set<string>();
+      const assignmentsList = Array.isArray(s.assignments) ? s.assignments : [];
+      for (let i = 0; i < assignmentsList.length; i++) {
+        const rawAsg = assignmentsList[i];
+        if (!rawAsg || typeof rawAsg !== 'object') continue;
+        const orderId = String(rawAsg.orderId || '');
+        const shoeId = String(rawAsg.shoeId || '');
+        if (!seenOrderIds.has(orderId) || !seenShoeIds.has(shoeId)) continue;
+        const asgId = String(rawAsg.id || generateId('asg'));
+        if (seenAssignmentIds.has(asgId)) continue;
+        seenAssignmentIds.add(asgId);
+        const serviceCode = rawAsg.serviceCode || 'DEEP_CLEAN';
+        const stageCode = rawAsg.stageCode || 'STAGE_1';
+        this.saveAssignment({
+          ...rawAsg,
+          id: asgId,
+          orderId,
+          shoeId,
+          serviceCode,
+          stageCode,
+          stageQueueKey: rawAsg.stageQueueKey || `${serviceCode}:${stageCode}`,
+          stageOrder: Number.isFinite(rawAsg.stageOrder) ? rawAsg.stageOrder : 1,
+          queueNumber: Number.isFinite(rawAsg.queueNumber) ? rawAsg.queueNumber : i + 1,
+          status: rawAsg.status || 'READY',
+          archived: Boolean(rawAsg.archived),
+          deadlineMillis: Number.isFinite(rawAsg.deadlineMillis) ? rawAsg.deadlineMillis : now + 3 * 86_400_000,
+          createdAt: Number.isFinite(rawAsg.createdAt) ? rawAsg.createdAt : now,
+          updatedAt: Number.isFinite(rawAsg.updatedAt) ? rawAsg.updatedAt : now,
+        });
+      }
+
+      (Array.isArray(s.stageHistory) ? s.stageHistory : []).forEach((h) => {
+        if (!h || !h.id) return;
+        const entry: StageProgressHistory = {
+          ...h,
+          orderId: String(h.orderId || ''),
+          shoeId: String(h.shoeId || ''),
+          assignmentId: String(h.assignmentId || ''),
+          createdAt: Number.isFinite(h.createdAt) ? h.createdAt : now,
+        };
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO production_stage_history (id, order_id, shoe_id, assignment_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
+          )
+          .run(entry.id, entry.orderId, entry.shoeId, entry.assignmentId, entry.createdAt, JSON.stringify(entry));
+      });
+
+      (Array.isArray(s.qcInspections) ? s.qcInspections : []).forEach((q) => {
+        if (!q || !q.id) return;
+        const qc: QcInspection = {
+          ...q,
+          assignmentId: String(q.assignmentId || ''),
+          shoeId: String(q.shoeId || ''),
+          createdAt: Number.isFinite(q.createdAt) ? q.createdAt : now,
+        };
+        this.db
+          .prepare('INSERT OR REPLACE INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
+          .run(qc.id, qc.assignmentId, qc.shoeId, qc.createdAt, JSON.stringify(qc));
+      });
+
+      const seenEarningAsgIds = new Set<string>();
+      (Array.isArray(s.earnings) ? s.earnings : []).forEach((e) => {
+        if (!e || !e.id || !e.assignmentId || seenEarningAsgIds.has(e.assignmentId)) return;
+        seenEarningAsgIds.add(e.assignmentId);
+        const earning: TechnicianEarning = {
+          ...e,
+          technicianId: String(e.technicianId || ''),
+          periodMonth: String(e.periodMonth || currentPeriodMonth(now)),
+          createdAt: Number.isFinite(e.createdAt) ? e.createdAt : now,
+        };
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
+          )
+          .run(earning.id, earning.assignmentId, earning.technicianId, earning.periodMonth, earning.createdAt, JSON.stringify(earning));
+      });
+
+      (Array.isArray(s.queueOverrides) ? s.queueOverrides : []).forEach((ov) => {
+        if (!ov || !ov.id) return;
+        const cleanOv: ProductionQueueOverride = {
+          ...ov,
+          workOrderId: String(ov.workOrderId || ''),
+          stageId: String(ov.stageId || ''),
+          oldQueueNumber: Number.isFinite(ov.oldQueueNumber) ? ov.oldQueueNumber : 1,
+          newQueueNumber: Number.isFinite(ov.newQueueNumber) ? ov.newQueueNumber : 1,
+          supervisorId: String(ov.supervisorId || actor.id),
+          reason: String(ov.reason || 'Override'),
+          createdAt: Number.isFinite(ov.createdAt) ? ov.createdAt : now,
+        };
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO production_queue_overrides (id, work_order_id, stage_id, old_queue_number, new_queue_number, supervisor_id, reason, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(
+            cleanOv.id,
+            cleanOv.workOrderId,
+            cleanOv.stageId,
+            cleanOv.oldQueueNumber,
+            cleanOv.newQueueNumber,
+            cleanOv.supervisorId,
+            cleanOv.reason,
+            cleanOv.createdAt,
+            JSON.stringify(cleanOv)
+          );
+      });
+
+      (Array.isArray(s.notifications) ? s.notifications : []).forEach((n, idx) => {
+        if (!n || !n.id) return;
+        const cleanNotif: ProductionNotification = {
+          ...n,
+          userId: String(n.userId || actor.id),
+          workOrderId: String(n.workOrderId || ''),
+          notificationType: n.notificationType || 'QUEUE_TURN_READY',
+          idempotencyKey: String(n.idempotencyKey || `${n.id}_${idx}`),
+          createdAt: Number.isFinite(n.createdAt) ? n.createdAt : now,
+        };
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO notifications (id, user_id, work_order_id, notification_type, is_read, idempotency_key, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(
+            cleanNotif.id,
+            cleanNotif.userId,
+            cleanNotif.workOrderId,
+            cleanNotif.notificationType,
+            cleanNotif.isRead ? 1 : 0,
+            cleanNotif.idempotencyKey,
+            cleanNotif.createdAt,
+            JSON.stringify(cleanNotif)
+          );
+      });
+
+      (Array.isArray(s.productionAuditLogs) ? s.productionAuditLogs : []).forEach((pal) => {
+        if (!pal || !pal.id) return;
+        const cleanPal: ProductionAuditLog = {
+          ...pal,
+          actorId: String(pal.actorId || 'system'),
+          action: String(pal.action || 'LOG'),
+          entityId: String(pal.entityId || 'system'),
+          createdAt: Number.isFinite(pal.createdAt) ? pal.createdAt : now,
+        };
+        this.db
+          .prepare('INSERT OR REPLACE INTO production_audit_logs (id, actor_id, action, entity_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(cleanPal.id, cleanPal.actorId, cleanPal.action, cleanPal.entityId, cleanPal.createdAt, JSON.stringify(cleanPal));
+      });
+
+      this.cloudRestoreMode = 'PARTIAL_TECH';
+      this.insertAuditLog(
+        actor,
+        'CLOUD_TECH_HYDRATE',
+        'System',
+        'cloud',
+        `${actor.displayName} memuat antrean produksi dari Cloud Firestore (${restoredOrdersCount} order, ${restoredShoesCount} sepatu)`
+      );
+
+      return {
+        hydrated: true,
+        cloudRestoreMode: this.cloudRestoreMode,
+        snapshot: this.getFullSnapshot(),
+      };
+    });
+  }
+
   restorePortableBackup(
     actorId: string | undefined,
     payload: unknown
@@ -7232,10 +7008,13 @@ export class ProductionQueueEngine {
     sessionMember: WorkshopMember;
   } {
     const actor = this.requireActor(actorId);
-    if (actor.role !== 'OWNER') {
-      throw new QueueEngineError(403, 'FORBIDDEN_OWNER_ONLY', 'Hanya Owner yang dapat memulihkan backup database.');
-    }
-    return this.restoreBackupInternal(actor, payload, 'Owner memulihkan database dari backup');
+    return this.restoreBackupInternal(
+      actor,
+      payload,
+      actor.role === 'OWNER'
+        ? 'Owner memulihkan database dari backup'
+        : `${APP_ROLE_LABELS[actor.role]} (${actor.displayName}) menyinkronkan & memulihkan database`
+    );
   }
 
   private restoreBackupInternal(
@@ -7258,9 +7037,54 @@ export class ProductionQueueEngine {
       // Best-effort safety checkpoint; do not block restore if checkpoint directory is restricted
     }
 
+    const mergeWithPartialTech = this.cloudRestoreMode === 'PARTIAL_TECH';
+
     const result = this.runTx(() => {
       const now = Date.now();
+      const localOrdersMap = new Map<string, Order>();
+      const localShoesMap = new Map<string, Shoe>();
+      const localAsgsMap = new Map<string, WorkAssignment>();
+      let localWorkPhotos: WorkPhoto[] = [];
+      let localOrderPhotos: OrderPhoto[] = [];
+      let localStageHistory: StageProgressHistory[] = [];
+      let localQcInspections: QcInspection[] = [];
+      let localEarnings: TechnicianEarning[] = [];
+      let localHoldRequests: HoldRequest[] = [];
+      let localNotifications: ProductionNotification[] = [];
+      let localProdAuditLogs: ProductionAuditLog[] = [];
+      let localAuditLogs: AuditLog[] = [];
+
+      if (mergeWithPartialTech) {
+        (this.db.prepare('SELECT data_json FROM orders').all() as Array<{ data_json: string }>).forEach((r) => {
+          const o = JSON.parse(r.data_json) as Order;
+          localOrdersMap.set(o.id, o);
+        });
+        this.getAllShoes().forEach((sh) => localShoesMap.set(sh.id, sh));
+        this.getAllAssignments().forEach((asg) => localAsgsMap.set(asg.id, asg));
+        localWorkPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+        localOrderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+        localHoldRequests = this.getKv<HoldRequest[]>('holdRequests', []);
+        localAuditLogs = this.getKv<AuditLog[]>('auditLogs', []);
+        localStageHistory = (
+          this.db.prepare('SELECT data_json FROM production_stage_history').all() as Array<{ data_json: string }>
+        ).map((r) => JSON.parse(r.data_json) as StageProgressHistory);
+        localQcInspections = (
+          this.db.prepare('SELECT data_json FROM qc_inspections').all() as Array<{ data_json: string }>
+        ).map((r) => JSON.parse(r.data_json) as QcInspection);
+        localEarnings = (
+          this.db.prepare('SELECT data_json FROM technician_earnings').all() as Array<{ data_json: string }>
+        ).map((r) => JSON.parse(r.data_json) as TechnicianEarning);
+        localNotifications = (
+          this.db.prepare('SELECT data_json FROM notifications').all() as Array<{ data_json: string }>
+        ).map((r) => JSON.parse(r.data_json) as ProductionNotification);
+        localProdAuditLogs = (
+          this.db.prepare('SELECT data_json FROM production_audit_logs').all() as Array<{ data_json: string }>
+        ).map((r) => JSON.parse(r.data_json) as ProductionAuditLog);
+      }
+
+      const preExistingMembers = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
       this.kvCache.clear();
+      this.storageEpoch = generateId('ssot_epoch');
       this.db.exec(`
         DELETE FROM qc_inspections;
         DELETE FROM technician_earnings;
@@ -7317,6 +7141,30 @@ export class ProductionQueueEngine {
         'financialSnapshots',
         'whatsappTemplates',
         'whatsappLogs',
+        'cashAccounts',
+        'cashTransactions',
+        'financialBudgets',
+        'budgetRevisions',
+        'serviceMaterialRecipes',
+        'materialConsumptionRecords',
+        'sopTemplates',
+        'sopExecutionRecords',
+        'deliveryJobs',
+        'customerMemberships',
+        'loyaltyTransactions',
+        'customerFeedback',
+        'referralRecords',
+        'anomalyAlerts',
+        'aiAssessments',
+        'outboxEvents',
+        'marketingResearchJobs',
+        'marketingResearchSources',
+        'marketingReports',
+        'marketingInsights',
+        'marketingRecommendations',
+        'marketingCampaigns',
+        'marketingExperiments',
+        'marketingAgentLogs',
       ];
       arrayKvKeys.forEach((k) => {
         const val = s[k];
@@ -7324,11 +7172,37 @@ export class ProductionQueueEngine {
           this.setKv(k, val, now);
         }
       });
+      if (s.techScoreWeights && typeof s.techScoreWeights === 'object') {
+        this.setKv('techScoreWeights', { ...this.defaultTechScoreWeights(now), ...s.techScoreWeights }, now);
+      }
+      if (s.capacityConfig && typeof s.capacityConfig === 'object') {
+        this.setKv('capacityConfig', { ...this.defaultCapacityConfig(now), ...s.capacityConfig }, now);
+      }
+      if (s.loyaltyConfig && typeof s.loyaltyConfig === 'object') {
+        this.setKv('loyaltyConfig', { ...this.defaultLoyaltyConfig(now), ...s.loyaltyConfig }, now);
+      }
+      if (s.marketingAgentSettings && typeof s.marketingAgentSettings === 'object') {
+        this.setKv('marketingAgentSettings', { ...this.defaultMarketingAgentSettings(now), ...s.marketingAgentSettings }, now);
+      }
+
+      if (mergeWithPartialTech) {
+        const mergeUniqueById = <T extends { id: string }>(incoming: T[], localRows: T[]): T[] => {
+          if (localRows.length === 0) return incoming;
+          const ids = new Set(incoming.map((r) => r.id));
+          const extra = localRows.filter((r) => r?.id && !ids.has(r.id));
+          return extra.length > 0 ? [...extra, ...incoming] : incoming;
+        };
+        this.setKv('workPhotos', mergeUniqueById(this.getKv<WorkPhoto[]>('workPhotos', []), localWorkPhotos), now);
+        this.setKv('orderPhotos', mergeUniqueById(this.getKv<OrderPhoto[]>('orderPhotos', []), localOrderPhotos), now);
+        this.setKv('holdRequests', mergeUniqueById(this.getKv<HoldRequest[]>('holdRequests', []), localHoldRequests), now);
+        this.setKv('auditLogs', mergeUniqueById(this.getKv<AuditLog[]>('auditLogs', []), localAuditLogs).slice(0, 500), now);
+      }
 
       // Preserve/restore members cleanly and guarantee active Owner continuity
-      const existingMembers = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
-      let nextMembers: WorkshopMember[] = Array.isArray(s.members) && s.members.length > 0 ? [...s.members] : [...existingMembers];
-      let sessionMember: WorkshopMember = actor ?? nextMembers.find((m) => m.role === 'OWNER' && m.active) ?? createDefaultWorkshopMembers(now)[0];
+      let nextMembers: WorkshopMember[] =
+        Array.isArray(s.members) && s.members.length > 0 ? [...s.members] : [...preExistingMembers];
+      let sessionMember: WorkshopMember =
+        actor ?? nextMembers.find((m) => m.role === 'OWNER' && m.active) ?? createDefaultWorkshopMembers(now)[0];
 
       if (actor) {
         const actorEmail = (actor.email ?? '').trim().toLowerCase();
@@ -7342,13 +7216,13 @@ export class ProductionQueueEngine {
           sessionMember = byId;
         } else if (byEmail) {
           sessionMember = byEmail;
-        } else if (anyActiveOwner) {
+        } else if (actor.role === 'OWNER' && anyActiveOwner) {
           sessionMember = anyActiveOwner;
         } else {
-          // Backup has no active OWNER at all -> keep current Owner active so access is not locked out
-          const preservedOwner: WorkshopMember = { ...actor, active: true, updatedAt: now };
-          nextMembers = [preservedOwner, ...nextMembers.filter((m) => m.id !== preservedOwner.id)];
-          sessionMember = preservedOwner;
+          // Keep current actor active so access is not locked out (Owner or Admin cold recovery)
+          const preservedActor: WorkshopMember = { ...actor, active: true, updatedAt: now };
+          nextMembers = [preservedActor, ...nextMembers.filter((m) => m.id !== preservedActor.id)];
+          sessionMember = preservedActor;
         }
       }
       this.setKv('members', nextMembers, now);
@@ -7369,7 +7243,7 @@ export class ProductionQueueEngine {
         }
         seenOrderIds.add(orderId);
         seenOrderNumbers.add(orderNumber);
-        const sanitizedOrder: Order = {
+        const incomingOrder: Order = {
           ...rawOrder,
           id: orderId,
           orderNumber,
@@ -7378,7 +7252,12 @@ export class ProductionQueueEngine {
           status: rawOrder.status || 'OPEN',
           archived: Boolean(rawOrder.archived),
         };
-        this.saveOrder(sanitizedOrder);
+        const localNewer = mergeWithPartialTech ? localOrdersMap.get(orderId) : undefined;
+        const chosenOrder =
+          localNewer && (localNewer.updatedAt ?? 0) > (incomingOrder.updatedAt ?? 0)
+            ? localNewer
+            : incomingOrder;
+        this.saveOrder(chosenOrder);
         restoredOrdersCount += 1;
       }
 
@@ -7400,7 +7279,7 @@ export class ProductionQueueEngine {
         }
         seenShoeIds.add(shoeId);
         seenShoeCodes.add(shoeCode);
-        const sanitizedShoe: Shoe = {
+        const incomingShoe: Shoe = {
           ...rawShoe,
           id: shoeId,
           orderId,
@@ -7412,7 +7291,12 @@ export class ProductionQueueEngine {
           createdAt: Number.isFinite(rawShoe.createdAt) ? rawShoe.createdAt : now,
           updatedAt: Number.isFinite(rawShoe.updatedAt) ? rawShoe.updatedAt : now,
         };
-        this.saveShoe(sanitizedShoe);
+        const localNewer = mergeWithPartialTech ? localShoesMap.get(shoeId) : undefined;
+        const chosenShoe =
+          localNewer && (localNewer.updatedAt ?? 0) > (incomingShoe.updatedAt ?? 0)
+            ? localNewer
+            : incomingShoe;
+        this.saveShoe(chosenShoe);
         restoredShoesCount += 1;
       }
 
@@ -7430,7 +7314,7 @@ export class ProductionQueueEngine {
         seenAssignmentIds.add(asgId);
         const serviceCode = rawAsg.serviceCode || 'DEEP_CLEAN';
         const stageCode = rawAsg.stageCode || 'STAGE_1';
-        const sanitizedAsg: WorkAssignment = {
+        const incomingAsg: WorkAssignment = {
           ...rawAsg,
           id: asgId,
           orderId,
@@ -7446,10 +7330,20 @@ export class ProductionQueueEngine {
           createdAt: Number.isFinite(rawAsg.createdAt) ? rawAsg.createdAt : now,
           updatedAt: Number.isFinite(rawAsg.updatedAt) ? rawAsg.updatedAt : now,
         };
-        this.saveAssignment(sanitizedAsg);
+        const localNewer = mergeWithPartialTech ? localAsgsMap.get(asgId) : undefined;
+        const chosenAsg =
+          localNewer && (localNewer.updatedAt ?? 0) > (incomingAsg.updatedAt ?? 0)
+            ? localNewer
+            : incomingAsg;
+        this.saveAssignment(chosenAsg);
       }
 
-      (Array.isArray(s.stageHistory) ? s.stageHistory : []).forEach((h) => {
+      const combinedStageHistory = mergeWithPartialTech
+        ? [...(Array.isArray(s.stageHistory) ? s.stageHistory : []), ...localStageHistory]
+        : Array.isArray(s.stageHistory)
+          ? s.stageHistory
+          : [];
+      combinedStageHistory.forEach((h) => {
         if (!h || !h.id) return;
         const entry: StageProgressHistory = {
           ...h,
@@ -7460,13 +7354,18 @@ export class ProductionQueueEngine {
         };
         this.db
           .prepare(
-            `INSERT OR REPLACE INTO production_stage_history (id, order_id, shoe_id, assignment_id, created_at, data_json)
+            `INSERT OR IGNORE INTO production_stage_history (id, order_id, shoe_id, assignment_id, created_at, data_json)
              VALUES (?, ?, ?, ?, ?, ?)`
           )
           .run(entry.id, entry.orderId, entry.shoeId, entry.assignmentId, entry.createdAt, JSON.stringify(entry));
       });
 
-      (Array.isArray(s.qcInspections) ? s.qcInspections : []).forEach((q) => {
+      const combinedQc = mergeWithPartialTech
+        ? [...(Array.isArray(s.qcInspections) ? s.qcInspections : []), ...localQcInspections]
+        : Array.isArray(s.qcInspections)
+          ? s.qcInspections
+          : [];
+      combinedQc.forEach((q) => {
         if (!q || !q.id) return;
         const qc: QcInspection = {
           ...q,
@@ -7475,12 +7374,17 @@ export class ProductionQueueEngine {
           createdAt: Number.isFinite(q.createdAt) ? q.createdAt : now,
         };
         this.db
-          .prepare('INSERT OR REPLACE INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
+          .prepare('INSERT OR IGNORE INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
           .run(qc.id, qc.assignmentId, qc.shoeId, qc.createdAt, JSON.stringify(qc));
       });
 
       const seenEarningAssignmentIds = new Set<string>();
-      (Array.isArray(s.earnings) ? s.earnings : []).forEach((e) => {
+      const combinedEarnings = mergeWithPartialTech
+        ? [...(Array.isArray(s.earnings) ? s.earnings : []), ...localEarnings]
+        : Array.isArray(s.earnings)
+          ? s.earnings
+          : [];
+      combinedEarnings.forEach((e) => {
         if (!e || !e.id || !e.assignmentId) return;
         if (seenEarningAssignmentIds.has(e.assignmentId)) return;
         seenEarningAssignmentIds.add(e.assignmentId);
@@ -7526,7 +7430,12 @@ export class ProductionQueueEngine {
           );
       });
 
-      (Array.isArray(s.notifications) ? s.notifications : []).forEach((n, idx) => {
+      const combinedNotifs = mergeWithPartialTech
+        ? [...(Array.isArray(s.notifications) ? s.notifications : []), ...localNotifications]
+        : Array.isArray(s.notifications)
+          ? s.notifications
+          : [];
+      combinedNotifs.forEach((n, idx) => {
         if (!n || !n.id) return;
         const cleanNotif: ProductionNotification = {
           ...n,
@@ -7552,7 +7461,12 @@ export class ProductionQueueEngine {
           );
       });
 
-      (Array.isArray(s.productionAuditLogs) ? s.productionAuditLogs : []).forEach((pal) => {
+      const combinedProdAudits = mergeWithPartialTech
+        ? [...(Array.isArray(s.productionAuditLogs) ? s.productionAuditLogs : []), ...localProdAuditLogs]
+        : Array.isArray(s.productionAuditLogs)
+          ? s.productionAuditLogs
+          : [];
+      combinedProdAudits.forEach((pal) => {
         if (!pal || !pal.id) return;
         const cleanPal: ProductionAuditLog = {
           ...pal,
@@ -7562,7 +7476,7 @@ export class ProductionQueueEngine {
           createdAt: Number.isFinite(pal.createdAt) ? pal.createdAt : now,
         };
         this.db
-          .prepare('INSERT OR REPLACE INTO production_audit_logs (id, actor_id, action, entity_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
+          .prepare('INSERT OR IGNORE INTO production_audit_logs (id, actor_id, action, entity_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
           .run(cleanPal.id, cleanPal.actorId, cleanPal.action, cleanPal.entityId, cleanPal.createdAt, JSON.stringify(cleanPal));
       });
 
@@ -7605,7 +7519,7 @@ export class ProductionQueueEngine {
       const refreshedMembers = this.sanitizeMembers(this.getKv<WorkshopMember[]>('members', []));
       const finalSessionMember =
         refreshedMembers.find((m) => m.id === sessionMember.id && m.active) ??
-        refreshedMembers.find((m) => m.role === 'OWNER' && m.active) ??
+        (actor?.role === 'OWNER' ? refreshedMembers.find((m) => m.role === 'OWNER' && m.active) : undefined) ??
         sessionMember;
 
       return {
@@ -7615,7 +7529,314 @@ export class ProductionQueueEngine {
     });
 
     this.needsCloudRestore = false;
+    this.cloudRestoreMode = 'NONE';
     return result;
+  }
+
+  appendBackupPayloadSlice(
+    actorId: string | undefined,
+    rawSlice: unknown
+  ): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER' && actor.role !== 'ADMIN' && actor.role !== 'QC_INSPECTOR' && actor.role !== 'TECHNICIAN') {
+      throw new QueueEngineError(403, 'FORBIDDEN', 'Akses ditolak untuk menambahkan slice backup.');
+    }
+    const rootObj = (rawSlice && typeof rawSlice === 'object' ? rawSlice : {}) as Record<string, unknown>;
+    const s = (
+      rootObj.snapshot && typeof rootObj.snapshot === 'object' && !Array.isArray(rootObj.snapshot)
+        ? rootObj.snapshot
+        : rootObj
+    ) as Partial<ServerStateSnapshot>;
+
+    return this.runTx(() => {
+      const now = Date.now();
+
+      const arrayKvKeys: Array<keyof ServerStateSnapshot> = [
+        'invites',
+        'technicians',
+        'templates',
+        'catalogItems',
+        'inventoryItems',
+        'inventoryMovements',
+        'customers',
+        'partners',
+        'pairInventoryUsage',
+        'paymentTransactions',
+        'holdRequests',
+        'reworkRecords',
+        'googleSyncLogs',
+        'workPhotos',
+        'orderPhotos',
+        'payrolls',
+        'payrollPayments',
+        'adjustments',
+        'archiveBatches',
+        'auditLogs',
+        'operatingExpenses',
+        'otherFinancialEntries',
+        'financialSnapshots',
+        'whatsappTemplates',
+        'whatsappLogs',
+        'cashAccounts',
+        'cashTransactions',
+        'financialBudgets',
+        'budgetRevisions',
+        'serviceMaterialRecipes',
+        'materialConsumptionRecords',
+        'sopTemplates',
+        'sopExecutionRecords',
+        'deliveryJobs',
+        'customerMemberships',
+        'loyaltyTransactions',
+        'customerFeedback',
+        'referralRecords',
+        'anomalyAlerts',
+        'aiAssessments',
+        'outboxEvents',
+        'marketingResearchJobs',
+        'marketingResearchSources',
+        'marketingReports',
+        'marketingInsights',
+        'marketingRecommendations',
+        'marketingCampaigns',
+        'marketingExperiments',
+        'marketingAgentLogs',
+      ];
+
+      for (const k of arrayKvKeys) {
+        const incoming = s[k];
+        if (!Array.isArray(incoming) || incoming.length === 0) continue;
+        const existing = this.getKv<Array<Record<string, unknown>>>(k as string, []);
+        const byKey = new Map<string, Record<string, unknown>>();
+        for (let i = 0; i < existing.length; i++) {
+          const item = existing[i];
+          if (!item || typeof item !== 'object') continue;
+          const idKey = String(item.id ?? item.customerId ?? `existing_${i}`);
+          byKey.set(idKey, item);
+        }
+        for (let i = 0; i < incoming.length; i++) {
+          const item = incoming[i] as unknown as Record<string, unknown>;
+          if (!item || typeof item !== 'object') continue;
+          const idKey = String(item.id ?? item.customerId ?? `incoming_${now}_${i}`);
+          byKey.set(idKey, item);
+        }
+        this.setKv(k as string, Array.from(byKey.values()), now);
+      }
+
+      const existingOrderRows = this.db
+        .prepare('SELECT id, order_number FROM orders')
+        .all() as Array<{ id: string; order_number: string }>;
+      const seenOrderIds = new Set<string>(existingOrderRows.map((r) => r.id));
+      const seenOrderNumbers = new Set<string>(existingOrderRows.map((r) => r.order_number));
+
+      const ordersList = Array.isArray(s.orders) ? s.orders : [];
+      for (let i = 0; i < ordersList.length; i++) {
+        const rawOrder = ordersList[i];
+        if (!rawOrder || typeof rawOrder !== 'object') continue;
+        const orderId = String(rawOrder.id || generateId('ord'));
+        if (seenOrderIds.has(orderId)) continue;
+        let orderNumber = String(rawOrder.orderNumber || `ORD-${orderId.slice(-6)}`).trim();
+        if (seenOrderNumbers.has(orderNumber)) {
+          orderNumber = `${orderNumber}-DUP${seenOrderNumbers.size + i + 1}`;
+        }
+        seenOrderIds.add(orderId);
+        seenOrderNumbers.add(orderNumber);
+        this.saveOrder({
+          ...rawOrder,
+          id: orderId,
+          orderNumber,
+          createdAt: Number.isFinite(rawOrder.createdAt) ? rawOrder.createdAt : now,
+          updatedAt: Number.isFinite(rawOrder.updatedAt) ? rawOrder.updatedAt : now,
+          status: rawOrder.status || 'OPEN',
+          archived: Boolean(rawOrder.archived),
+        });
+      }
+
+      const existingShoeRows = this.db
+        .prepare('SELECT id, shoe_code FROM shoes')
+        .all() as Array<{ id: string; shoe_code: string }>;
+      const seenShoeIds = new Set<string>(existingShoeRows.map((r) => r.id));
+      const seenShoeCodes = new Set<string>(existingShoeRows.map((r) => r.shoe_code));
+
+      const shoesList = Array.isArray(s.shoes) ? s.shoes : [];
+      for (let i = 0; i < shoesList.length; i++) {
+        const rawShoe = shoesList[i];
+        if (!rawShoe || typeof rawShoe !== 'object') continue;
+        const orderId = String(rawShoe.orderId || '');
+        if (!seenOrderIds.has(orderId)) continue;
+        const shoeId = String(rawShoe.id || generateId('shoe'));
+        if (seenShoeIds.has(shoeId)) continue;
+        let shoeCode = String(rawShoe.shoeCode || `WO-${shoeId.slice(-6)}`).trim();
+        if (seenShoeCodes.has(shoeCode)) {
+          shoeCode = `${shoeCode}-DUP${seenShoeCodes.size + i + 1}`;
+        }
+        seenShoeIds.add(shoeId);
+        seenShoeCodes.add(shoeCode);
+        this.saveShoe({
+          ...rawShoe,
+          id: shoeId,
+          orderId,
+          shoeCode,
+          serviceCode: rawShoe.serviceCode || 'DEEP_CLEAN',
+          globalQueueSeq: Number.isFinite(rawShoe.globalQueueSeq) ? rawShoe.globalQueueSeq : seenShoeIds.size,
+          queueStatus: rawShoe.queueStatus || 'ACTIVE',
+          archived: Boolean(rawShoe.archived),
+          createdAt: Number.isFinite(rawShoe.createdAt) ? rawShoe.createdAt : now,
+          updatedAt: Number.isFinite(rawShoe.updatedAt) ? rawShoe.updatedAt : now,
+        });
+      }
+
+      const existingAsgRows = this.db
+        .prepare('SELECT id FROM work_assignments')
+        .all() as Array<{ id: string }>;
+      const seenAssignmentIds = new Set<string>(existingAsgRows.map((r) => r.id));
+
+      const assignmentsList = Array.isArray(s.assignments) ? s.assignments : [];
+      for (let i = 0; i < assignmentsList.length; i++) {
+        const rawAsg = assignmentsList[i];
+        if (!rawAsg || typeof rawAsg !== 'object') continue;
+        const orderId = String(rawAsg.orderId || '');
+        const shoeId = String(rawAsg.shoeId || '');
+        if (!seenOrderIds.has(orderId) || !seenShoeIds.has(shoeId)) continue;
+        const asgId = String(rawAsg.id || generateId('asg'));
+        if (seenAssignmentIds.has(asgId)) continue;
+        seenAssignmentIds.add(asgId);
+        const serviceCode = rawAsg.serviceCode || 'DEEP_CLEAN';
+        const stageCode = rawAsg.stageCode || 'STAGE_1';
+        this.saveAssignment({
+          ...rawAsg,
+          id: asgId,
+          orderId,
+          shoeId,
+          serviceCode,
+          stageCode,
+          stageQueueKey: rawAsg.stageQueueKey || `${serviceCode}:${stageCode}`,
+          stageOrder: Number.isFinite(rawAsg.stageOrder) ? rawAsg.stageOrder : 1,
+          queueNumber: Number.isFinite(rawAsg.queueNumber) ? rawAsg.queueNumber : seenAssignmentIds.size,
+          status: rawAsg.status || 'AVAILABLE',
+          archived: Boolean(rawAsg.archived),
+          deadlineMillis: Number.isFinite(rawAsg.deadlineMillis) ? rawAsg.deadlineMillis : now + 3 * 86_400_000,
+          createdAt: Number.isFinite(rawAsg.createdAt) ? rawAsg.createdAt : now,
+          updatedAt: Number.isFinite(rawAsg.updatedAt) ? rawAsg.updatedAt : now,
+        });
+      }
+
+      (Array.isArray(s.stageHistory) ? s.stageHistory : []).forEach((h) => {
+        if (!h || !h.id) return;
+        const entry: StageProgressHistory = {
+          ...h,
+          orderId: String(h.orderId || ''),
+          shoeId: String(h.shoeId || ''),
+          assignmentId: String(h.assignmentId || ''),
+          createdAt: Number.isFinite(h.createdAt) ? h.createdAt : now,
+        };
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO production_stage_history (id, order_id, shoe_id, assignment_id, created_at, data_json)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .run(entry.id, entry.orderId, entry.shoeId, entry.assignmentId, entry.createdAt, JSON.stringify(entry));
+      });
+
+      (Array.isArray(s.qcInspections) ? s.qcInspections : []).forEach((q) => {
+        if (!q || !q.id) return;
+        const qc: QcInspection = {
+          ...q,
+          assignmentId: String(q.assignmentId || ''),
+          shoeId: String(q.shoeId || ''),
+          createdAt: Number.isFinite(q.createdAt) ? q.createdAt : now,
+        };
+        this.db
+          .prepare('INSERT OR IGNORE INTO qc_inspections (id, assignment_id, shoe_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
+          .run(qc.id, qc.assignmentId, qc.shoeId, qc.createdAt, JSON.stringify(qc));
+      });
+
+      (Array.isArray(s.earnings) ? s.earnings : []).forEach((e) => {
+        if (!e || !e.id || !e.assignmentId) return;
+        const earning: TechnicianEarning = {
+          ...e,
+          technicianId: String(e.technicianId || ''),
+          periodMonth: String(e.periodMonth || currentPeriodMonth(now)),
+          createdAt: Number.isFinite(e.createdAt) ? e.createdAt : now,
+        };
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
+          )
+          .run(earning.id, earning.assignmentId, earning.technicianId, earning.periodMonth, earning.createdAt, JSON.stringify(earning));
+      });
+
+      (Array.isArray(s.queueOverrides) ? s.queueOverrides : []).forEach((ov) => {
+        if (!ov || !ov.id) return;
+        const cleanOv: ProductionQueueOverride = {
+          ...ov,
+          workOrderId: String(ov.workOrderId || ''),
+          stageId: String(ov.stageId || ''),
+          oldQueueNumber: Number.isFinite(ov.oldQueueNumber) ? ov.oldQueueNumber : 1,
+          newQueueNumber: Number.isFinite(ov.newQueueNumber) ? ov.newQueueNumber : 1,
+          supervisorId: String(ov.supervisorId || actor.id),
+          reason: String(ov.reason || 'Override'),
+          createdAt: Number.isFinite(ov.createdAt) ? ov.createdAt : now,
+        };
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO production_queue_overrides (id, work_order_id, stage_id, old_queue_number, new_queue_number, supervisor_id, reason, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(
+            cleanOv.id,
+            cleanOv.workOrderId,
+            cleanOv.stageId,
+            cleanOv.oldQueueNumber,
+            cleanOv.newQueueNumber,
+            cleanOv.supervisorId,
+            cleanOv.reason,
+            cleanOv.createdAt,
+            JSON.stringify(cleanOv)
+          );
+      });
+
+      (Array.isArray(s.notifications) ? s.notifications : []).forEach((n, idx) => {
+        if (!n || !n.id) return;
+        const cleanNotif: ProductionNotification = {
+          ...n,
+          userId: String(n.userId || actor.id),
+          workOrderId: String(n.workOrderId || ''),
+          notificationType: n.notificationType || 'QUEUE_TURN_READY',
+          idempotencyKey: String(n.idempotencyKey || `${n.id}_${idx}`),
+          createdAt: Number.isFinite(n.createdAt) ? n.createdAt : now,
+        };
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO notifications (id, user_id, work_order_id, notification_type, is_read, idempotency_key, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(
+            cleanNotif.id,
+            cleanNotif.userId,
+            cleanNotif.workOrderId,
+            cleanNotif.notificationType,
+            cleanNotif.isRead ? 1 : 0,
+            cleanNotif.idempotencyKey,
+            cleanNotif.createdAt,
+            JSON.stringify(cleanNotif)
+          );
+      });
+
+      (Array.isArray(s.productionAuditLogs) ? s.productionAuditLogs : []).forEach((pal) => {
+        if (!pal || !pal.id) return;
+        const cleanPal: ProductionAuditLog = {
+          ...pal,
+          actorId: String(pal.actorId || 'system'),
+          action: String(pal.action || 'LOG'),
+          entityId: String(pal.entityId || 'system'),
+          createdAt: Number.isFinite(pal.createdAt) ? pal.createdAt : now,
+        };
+        this.db
+          .prepare('INSERT OR IGNORE INTO production_audit_logs (id, actor_id, action, entity_id, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(cleanPal.id, cleanPal.actorId, cleanPal.action, cleanPal.entityId, cleanPal.createdAt, JSON.stringify(cleanPal));
+      });
+
+      return this.getFullSnapshot();
+    });
   }
 
   getHealthProbe(): { ok: boolean; queryMs: number; ordersCount: number; stateVersion: number } {
@@ -7628,5 +7849,1755 @@ export class ProductionQueueEngine {
       ordersCount: Number(row?.c ?? 0),
       stateVersion: this.stateVersion,
     };
+  }
+
+  hasDurableWorkshopData(): boolean {
+    try {
+      const ordersCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
+      if (ordersCount > 0) return true;
+      const pinsCount = (this.db.prepare('SELECT COUNT(*) AS c FROM member_pins').get() as { c: number }).c;
+      if (pinsCount > 0) return true;
+      const invites = this.getKv<WorkshopInvite[]>('invites', []);
+      if (invites.length > 0) return true;
+      const members = this.getKv<WorkshopMember[]>('members', []);
+      const defaultEmails = new Set([
+        'shoesre7@gmail.com',
+        'admin.reshoes@gmail.com',
+        'qc.reshoes@gmail.com',
+        'agus.reshoes@gmail.com',
+        'budi.reshoes@gmail.com',
+        'citra.reshoes@gmail.com',
+      ]);
+      const hasCustomMember = members.some((m) => {
+        const em = typeof m?.email === 'string' ? m.email.trim().toLowerCase() : '';
+        return Boolean(
+          (em && !defaultEmails.has(em)) ||
+            (typeof m?.firebaseUid === 'string' && m.firebaseUid.trim().length > 0)
+        );
+      });
+      if (hasCustomMember) return true;
+      const customers = this.getKv<Customer[]>('customers', []);
+      const opex = this.getKv<OperatingExpense[]>('operatingExpenses', []);
+      const cashTx = this.getKv<CashTransaction[]>('cashTransactions', []);
+      const budgets = this.getKv<FinancialBudget[]>('financialBudgets', []);
+      return customers.length > 0 || opex.length > 0 || cashTx.length > 0 || budgets.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  checkpointDatabase(): { ok: boolean; busy: number; log: number; checkpointed: number } {
+    if (this.dbFilePath === ':memory:') {
+      return { ok: true, busy: 0, log: 0, checkpointed: 0 };
+    }
+    try {
+      const row = this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as
+        | { busy?: number; log?: number; checkpointed?: number }
+        | undefined;
+      return {
+        ok: true,
+        busy: Number(row?.busy ?? 0),
+        log: Number(row?.log ?? 0),
+        checkpointed: Number(row?.checkpointed ?? 0),
+      };
+    } catch {
+      return { ok: false, busy: -1, log: -1, checkpointed: -1 };
+    }
+  }
+
+  closeGracefully(): void {
+    try {
+      this.checkpointDatabase();
+    } catch {
+      // Ignore checkpoint errors during shutdown
+    }
+    try {
+      this.db.close();
+    } catch {
+      // Ignore already-closed database
+    }
+  }
+
+  // =========================================================================
+  // OWNER BUSINESS INTELLIGENCE & IDEMPOTENT OUTBOX OPERATIONS
+  // =========================================================================
+
+  private recordOutboxEvent(
+    eventType: BiOutboxEvent['eventType'],
+    aggregateId: string,
+    idempotencyKey: string,
+    payloadSummary: string,
+    now = Date.now()
+  ): boolean {
+    const ev: BiOutboxEvent = {
+      id: generateId('outbox'),
+      eventType,
+      aggregateId,
+      idempotencyKey,
+      payloadSummary,
+      status: 'PROCESSED',
+      processedAt: now,
+      createdAt: now,
+    };
+    const res = this.db
+      .prepare(
+        'INSERT OR IGNORE INTO bi_outbox_events (id, event_type, aggregate_id, idempotency_key, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(ev.id, ev.eventType, ev.aggregateId, ev.idempotencyKey, now, JSON.stringify(ev));
+    if (Number(res.changes) === 0) return false;
+    const list = this.getKv<BiOutboxEvent[]>('outboxEvents', []);
+    this.setKv('outboxEvents', [ev, ...list].slice(0, 500), now);
+    return true;
+  }
+
+  private processBomConsumptionForTrigger(
+    asg: WorkAssignment,
+    policy: BomConsumptionPolicy,
+    actor: WorkshopMember,
+    now = Date.now()
+  ): void {
+    const recipes = this.getKv<ServiceMaterialRecipe[]>('serviceMaterialRecipes', []).filter(
+      (r) => r.active && r.consumptionPolicy === policy
+    );
+    if (recipes.length === 0) return;
+
+    const shoeRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(asg.shoeId) as { data_json: string } | undefined;
+    if (!shoeRow) return;
+    const shoe = JSON.parse(shoeRow.data_json) as Shoe;
+    const catalogCodes = new Set(
+      (shoe.serviceLines ?? []).map((l) => l.serviceCatalogCode).filter(Boolean)
+    );
+    if (shoe.serviceCatalogCode) catalogCodes.add(shoe.serviceCatalogCode);
+
+    const matchingRecipes = recipes.filter(
+      (r) =>
+        catalogCodes.has(r.serviceCatalogCode) &&
+        (!r.stageCode || r.stageCode === asg.stageCode)
+    );
+    if (matchingRecipes.length === 0) return;
+
+    const existingRecords = this.getKv<MaterialConsumptionRecord[]>('materialConsumptionRecords', []);
+    const inventoryItems = this.getKv<InventoryItem[]>('inventoryItems', []);
+    const movements = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+    const nextRecords = [...existingRecords];
+    const nextInv = [...inventoryItems];
+    const nextMovements = [...movements];
+    let changed = false;
+
+    for (const recipe of matchingRecipes) {
+      const idemKey = `bom:${asg.id}:${recipe.id}:${asg.reworkCount}`;
+      if (nextRecords.some((rec) => rec.idempotencyKey === idemKey)) continue;
+      const outboxEventType: BiOutboxEvent['eventType'] =
+        policy === 'ON_STAGE_START'
+          ? 'PRODUCTION_STARTED'
+          : policy === 'ON_QC_APPROVED'
+            ? 'QC_APPROVED'
+            : 'STAGE_COMPLETED';
+      if (!this.recordOutboxEvent(outboxEventType, asg.id, idemKey, `BOM ${recipe.inventoryItemName}`, now)) {
+        continue;
+      }
+
+      const itemIdx = nextInv.findIndex((i) => i.id === recipe.inventoryItemId);
+      const item = itemIdx >= 0 ? nextInv[itemIdx] : undefined;
+      const qty = Math.max(0.01, Number(recipe.standardQtyPerPair) || 1);
+      const unitCost = item ? item.unitCostRp : 0;
+      const totalCost = Math.round(qty * unitCost);
+
+      if (item && itemIdx >= 0) {
+        const before = item.currentStock;
+        const after = Number((before - qty).toFixed(3));
+        nextInv[itemIdx] = { ...item, currentStock: after, updatedAt: now };
+        nextMovements.unshift({
+          id: generateId('mov'),
+          itemId: item.id,
+          itemName: item.name,
+          movementType: 'STOCK_OUT_ORDER',
+          quantityDelta: -qty,
+          stockBefore: before,
+          stockAfter: after,
+          unitCostRp: unitCost,
+          referenceOrderId: asg.orderId,
+          referenceOrderNumber: asg.orderNumber,
+          referenceShoeCode: asg.shoeCode,
+          notes: `Auto BOM (${policy}) tahap ${asg.stageName}`,
+          actorUid: actor.id,
+          actorName: actor.displayName,
+          createdAt: now,
+        });
+      }
+
+      nextRecords.unshift({
+        id: generateId('matc'),
+        recipeId: recipe.id,
+        orderId: asg.orderId,
+        orderNumber: asg.orderNumber,
+        shoeId: asg.shoeId,
+        shoeCode: asg.shoeCode,
+        assignmentId: asg.id,
+        stageCode: asg.stageCode,
+        inventoryItemId: recipe.inventoryItemId,
+        inventoryItemName: recipe.inventoryItemName,
+        standardQty: qty,
+        actualQty: qty,
+        varianceQty: 0,
+        unitCostRp: unitCost,
+        totalCostRp: totalCost,
+        isRework: asg.reworkCount > 0,
+        status: 'CONSUMED',
+        idempotencyKey: idemKey,
+        createdAt: now,
+      });
+      changed = true;
+    }
+
+    if (changed) {
+      this.setKv('materialConsumptionRecords', nextRecords, now);
+      this.setKv('inventoryItems', nextInv, now);
+      this.setKv('inventoryMovements', nextMovements, now);
+    }
+  }
+
+  private processLoyaltyAndReferralOnPayment(
+    order: Order,
+    paymentTx: PaymentTransaction,
+    actor: WorkshopMember,
+    now = Date.now()
+  ): void {
+    if (order.entityType !== 'CUSTOMER' || !order.customerId) return;
+    if (paymentTx.amountRp <= 0) return;
+    const loyCfg = this.getKv<LoyaltyConfig>('loyaltyConfig', this.defaultLoyaltyConfig(now));
+
+    if (loyCfg.enabled && paymentTx.amountRp > 0) {
+      const eligible = !(loyCfg.excludeDiscountedOrders && order.discountRp > 0) && order.totalBillRp >= loyCfg.minSpendForPointsRp;
+      const pts = eligible ? Math.floor(paymentTx.amountRp / Math.max(1, loyCfg.pointsPerRp)) : 0;
+      const idemKey = `loy_earn:${paymentTx.id}`;
+      const txs = this.getKv<LoyaltyTransaction[]>('loyaltyTransactions', []);
+      if (pts > 0 && !txs.some((t) => t.idempotencyKey === idemKey) && this.recordOutboxEvent('PAYMENT_RECEIVED', paymentTx.id, idemKey, `Loyalty +${pts} pts (${order.orderNumber})`, now)) {
+        const memberships = this.getKv<CustomerMembership[]>('customerMemberships', []);
+        const idx = memberships.findIndex((m) => m.customerId === order.customerId);
+        const cur: CustomerMembership =
+          idx >= 0
+            ? memberships[idx]
+            : {
+                customerId: order.customerId,
+                customerName: order.customerName,
+                tier: 'REGULAR',
+                pointsBalance: 0,
+                lifetimePointsEarned: 0,
+                lifetimePointsRedeemed: 0,
+                updatedAt: now,
+              };
+        const nextBalance = cur.pointsBalance + pts;
+        const nextLifetime = cur.lifetimePointsEarned + pts;
+        const nextMember: CustomerMembership = {
+          ...cur,
+          pointsBalance: nextBalance,
+          lifetimePointsEarned: nextLifetime,
+          tier: resolveLoyaltyTier(nextLifetime, loyCfg),
+          lastEarnedAt: now,
+          expiresAt: now + loyCfg.pointExpiryDays * 86_400_000,
+          updatedAt: now,
+        };
+        const nextMemberships = idx >= 0 ? memberships.map((m, i) => (i === idx ? nextMember : m)) : [nextMember, ...memberships];
+        this.setKv('customerMemberships', nextMemberships, now);
+        this.setKv(
+          'loyaltyTransactions',
+          [
+            {
+              id: generateId('ltx'),
+              customerId: order.customerId,
+              orderId: order.id,
+              paymentTransactionId: paymentTx.id,
+              txType: 'EARN_PAID_ORDER',
+              pointsDelta: pts,
+              balanceAfter: nextBalance,
+              notes: `Poin pembayaran ${order.orderNumber} (Rp${paymentTx.amountRp.toLocaleString('id-ID')})`,
+              idempotencyKey: idemKey,
+              actorName: actor.displayName,
+              createdAt: now,
+            },
+            ...txs,
+          ],
+          now
+        );
+      }
+    }
+
+    // Auto-qualify matching Referral if order is PAID and meets min threshold
+    if (order.paymentStatus === 'PAID') {
+      const referrals = this.getKv<ReferralRecord[]>('referralRecords', []);
+      const refIdx = referrals.findIndex(
+        (r) =>
+          (r.status === 'CREATED' || r.status === 'REGISTERED') &&
+          ((r.referredCustomerId && r.referredCustomerId === order.customerId) ||
+            (r.referredPhone && order.customerPhone && r.referredPhone === order.customerPhone))
+      );
+      if (refIdx >= 0) {
+        const ref = referrals[refIdx];
+        const isSelfReferral =
+          ref.referrerCustomerId === order.customerId ||
+          (order.customerPhone && ref.referrerPhone && ref.referrerPhone === order.customerPhone);
+        if (isSelfReferral) {
+          referrals[refIdx] = {
+            ...ref,
+            status: 'REJECTED',
+            rejectionReason: 'Terdeteksi self-referral (pelanggan pengajak & terajak sama).',
+            updatedAt: now,
+          };
+          this.setKv('referralRecords', referrals, now);
+        } else if (order.totalBillRp >= ref.minQualifyingOrderRp) {
+          referrals[refIdx] = {
+            ...ref,
+            referredCustomerId: order.customerId,
+            referredName: order.customerName,
+            qualifyingOrderId: order.id,
+            qualifyingOrderNumber: order.orderNumber,
+            status: 'QUALIFIED',
+            qualifiedAt: now,
+            updatedAt: now,
+          };
+          this.setKv('referralRecords', referrals, now);
+        }
+      }
+    }
+  }
+
+  private reverseLoyaltyOnPaymentReversal(
+    order: Order,
+    origTx: PaymentTransaction,
+    reversalTx: PaymentTransaction,
+    actor: WorkshopMember,
+    now = Date.now()
+  ): void {
+    if (!order.customerId) return;
+    const idemKey = `loy_rev:${origTx.id}`;
+    const txs = this.getKv<LoyaltyTransaction[]>('loyaltyTransactions', []);
+    if (txs.some((t) => t.idempotencyKey === idemKey)) return;
+
+    const origEarn = txs.find((t) => t.paymentTransactionId === origTx.id && t.txType === 'EARN_PAID_ORDER');
+    if (origEarn && origEarn.pointsDelta > 0) {
+      this.recordOutboxEvent('PAYMENT_REVERSED', reversalTx.id, idemKey, `Reverse loyalty ${order.orderNumber}`, now);
+      const loyCfg = this.getKv<LoyaltyConfig>('loyaltyConfig', this.defaultLoyaltyConfig(now));
+      const memberships = this.getKv<CustomerMembership[]>('customerMemberships', []);
+      const idx = memberships.findIndex((m) => m.customerId === order.customerId);
+      if (idx >= 0) {
+        const cur = memberships[idx];
+        const nextBalance = Math.max(0, cur.pointsBalance - origEarn.pointsDelta);
+        const nextLifetime = Math.max(0, cur.lifetimePointsEarned - origEarn.pointsDelta);
+        memberships[idx] = {
+          ...cur,
+          pointsBalance: nextBalance,
+          lifetimePointsEarned: nextLifetime,
+          tier: resolveLoyaltyTier(nextLifetime, loyCfg),
+          updatedAt: now,
+        };
+        this.setKv('customerMemberships', memberships, now);
+        this.setKv(
+          'loyaltyTransactions',
+          [
+            {
+              id: generateId('ltx'),
+              customerId: order.customerId,
+              orderId: order.id,
+              paymentTransactionId: reversalTx.id,
+              txType: 'REVERSAL_DEDUCT',
+              pointsDelta: -origEarn.pointsDelta,
+              balanceAfter: nextBalance,
+              notes: `Reversal poin karena ${reversalTx.transactionType} transaksi ${origTx.id}`,
+              idempotencyKey: idemKey,
+              actorName: actor.displayName,
+              createdAt: now,
+            },
+            ...txs,
+          ],
+          now
+        );
+      }
+    }
+  }
+
+  upsertCashAccount(
+    actorId: string | undefined,
+    input: { id?: string; name: string; accountType: CashAccountType; openingBalanceRp: number; notes?: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    if (!input.name?.trim()) throw new QueueEngineError(400, 'INVALID_ACCOUNT', 'Nama akun kas wajib diisi.');
+    return this.runTx(() => {
+      const now = Date.now();
+      const accounts = this.getKv<CashAccount[]>('cashAccounts', this.defaultCashAccounts(now));
+      const idx = input.id ? accounts.findIndex((a) => a.id === input.id) : -1;
+      const saved: CashAccount =
+        idx >= 0
+          ? {
+              ...accounts[idx],
+              name: input.name.trim(),
+              accountType: input.accountType,
+              openingBalanceRp: Math.round(input.openingBalanceRp || 0),
+              currentBalanceRp: Math.round(input.openingBalanceRp || 0),
+              notes: input.notes?.trim() || null,
+              updatedAt: now,
+            }
+          : {
+              id: generateId('cacc'),
+              name: input.name.trim(),
+              accountType: input.accountType,
+              openingBalanceRp: Math.round(input.openingBalanceRp || 0),
+              currentBalanceRp: Math.round(input.openingBalanceRp || 0),
+              active: true,
+              notes: input.notes?.trim() || null,
+              createdAt: now,
+              updatedAt: now,
+            };
+      const next = idx >= 0 ? accounts.map((a, i) => (i === idx ? saved : a)) : [...accounts, saved];
+      this.setKv('cashAccounts', next, now);
+      this.insertAuditLog(actor, 'UPSERT_CASH_ACCOUNT', 'CashAccount', saved.id, `Akun kas ${saved.name} diperbarui`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  recordCashTransaction(
+    actorId: string | undefined,
+    input: {
+      accountId: string;
+      direction: CashTransactionDirection;
+      category: CashTransactionCategory;
+      amountRp: number;
+      transactionDateMillis?: number;
+      notes: string;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    const amt = Math.round(Number(input.amountRp) || 0);
+    if (amt <= 0) throw new QueueEngineError(400, 'INVALID_AMOUNT', 'Nominal arus kas harus lebih besar dari Rp0.');
+    return this.runTx(() => {
+      const now = Date.now();
+      const accounts = this.getKv<CashAccount[]>('cashAccounts', this.defaultCashAccounts(now));
+      const acc = accounts.find((a) => a.id === input.accountId) ?? accounts[0];
+      if (!acc) throw new QueueEngineError(404, 'CASH_ACCOUNT_NOT_FOUND', 'Akun kas tidak ditemukan.');
+      const txs = this.getKv<CashTransaction[]>('cashTransactions', []);
+      const entry: CashTransaction = {
+        id: generateId('ctx'),
+        accountId: acc.id,
+        accountName: acc.name,
+        direction: input.direction,
+        category: input.category,
+        amountRp: amt,
+        transactionDateMillis: input.transactionDateMillis || now,
+        notes: input.notes?.trim() || input.category,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        createdAt: now,
+      };
+      this.setKv('cashTransactions', [entry, ...txs], now);
+      this.insertAuditLog(actor, 'RECORD_CASH_TX', 'CashTransaction', entry.id, `${entry.direction} Rp${amt.toLocaleString('id-ID')} (${entry.notes})`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  createFinancialBudget(
+    actorId: string | undefined,
+    input: {
+      title: string;
+      periodKey: string;
+      periodType: BudgetPeriodType;
+      targetType: BudgetTargetType;
+      categoryCode: string;
+      costCenter: string;
+      budgetAmountRp: number;
+      notes?: string;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    if (!input.title?.trim() || !input.periodKey?.trim()) {
+      throw new QueueEngineError(400, 'INVALID_BUDGET', 'Judul dan periode anggaran wajib diisi.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const budgets = this.getKv<FinancialBudget[]>('financialBudgets', []);
+      const budget: FinancialBudget = {
+        id: generateId('bdg'),
+        title: input.title.trim(),
+        periodKey: input.periodKey.trim(),
+        periodType: input.periodType,
+        targetType: input.targetType,
+        categoryCode: input.categoryCode,
+        costCenter: input.costCenter || 'WORKSHOP',
+        budgetAmountRp: Math.max(0, Math.round(Number(input.budgetAmountRp) || 0)),
+        status: 'DRAFT',
+        notes: input.notes?.trim() || null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.setKv('financialBudgets', [budget, ...budgets], now);
+      this.insertAuditLog(actor, 'CREATE_BUDGET', 'FinancialBudget', budget.id, `Budget ${budget.title} (${budget.periodKey}) dibuat`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  approveFinancialBudget(actorId: string | undefined, budgetId: string, lock = true): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const budgets = this.getKv<FinancialBudget[]>('financialBudgets', []);
+      const idx = budgets.findIndex((b) => b.id === budgetId);
+      if (idx < 0) throw new QueueEngineError(404, 'BUDGET_NOT_FOUND', 'Budget tidak ditemukan.');
+      const nextStatus: BudgetStatus = lock ? 'LOCKED' : 'APPROVED';
+      budgets[idx] = {
+        ...budgets[idx],
+        status: nextStatus,
+        approvedById: actor.id,
+        approvedByName: actor.displayName,
+        approvedAt: now,
+        updatedAt: now,
+      };
+      this.setKv('financialBudgets', budgets, now);
+      this.insertAuditLog(actor, 'APPROVE_BUDGET', 'FinancialBudget', budgetId, `Budget ${budgets[idx].title} disetujui (${nextStatus})`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  reviseFinancialBudget(
+    actorId: string | undefined,
+    budgetId: string,
+    input: { newAmountRp: number; reason: string; forceOverride?: boolean }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    const reason = (input.reason || '').trim();
+    if (!reason) throw new QueueEngineError(400, 'REVISION_REASON_REQUIRED', 'Alasan revisi anggaran wajib diisi untuk audit trail.');
+    return this.runTx(() => {
+      const now = Date.now();
+      const budgets = this.getKv<FinancialBudget[]>('financialBudgets', []);
+      const idx = budgets.findIndex((b) => b.id === budgetId);
+      if (idx < 0) throw new QueueEngineError(404, 'BUDGET_NOT_FOUND', 'Budget tidak ditemukan.');
+      const target = budgets[idx];
+      if ((target.status === 'APPROVED' || target.status === 'LOCKED') && !input.forceOverride) {
+        throw new QueueEngineError(
+          409,
+          'BUDGET_LOCKED',
+          'Anggaran berstatus APPROVED/LOCKED tidak dapat diubah langsung. Gunakan alur Revisi Resmi dengan alasan tertulis.'
+        );
+      }
+      const nextAmt = Math.max(0, Math.round(Number(input.newAmountRp) || 0));
+      const rev: BudgetRevision = {
+        id: generateId('brevs'),
+        budgetId: target.id,
+        previousAmountRp: target.budgetAmountRp,
+        newAmountRp: nextAmt,
+        reason,
+        revisedById: actor.id,
+        revisedByName: actor.displayName,
+        createdAt: now,
+      };
+      const revs = this.getKv<BudgetRevision[]>('budgetRevisions', []);
+      this.setKv('budgetRevisions', [rev, ...revs], now);
+      budgets[idx] = { ...target, budgetAmountRp: nextAmt, updatedAt: now };
+      this.setKv('financialBudgets', budgets, now);
+      this.insertAuditLog(actor, 'REVISE_BUDGET', 'FinancialBudget', target.id, `Revisi budget ${target.title}: Rp${target.budgetAmountRp} -> Rp${nextAmt} (${reason})`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateTechScoreWeights(actorId: string | undefined, weights: Partial<TechScoreWeights>): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const cur = this.getKv<TechScoreWeights>('techScoreWeights', this.defaultTechScoreWeights(now));
+      const next: TechScoreWeights = { ...cur, ...weights, updatedAt: now };
+      this.setKv('techScoreWeights', next, now);
+      this.insertAuditLog(actor, 'UPDATE_TECH_WEIGHTS', 'TechScoreWeights', 'weights', 'Bobot KPI performa teknisi diperbarui');
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateCapacityConfig(actorId: string | undefined, cfg: Partial<CapacityConfig>): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const cur = this.getKv<CapacityConfig>('capacityConfig', this.defaultCapacityConfig(now));
+      const next: CapacityConfig = { ...cur, ...cfg, updatedAt: now };
+      this.setKv('capacityConfig', next, now);
+      this.insertAuditLog(actor, 'UPDATE_CAPACITY_CONFIG', 'CapacityConfig', 'capacity', 'Konfigurasi kapasitas workshop diperbarui');
+      return this.getFullSnapshot();
+    });
+  }
+
+  upsertBomRecipe(
+    actorId: string | undefined,
+    input: {
+      id?: string;
+      serviceCatalogCode: string;
+      serviceName: string;
+      stageCode?: string | null;
+      inventoryItemId: string;
+      standardQtyPerPair: number;
+      consumptionPolicy: BomConsumptionPolicy;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const recipes = this.getKv<ServiceMaterialRecipe[]>('serviceMaterialRecipes', []);
+      const inv = this.getKv<InventoryItem[]>('inventoryItems', []).find((i) => i.id === input.inventoryItemId);
+      if (!inv) throw new QueueEngineError(404, 'INVENTORY_NOT_FOUND', 'Item inventaris tidak ditemukan.');
+      const idx = input.id ? recipes.findIndex((r) => r.id === input.id) : -1;
+      const saved: ServiceMaterialRecipe = {
+        id: idx >= 0 ? recipes[idx].id : generateId('bom'),
+        serviceCatalogCode: input.serviceCatalogCode,
+        serviceName: input.serviceName,
+        stageCode: input.stageCode || null,
+        inventoryItemId: inv.id,
+        inventoryItemName: inv.name,
+        standardQtyPerPair: Math.max(0.01, Number(input.standardQtyPerPair) || 1),
+        unit: inv.unit,
+        consumptionPolicy: input.consumptionPolicy,
+        active: true,
+        updatedAt: now,
+      };
+      const next = idx >= 0 ? recipes.map((r, i) => (i === idx ? saved : r)) : [saved, ...recipes];
+      this.setKv('serviceMaterialRecipes', next, now);
+      this.insertAuditLog(actor, 'UPSERT_BOM_RECIPE', 'ServiceMaterialRecipe', saved.id, `Resep BOM ${saved.serviceName} -> ${saved.inventoryItemName}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  deleteBomRecipe(actorId: string | undefined, recipeId: string): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const recipes = this.getKv<ServiceMaterialRecipe[]>('serviceMaterialRecipes', []);
+      this.setKv('serviceMaterialRecipes', recipes.filter((r) => r.id !== recipeId), now);
+      this.insertAuditLog(actor, 'DELETE_BOM_RECIPE', 'ServiceMaterialRecipe', recipeId, 'Resep BOM dihapus');
+      return this.getFullSnapshot();
+    });
+  }
+
+  reverseMaterialConsumption(actorId: string | undefined, consumptionId: string, reason: string): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    const cleaned = (reason || '').trim();
+    if (!cleaned) throw new QueueEngineError(400, 'REASON_REQUIRED', 'Alasan reversal pemakaian material wajib diisi.');
+    return this.runTx(() => {
+      const now = Date.now();
+      const records = this.getKv<MaterialConsumptionRecord[]>('materialConsumptionRecords', []);
+      const idx = records.findIndex((r) => r.id === consumptionId);
+      if (idx < 0) throw new QueueEngineError(404, 'CONSUMPTION_NOT_FOUND', 'Catatan pemakaian material tidak ditemukan.');
+      const target = records[idx];
+      if (target.status === 'REVERSED') {
+        throw new QueueEngineError(409, 'ALREADY_REVERSED', 'Pemakaian material ini sudah di-reversal.');
+      }
+
+      records[idx] = {
+        ...target,
+        status: 'REVERSED',
+        reversedById: actor.id,
+        reverseReason: cleaned,
+        reversedAt: now,
+      };
+      this.setKv('materialConsumptionRecords', records, now);
+
+      const inv = this.getKv<InventoryItem[]>('inventoryItems', []);
+      const itemIdx = inv.findIndex((i) => i.id === target.inventoryItemId);
+      if (itemIdx >= 0) {
+        const before = inv[itemIdx].currentStock;
+        const after = Number((before + target.actualQty).toFixed(3));
+        inv[itemIdx] = { ...inv[itemIdx], currentStock: after, updatedAt: now };
+        this.setKv('inventoryItems', inv, now);
+        const movs = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+        this.setKv(
+          'inventoryMovements',
+          [
+            {
+              id: generateId('mov'),
+              itemId: inv[itemIdx].id,
+              itemName: inv[itemIdx].name,
+              movementType: 'ADJUSTMENT',
+              quantityDelta: target.actualQty,
+              stockBefore: before,
+              stockAfter: after,
+              unitCostRp: target.unitCostRp,
+              referenceOrderId: target.orderId,
+              referenceOrderNumber: target.orderNumber,
+              referenceShoeCode: target.shoeCode,
+              notes: `Reversal BOM (${cleaned})`,
+              actorUid: actor.id,
+              actorName: actor.displayName,
+              createdAt: now,
+            },
+            ...movs,
+          ],
+          now
+        );
+      }
+
+      this.insertAuditLog(actor, 'REVERSE_MATERIAL_CONSUMPTION', 'MaterialConsumptionRecord', consumptionId, `Reversal BOM ${target.inventoryItemName}: ${cleaned}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  adjustMaterialConsumptionActual(
+    actorId: string | undefined,
+    consumptionId: string,
+    input: { actualQty: number; notes?: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    const nextQtyRaw = Number(input.actualQty);
+    if (!Number.isFinite(nextQtyRaw) || nextQtyRaw < 0) {
+      throw new QueueEngineError(400, 'INVALID_ACTUAL_QTY', 'Jumlah pemakaian aktual wajib bernilai 0 atau lebih.');
+    }
+    const nextActual = Number(nextQtyRaw.toFixed(3));
+    const cleanedNotes = input.notes?.trim() || 'Penyesuaian pemakaian aktual material di workshop';
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const records = this.getKv<MaterialConsumptionRecord[]>('materialConsumptionRecords', []);
+      const idx = records.findIndex((r) => r.id === consumptionId);
+      if (idx < 0) {
+        throw new QueueEngineError(404, 'CONSUMPTION_NOT_FOUND', 'Catatan pemakaian material tidak ditemukan.');
+      }
+      const target = records[idx];
+      if (target.status === 'REVERSED') {
+        throw new QueueEngineError(409, 'ALREADY_REVERSED', 'Catatan pemakaian yang sudah di-reversal tidak dapat disesuaikan.');
+      }
+
+      const deltaActual = Number((nextActual - target.actualQty).toFixed(3));
+      const varianceQty = Number((nextActual - target.standardQty).toFixed(3));
+      const totalCostRp = Math.round(nextActual * target.unitCostRp);
+
+      records[idx] = {
+        ...target,
+        actualQty: nextActual,
+        varianceQty,
+        totalCostRp,
+        adjustmentNotes: cleanedNotes,
+        adjustedAt: now,
+      };
+      this.setKv('materialConsumptionRecords', records, now);
+
+      if (deltaActual !== 0) {
+        const inv = this.getKv<InventoryItem[]>('inventoryItems', []);
+        const itemIdx = inv.findIndex((i) => i.id === target.inventoryItemId);
+        if (itemIdx >= 0) {
+          const before = inv[itemIdx].currentStock;
+          const after = Number((before - deltaActual).toFixed(3));
+          inv[itemIdx] = { ...inv[itemIdx], currentStock: after, updatedAt: now };
+          this.setKv('inventoryItems', inv, now);
+
+          const movs = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+          this.setKv(
+            'inventoryMovements',
+            [
+              {
+                id: generateId('mov'),
+                itemId: inv[itemIdx].id,
+                itemName: inv[itemIdx].name,
+                movementType: 'ADJUSTMENT',
+                quantityDelta: -deltaActual,
+                stockBefore: before,
+                stockAfter: after,
+                unitCostRp: target.unitCostRp,
+                referenceOrderId: target.orderId,
+                referenceOrderNumber: target.orderNumber,
+                referenceShoeCode: target.shoeCode,
+                notes: `Penyesuaian Aktual BOM (${target.actualQty} -> ${nextActual}): ${cleanedNotes}`,
+                actorUid: actor.id,
+                actorName: actor.displayName,
+                createdAt: now,
+              },
+              ...movs,
+            ],
+            now
+          );
+        }
+      }
+
+      this.insertAuditLog(
+        actor,
+        'ADJUST_MATERIAL_CONSUMPTION',
+        'MaterialConsumptionRecord',
+        consumptionId,
+        `Aktual BOM ${target.inventoryItemName} (${target.shoeCode}): ${target.actualQty} -> ${nextActual} (var ${varianceQty >= 0 ? '+' : ''}${varianceQty})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  upsertSopTemplate(
+    actorId: string | undefined,
+    input: { id?: string; serviceCode: ServiceCode; stageCode: string; title: string; items: SopTemplate['items'] }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    if (!input.title?.trim() || !input.items?.length) {
+      throw new QueueEngineError(400, 'INVALID_SOP', 'Judul SOP dan minimal 1 item checklist wajib diisi.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const tpls = this.getKv<SopTemplate[]>('sopTemplates', this.defaultSopTemplates(now));
+      const existing = input.id ? tpls.find((t) => t.id === input.id) : undefined;
+      const saved: SopTemplate = {
+        id: existing ? existing.id : generateId('sop'),
+        serviceCode: input.serviceCode,
+        stageCode: input.stageCode.trim().toUpperCase(),
+        title: input.title.trim(),
+        version: existing ? existing.version + 1 : 1,
+        items: input.items,
+        active: true,
+        createdAt: existing ? existing.createdAt : now,
+        updatedAt: now,
+      };
+      const next = existing ? tpls.map((t) => (t.id === existing.id ? saved : t)) : [saved, ...tpls];
+      this.setKv('sopTemplates', next, now);
+      this.insertAuditLog(actor, 'UPSERT_SOP_TEMPLATE', 'SopTemplate', saved.id, `SOP ${saved.title} v${saved.version}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  recordSopExecution(
+    actorId: string | undefined,
+    input: {
+      templateId: string;
+      assignmentId: string;
+      checks: SopExecutionCheckResult[];
+      completed: boolean;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const tpl = this.getKv<SopTemplate[]>('sopTemplates', this.defaultSopTemplates(now)).find((t) => t.id === input.templateId);
+      if (!tpl) throw new QueueEngineError(404, 'SOP_NOT_FOUND', 'Template SOP tidak ditemukan.');
+
+      const asgRow = this.db.prepare('SELECT data_json FROM work_assignments WHERE id = ?').get(input.assignmentId) as { data_json: string } | undefined;
+      if (!asgRow) throw new QueueEngineError(404, 'TASK_NOT_FOUND', 'Tahapan produksi tidak ditemukan.');
+      const asg = JSON.parse(asgRow.data_json) as WorkAssignment;
+
+      const records = this.getKv<SopExecutionRecord[]>('sopExecutionRecords', []);
+      const existingIdx = records.findIndex((r) => r.assignmentId === asg.id && r.templateId === tpl.id);
+      if (existingIdx >= 0 && records[existingIdx].snapshotLocked) {
+        throw new QueueEngineError(409, 'SOP_SNAPSHOT_LOCKED', 'SOP yang telah selesai & dikunci tidak dapat diubah.');
+      }
+
+      const missingMandatory = input.completed && input.checks.some((c) => c.mandatory && !c.checked);
+      if (missingMandatory) {
+        throw new QueueEngineError(400, 'SOP_MANDATORY_INCOMPLETE', 'Semua poin wajib checklist SOP harus dicentang sebelum diselesaikan.');
+      }
+
+      const exec: SopExecutionRecord = {
+        id: existingIdx >= 0 ? records[existingIdx].id : generateId('sopexec'),
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        orderId: asg.orderId,
+        shoeId: asg.shoeId,
+        shoeCode: asg.shoeCode,
+        assignmentId: asg.id,
+        stageCode: asg.stageCode,
+        technicianId: asg.technicianId || actor.id,
+        technicianName: asg.technicianName || actor.displayName,
+        checks: input.checks,
+        completed: input.completed,
+        completedAt: input.completed ? now : null,
+        qcVerified: existingIdx >= 0 ? records[existingIdx].qcVerified : false,
+        snapshotLocked: input.completed,
+        createdAt: existingIdx >= 0 ? records[existingIdx].createdAt : now,
+      };
+      const next = existingIdx >= 0 ? records.map((r, i) => (i === existingIdx ? exec : r)) : [exec, ...records];
+      this.setKv('sopExecutionRecords', next, now);
+      return this.getFullSnapshot();
+    });
+  }
+
+  verifySopExecutionQc(actorId: string | undefined, executionId: string): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const records = this.getKv<SopExecutionRecord[]>('sopExecutionRecords', []);
+      const idx = records.findIndex((r) => r.id === executionId);
+      if (idx < 0) throw new QueueEngineError(404, 'SOP_EXEC_NOT_FOUND', 'Eksekusi SOP tidak ditemukan.');
+      records[idx] = {
+        ...records[idx],
+        qcVerified: true,
+        qcVerifiedById: actor.id,
+        qcVerifiedByName: actor.displayName,
+        qcVerifiedAt: now,
+        snapshotLocked: true,
+      };
+      this.setKv('sopExecutionRecords', records, now);
+      return this.getFullSnapshot();
+    });
+  }
+
+  createDeliveryJob(
+    actorId: string | undefined,
+    input: {
+      orderId: string;
+      pickupAddress: string;
+      deliveryAddress: string;
+      zoneLabel?: string;
+      courierType: DeliveryCourierType;
+      courierName: string;
+      courierPhone?: string;
+      deliveryFeeRp: number;
+      scheduledAtMillis?: number;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const orderRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(input.orderId) as { data_json: string } | undefined;
+      if (!orderRow) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
+      const order = JSON.parse(orderRow.data_json) as Order;
+      const now = Date.now();
+      const jobs = this.getKv<DeliveryJob[]>('deliveryJobs', []);
+      const initialStatus: DeliveryJobStatus = input.scheduledAtMillis ? 'SCHEDULED' : 'REQUESTED';
+      const initialHistory: DeliveryStatusHistoryItem[] = [
+        {
+          status: initialStatus,
+          timestamp: now,
+          actorName: actor.displayName,
+          notes: input.zoneLabel?.trim() ? `Zona ${input.zoneLabel.trim()}` : 'Jadwal pickup/delivery dibuat',
+        },
+      ];
+      const job: DeliveryJob = {
+        id: generateId('dlv'),
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        customerId: order.customerId ?? null,
+        customerName: order.customerName,
+        pickupAddress: input.pickupAddress.trim() || '-',
+        deliveryAddress: input.deliveryAddress.trim() || '-',
+        zoneLabel: input.zoneLabel?.trim() || null,
+        courierType: input.courierType,
+        courierName: input.courierName.trim() || 'Kurir Internal',
+        courierPhone: input.courierPhone?.trim() || null,
+        trackingCode: `TRK-${order.orderNumber}-${String(jobs.length + 1).padStart(3, '0')}`,
+        deliveryFeeRp: Math.max(0, Math.round(Number(input.deliveryFeeRp) || 0)),
+        status: initialStatus,
+        statusHistory: initialHistory,
+        scheduledAtMillis: input.scheduledAtMillis ?? null,
+        updatedByName: actor.displayName,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.setKv('deliveryJobs', [job, ...jobs], now);
+      this.insertAuditLog(actor, 'CREATE_DELIVERY_JOB', 'DeliveryJob', job.id, `Pengiriman ${job.trackingCode} (${order.orderNumber})`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateDeliveryJobStatus(
+    actorId: string | undefined,
+    jobId: string,
+    input: { status: DeliveryJobStatus; proofNotes?: string; failureReason?: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const jobs = this.getKv<DeliveryJob[]>('deliveryJobs', []);
+      const idx = jobs.findIndex((j) => j.id === jobId);
+      if (idx < 0) throw new QueueEngineError(404, 'DELIVERY_NOT_FOUND', 'Jadwal antar-jemput tidak ditemukan.');
+      const cur = jobs[idx];
+      if (cur.status === 'DELIVERED' || cur.status === 'CANCELLED') {
+        throw new QueueEngineError(409, 'DELIVERY_TERMINAL', `Pengiriman sudah berstatus final (${cur.status}).`);
+      }
+      const existingHistory = cur.statusHistory ?? [
+        {
+          status: cur.status,
+          timestamp: cur.createdAt,
+          actorName: cur.updatedByName || 'System',
+          notes: 'Status awal',
+        },
+      ];
+      const nextHistory: DeliveryStatusHistoryItem[] = [
+        ...existingHistory,
+        {
+          status: input.status,
+          timestamp: now,
+          actorName: actor.displayName,
+          notes: input.failureReason?.trim() || input.proofNotes?.trim() || null,
+        },
+      ];
+      const next: DeliveryJob = {
+        ...cur,
+        status: input.status,
+        statusHistory: nextHistory,
+        pickedUpAtMillis: input.status === 'PICKED_UP' ? (cur.pickedUpAtMillis ?? now) : cur.pickedUpAtMillis,
+        deliveredAtMillis: input.status === 'DELIVERED' ? now : cur.deliveredAtMillis,
+        proofNotes: input.proofNotes?.trim() || cur.proofNotes || null,
+        failureReason: input.status === 'FAILED' ? (input.failureReason?.trim() || cur.failureReason || 'Gagal antar') : (input.failureReason?.trim() || cur.failureReason || null),
+        updatedByName: actor.displayName,
+        updatedAt: now,
+      };
+      jobs[idx] = next;
+      this.setKv('deliveryJobs', jobs, now);
+      if (next.status === 'DELIVERED') {
+        this.recordOutboxEvent('DELIVERY_COMPLETED', next.id, `dlv_done:${next.id}`, `Delivered ${next.orderNumber}`, now);
+      }
+      this.insertAuditLog(actor, 'UPDATE_DELIVERY_STATUS', 'DeliveryJob', next.id, `${next.trackingCode} -> ${next.status}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateLoyaltyConfig(actorId: string | undefined, patch: Partial<LoyaltyConfig>): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const cur = this.getKv<LoyaltyConfig>('loyaltyConfig', this.defaultLoyaltyConfig(now));
+      const next: LoyaltyConfig = { ...cur, ...patch, updatedAt: now };
+      this.setKv('loyaltyConfig', next, now);
+      this.insertAuditLog(actor, 'UPDATE_LOYALTY_CONFIG', 'LoyaltyConfig', 'loyalty', 'Konfigurasi loyalty & membership diperbarui');
+      return this.getFullSnapshot();
+    });
+  }
+
+  adjustOrRedeemLoyaltyPoints(
+    actorId: string | undefined,
+    input: { customerId: string; mode: 'OWNER_ADJUST' | 'REDEEM'; pointsDelta: number; notes: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const loyCfg = this.getKv<LoyaltyConfig>('loyaltyConfig', this.defaultLoyaltyConfig(now));
+      const customers = this.getKv<Customer[]>('customers', []);
+      const cust = customers.find((c) => c.id === input.customerId);
+      if (!cust) throw new QueueEngineError(404, 'CUSTOMER_NOT_FOUND', 'Pelanggan tidak ditemukan.');
+
+      const memberships = this.getKv<CustomerMembership[]>('customerMemberships', []);
+      const idx = memberships.findIndex((m) => m.customerId === cust.id);
+      const cur: CustomerMembership =
+        idx >= 0
+          ? memberships[idx]
+          : {
+              customerId: cust.id,
+              customerName: cust.name,
+              tier: 'REGULAR',
+              pointsBalance: 0,
+              lifetimePointsEarned: 0,
+              lifetimePointsRedeemed: 0,
+              updatedAt: now,
+            };
+
+      const rawDelta = Math.round(Number(input.pointsDelta) || 0);
+      const effectiveDelta = input.mode === 'REDEEM' ? -Math.abs(rawDelta) : rawDelta;
+      if (effectiveDelta === 0) throw new QueueEngineError(400, 'INVALID_POINTS', 'Jumlah poin tidak boleh 0.');
+      if (cur.pointsBalance + effectiveDelta < 0) {
+        throw new QueueEngineError(400, 'INSUFFICIENT_POINTS', `Saldo poin (${cur.pointsBalance}) tidak cukup untuk pengurangan/penukaran.`);
+      }
+
+      const nextBalance = cur.pointsBalance + effectiveDelta;
+      const nextLifetimeEarned = effectiveDelta > 0 ? cur.lifetimePointsEarned + effectiveDelta : cur.lifetimePointsEarned;
+      const nextLifetimeRedeemed = input.mode === 'REDEEM' ? cur.lifetimePointsRedeemed + Math.abs(effectiveDelta) : cur.lifetimePointsRedeemed;
+
+      const nextMember: CustomerMembership = {
+        ...cur,
+        pointsBalance: nextBalance,
+        lifetimePointsEarned: nextLifetimeEarned,
+        lifetimePointsRedeemed: nextLifetimeRedeemed,
+        tier: resolveLoyaltyTier(nextLifetimeEarned, loyCfg),
+        updatedAt: now,
+      };
+      this.setKv('customerMemberships', idx >= 0 ? memberships.map((m, i) => (i === idx ? nextMember : m)) : [nextMember, ...memberships], now);
+
+      const txs = this.getKv<LoyaltyTransaction[]>('loyaltyTransactions', []);
+      this.setKv(
+        'loyaltyTransactions',
+        [
+          {
+            id: generateId('ltx'),
+            customerId: cust.id,
+            txType: input.mode,
+            pointsDelta: effectiveDelta,
+            balanceAfter: nextBalance,
+            notes: input.notes?.trim() || input.mode,
+            idempotencyKey: generateId('loy_manual'),
+            actorName: actor.displayName,
+            createdAt: now,
+          },
+          ...txs,
+        ],
+        now
+      );
+      this.insertAuditLog(actor, input.mode, 'CustomerMembership', cust.id, `${cust.name}: ${effectiveDelta > 0 ? '+' : ''}${effectiveDelta} poin`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  createCustomerFeedback(
+    actorId: string | undefined,
+    input: {
+      orderId: string;
+      rating: number;
+      reviewText: string;
+      complaintCategory: FeedbackComplaintCategory;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    const rating = Math.min(5, Math.max(1, Math.round(Number(input.rating) || 5)));
+    return this.runTx(() => {
+      const orderRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(input.orderId) as { data_json: string } | undefined;
+      if (!orderRow) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
+      const order = JSON.parse(orderRow.data_json) as Order;
+      const now = Date.now();
+      const list = this.getKv<CustomerFeedback[]>('customerFeedback', []);
+      const fb: CustomerFeedback = {
+        id: generateId('fb'),
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        customerId: order.customerId ?? null,
+        customerName: order.customerName,
+        rating,
+        reviewText: input.reviewText?.trim() || '-',
+        complaintCategory: input.complaintCategory || 'NONE',
+        status: rating <= 2 ? 'ESCALATED' : 'NEW',
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.setKv('customerFeedback', [fb, ...list], now);
+      this.insertAuditLog(actor, 'CREATE_FEEDBACK', 'CustomerFeedback', fb.id, `Rating ${rating}/5 untuk ${order.orderNumber}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  moderateCustomerFeedback(
+    actorId: string | undefined,
+    feedbackId: string,
+    input: { status: FeedbackResolutionStatus; adminResponse?: string; internalNotes?: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const list = this.getKv<CustomerFeedback[]>('customerFeedback', []);
+      const idx = list.findIndex((f) => f.id === feedbackId);
+      if (idx < 0) throw new QueueEngineError(404, 'FEEDBACK_NOT_FOUND', 'Feedback tidak ditemukan.');
+      list[idx] = {
+        ...list[idx],
+        status: input.status,
+        adminResponse: input.adminResponse !== undefined ? (input.adminResponse.trim() || null) : list[idx].adminResponse,
+        internalNotes: input.internalNotes !== undefined ? (input.internalNotes.trim() || null) : list[idx].internalNotes,
+        moderatedByName: actor.displayName,
+        moderatedAt: now,
+        updatedAt: now,
+      };
+      this.setKv('customerFeedback', list, now);
+      this.insertAuditLog(actor, 'MODERATE_FEEDBACK', 'CustomerFeedback', feedbackId, `Status ulasan ${list[idx].orderNumber} -> ${input.status}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  createReferralRecord(
+    actorId: string | undefined,
+    input: {
+      referrerCustomerId: string;
+      referredPhone?: string;
+      referredName?: string;
+      minQualifyingOrderRp?: number;
+      referrerRewardRp?: number;
+      referredRewardRp?: number;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const customers = this.getKv<Customer[]>('customers', []);
+      const referrer = customers.find((c) => c.id === input.referrerCustomerId);
+      if (!referrer) throw new QueueEngineError(404, 'CUSTOMER_NOT_FOUND', 'Pelanggan pengajak (referrer) tidak ditemukan.');
+      const cleanRefPhone = (input.referredPhone || '').trim();
+      if (cleanRefPhone && referrer.phone && cleanRefPhone === referrer.phone.trim()) {
+        throw new QueueEngineError(400, 'SELF_REFERRAL_FORBIDDEN', 'Self-referral (nomor HP sama dengan pengajak) tidak diperbolehkan.');
+      }
+
+      const list = this.getKv<ReferralRecord[]>('referralRecords', []);
+      const code = `REF-${referrer.customerCode.replace(/[^A-Z0-9]/gi, '').slice(-4)}-${String(list.length + 101)}`;
+      const rec: ReferralRecord = {
+        id: generateId('ref'),
+        referralCode: code,
+        referrerCustomerId: referrer.id,
+        referrerName: referrer.name,
+        referrerPhone: referrer.phone,
+        referredPhone: cleanRefPhone || null,
+        referredName: input.referredName?.trim() || null,
+        minQualifyingOrderRp: Math.max(0, Math.round(input.minQualifyingOrderRp ?? 75_000)),
+        referrerRewardRp: Math.max(0, Math.round(input.referrerRewardRp ?? 15_000)),
+        referredRewardRp: Math.max(0, Math.round(input.referredRewardRp ?? 15_000)),
+        status: cleanRefPhone ? 'REGISTERED' : 'CREATED',
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.setKv('referralRecords', [rec, ...list], now);
+      this.insertAuditLog(actor, 'CREATE_REFERRAL', 'ReferralRecord', rec.id, `Kode referral ${rec.referralCode} dibuat untuk ${referrer.name}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  rewardOrRejectReferral(
+    actorId: string | undefined,
+    referralId: string,
+    action: 'REWARD' | 'REJECT',
+    reason?: string
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const list = this.getKv<ReferralRecord[]>('referralRecords', []);
+      const idx = list.findIndex((r) => r.id === referralId);
+      if (idx < 0) throw new QueueEngineError(404, 'REFERRAL_NOT_FOUND', 'Data referral tidak ditemukan.');
+      const cur = list[idx];
+      if (action === 'REWARD') {
+        if (cur.status === 'REWARDED') {
+          throw new QueueEngineError(409, 'DUPLICATE_REWARD_BLOCKED', 'Reward referral ini sudah pernah diberikan sebelumnya.');
+        }
+        if (cur.status !== 'QUALIFIED') {
+          throw new QueueEngineError(400, 'REFERRAL_NOT_QUALIFIED', 'Reward hanya dapat dicairkan setelah referral berstatus QUALIFIED (order lunas).');
+        }
+        list[idx] = {
+          ...cur,
+          status: 'REWARDED',
+          rewardIdempotencyKey: `ref_rwd:${cur.id}`,
+          rewardedAt: now,
+          updatedAt: now,
+        };
+      } else {
+        list[idx] = {
+          ...cur,
+          status: 'REJECTED',
+          rejectionReason: reason?.trim() || 'Ditolak oleh Owner',
+          updatedAt: now,
+        };
+      }
+      this.setKv('referralRecords', list, now);
+      this.insertAuditLog(actor, `REFERRAL_${action}`, 'ReferralRecord', referralId, `${cur.referralCode} -> ${list[idx].status}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  scanAndStoreAnomalies(actorId: string | undefined): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const existing = this.getKv<AnomalyAlert[]>('anomalyAlerts', []);
+      const detected = detectFinancialAnomalies({
+        orders: (this.db.prepare('SELECT data_json FROM orders').all() as Array<{ data_json: string }>).map((r) => JSON.parse(r.data_json) as Order),
+        paymentTransactions: this.getKv('paymentTransactions', []),
+        operatingExpenses: this.getKv('operatingExpenses', []),
+        payrolls: this.getKv('payrolls', []),
+        materialConsumption: this.getKv('materialConsumptionRecords', []),
+        existingAlerts: existing,
+        now,
+      });
+      this.setKv('anomalyAlerts', detected, now);
+      this.insertAuditLog(actor, 'SCAN_ANOMALIES', 'AnomalyAlert', 'scan', `Pemindaian anomali keuangan selesai (${detected.length} temuan total)`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  updateAnomalyStatus(
+    actorId: string | undefined,
+    anomalyId: string,
+    input: { status: AnomalyAlertStatus; investigationNotes?: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const list = this.getKv<AnomalyAlert[]>('anomalyAlerts', []);
+      const idx = list.findIndex((a) => a.id === anomalyId);
+      if (idx < 0) throw new QueueEngineError(404, 'ANOMALY_NOT_FOUND', 'Alert anomali tidak ditemukan.');
+      list[idx] = {
+        ...list[idx],
+        status: input.status,
+        investigationNotes: input.investigationNotes?.trim() || list[idx].investigationNotes || null,
+        reviewedByName: actor.displayName,
+        reviewedAt: now,
+      };
+      this.setKv('anomalyAlerts', list, now);
+      this.insertAuditLog(actor, 'UPDATE_ANOMALY_STATUS', 'AnomalyAlert', anomalyId, `${list[idx].title} -> ${input.status}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  saveAiShoeAssessment(actorId: string | undefined, assessment: AiShoeAssessment): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const list = this.getKv<AiShoeAssessment[]>('aiAssessments', []);
+      this.setKv('aiAssessments', [assessment, ...list].slice(0, 100), now);
+      this.insertAuditLog(actor, 'AI_SHOE_ASSESSMENT', 'AiShoeAssessment', assessment.id, `AI Assessment ${assessment.brandHint} (menunggu verifikasi manusia)`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  approveAiShoeAssessment(
+    actorId: string | undefined,
+    assessmentId: string,
+    input: { humanVerified: boolean; pricingApproved: boolean; humanNotes?: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const list = this.getKv<AiShoeAssessment[]>('aiAssessments', []);
+      const idx = list.findIndex((a) => a.id === assessmentId);
+      if (idx < 0) throw new QueueEngineError(404, 'ASSESSMENT_NOT_FOUND', 'Data assessment AI tidak ditemukan.');
+      if (input.pricingApproved && !input.humanVerified) {
+        throw new QueueEngineError(400, 'HUMAN_VERIFICATION_REQUIRED', 'Verifikasi kondisi fisik wajib dicentang sebelum menyetujui estimasi harga.');
+      }
+      list[idx] = {
+        ...list[idx],
+        humanVerified: Boolean(input.humanVerified),
+        pricingApproved: Boolean(input.pricingApproved),
+        humanNotes: input.humanNotes?.trim() || list[idx].humanNotes || null,
+        verifiedByName: actor.displayName,
+        verifiedAt: now,
+      };
+      this.setKv('aiAssessments', list, now);
+      this.insertAuditLog(actor, 'APPROVE_AI_ASSESSMENT', 'AiShoeAssessment', assessmentId, `Verifikasi Owner (${list[idx].brandHint})`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  // =========================================================================
+  // RESHOES AI MARKETING INTELLIGENCE AGENT (STRICTLY OWNER-ONLY)
+  // =========================================================================
+
+  defaultMarketingAgentSettings(now = Date.now()): MarketingAgentSettings {
+    return {
+      webResearchEnabled: true,
+      searchProvider: 'GEMINI_GOOGLE_SEARCH',
+      allowedSourceDomains: [],
+      marketRegion: 'Banjarbaru & Kalimantan Selatan',
+      scheduleDailyEnabled: false,
+      scheduleWeeklyEnabled: true,
+      scheduleMonthlyEnabled: true,
+      autoTriggerScansEnabled: true,
+      minPredictiveDaysCoverage: 14,
+      minPredictiveOrdersCount: 10,
+      piiMaskingEnabled: true,
+      dataRetentionDays: 180,
+      updatedById: null,
+      updatedAt: now,
+    };
+  }
+
+  getMarketingAgentSettings(actorId: string | undefined): MarketingAgentSettings {
+    this.requireOwner(actorId);
+    return this.getKv('marketingAgentSettings', this.defaultMarketingAgentSettings());
+  }
+
+  updateMarketingAgentSettings(
+    actorId: string | undefined,
+    patch: Partial<MarketingAgentSettings>
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const current = this.getKv('marketingAgentSettings', this.defaultMarketingAgentSettings(now));
+      const allowedDomains = Array.isArray(patch.allowedSourceDomains)
+        ? patch.allowedSourceDomains
+            .map((d) => String(d ?? '').trim().toLowerCase())
+            .filter((d) => d.length > 2 && /^[a-z0-9.-]+$/.test(d))
+            .slice(0, 40)
+        : current.allowedSourceDomains;
+      const webEnabled = typeof patch.webResearchEnabled === 'boolean' ? patch.webResearchEnabled : current.webResearchEnabled;
+      const next: MarketingAgentSettings = {
+        ...current,
+        webResearchEnabled: webEnabled,
+        searchProvider: webEnabled
+          ? patch.searchProvider === 'DISABLED'
+            ? 'GEMINI_GOOGLE_SEARCH'
+            : (patch.searchProvider ?? current.searchProvider)
+          : 'DISABLED',
+        allowedSourceDomains: allowedDomains,
+        marketRegion: patch.marketRegion?.trim() || current.marketRegion || 'Banjarbaru & Kalimantan Selatan',
+        scheduleDailyEnabled:
+          typeof patch.scheduleDailyEnabled === 'boolean' ? patch.scheduleDailyEnabled : current.scheduleDailyEnabled,
+        scheduleWeeklyEnabled:
+          typeof patch.scheduleWeeklyEnabled === 'boolean' ? patch.scheduleWeeklyEnabled : current.scheduleWeeklyEnabled,
+        scheduleMonthlyEnabled:
+          typeof patch.scheduleMonthlyEnabled === 'boolean'
+            ? patch.scheduleMonthlyEnabled
+            : current.scheduleMonthlyEnabled,
+        autoTriggerScansEnabled:
+          typeof patch.autoTriggerScansEnabled === 'boolean'
+            ? patch.autoTriggerScansEnabled
+            : current.autoTriggerScansEnabled,
+        minPredictiveDaysCoverage: Math.max(
+          7,
+          Math.min(90, Math.round(Number(patch.minPredictiveDaysCoverage ?? current.minPredictiveDaysCoverage) || 14))
+        ),
+        minPredictiveOrdersCount: Math.max(
+          5,
+          Math.min(200, Math.round(Number(patch.minPredictiveOrdersCount ?? current.minPredictiveOrdersCount) || 10))
+        ),
+        piiMaskingEnabled:
+          typeof patch.piiMaskingEnabled === 'boolean' ? patch.piiMaskingEnabled : current.piiMaskingEnabled,
+        dataRetentionDays: Math.max(
+          30,
+          Math.min(730, Math.round(Number(patch.dataRetentionDays ?? current.dataRetentionDays) || 180))
+        ),
+        updatedById: actor.id,
+        updatedAt: now,
+      };
+      this.setKv('marketingAgentSettings', next, now);
+      const logs = this.getKv<MarketingAgentLog[]>('marketingAgentLogs', []);
+      this.setKv(
+        'marketingAgentLogs',
+        [
+          {
+            id: generateId('mlog'),
+            jobId: null,
+            actorId: actor.id,
+            actorName: actor.displayName,
+            action: 'MKT_UPDATE_SETTINGS',
+            status: 'SUCCESS',
+            message: `Pengaturan Marketing Agent diperbarui (Web=${next.webResearchEnabled ? 'ON' : 'OFF'}, Region=${next.marketRegion})`,
+            createdAt: now,
+          },
+          ...logs,
+        ].slice(0, 120),
+        now
+      );
+      this.insertAuditLog(actor, 'MKT_UPDATE_SETTINGS', 'MarketingAgentSettings', 'default', `Region=${next.marketRegion}, Web=${next.webResearchEnabled}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  saveMarketingResearchBundle(
+    actorId: string | undefined,
+    bundle: {
+      job: MarketingResearchJob;
+      sources: MarketingResearchSource[];
+      report: MarketingReport;
+      insights: MarketingInsight[];
+      recommendations: MarketingRecommendation[];
+      starterCampaigns?: MarketingCampaignDraft[];
+      log: MarketingAgentLog;
+    }
+  ): { snapshot: ServerStateSnapshot; deduplicated: boolean; existingReportId?: string } {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const jobs = this.getKv<MarketingResearchJob[]>('marketingResearchJobs', []);
+      const existingDup = jobs.find(
+        (j) => j.idempotencyKey === bundle.job.idempotencyKey && now - j.createdAt < 120_000
+      );
+      const reports = this.getKv<MarketingReport[]>('marketingReports', []);
+      if (existingDup) {
+        const existingReport = reports.find((r) => r.jobId === existingDup.id);
+        return {
+          snapshot: this.getFullSnapshot(),
+          deduplicated: true,
+          existingReportId: existingReport?.id,
+        };
+      }
+
+      const sources = this.getKv<MarketingResearchSource[]>('marketingResearchSources', []);
+      const insights = this.getKv<MarketingInsight[]>('marketingInsights', []);
+      const recommendations = this.getKv<MarketingRecommendation[]>('marketingRecommendations', []);
+      const campaigns = this.getKv<MarketingCampaignDraft[]>('marketingCampaigns', []);
+      const logs = this.getKv<MarketingAgentLog[]>('marketingAgentLogs', []);
+
+      const settings = this.getKv('marketingAgentSettings', this.defaultMarketingAgentSettings(now));
+      const cutoff = now - settings.dataRetentionDays * 86_400_000;
+      const keepRecent = <T extends { createdAt: number }>(rows: T[], maxItems: number) =>
+        rows.filter((r) => r.createdAt >= cutoff).slice(0, maxItems);
+
+      this.setKv('marketingResearchJobs', keepRecent([bundle.job, ...jobs], 60), now);
+      this.setKv('marketingResearchSources', [...bundle.sources, ...sources].slice(0, 180), now);
+      this.setKv('marketingReports', keepRecent([bundle.report, ...reports], 50), now);
+      this.setKv('marketingInsights', keepRecent([...bundle.insights, ...insights], 200), now);
+
+      // Deduplicate recommendations with identical normalized title when still pending
+      const existingPendingTitles = new Set(
+        recommendations
+          .filter((r) => r.status === 'NEED_OWNER_APPROVAL' || r.status === 'PROPOSED' || r.status === 'APPROVED')
+          .map((r) => r.title.trim().toLowerCase())
+      );
+      const freshRecs = bundle.recommendations.filter(
+        (r) => !existingPendingTitles.has(r.title.trim().toLowerCase())
+      );
+      this.setKv('marketingRecommendations', [...freshRecs, ...recommendations].slice(0, 120), now);
+
+      if (bundle.starterCampaigns && bundle.starterCampaigns.length > 0) {
+        const existingCampTitles = new Set(campaigns.map((c) => c.title.trim().toLowerCase()));
+        const freshCamps = bundle.starterCampaigns.filter(
+          (c) => !existingCampTitles.has(c.title.trim().toLowerCase())
+        );
+        if (freshCamps.length > 0) {
+          this.setKv('marketingCampaigns', [...freshCamps, ...campaigns].slice(0, 80), now);
+        }
+      }
+
+      this.setKv('marketingAgentLogs', [bundle.log, ...logs].slice(0, 150), now);
+      this.insertAuditLog(
+        actor,
+        'MKT_RESEARCH_RUN',
+        'MarketingResearchJob',
+        bundle.job.id,
+        `Riset "${bundle.job.focusTopic}" (${bundle.job.status}, ${freshRecs.length} rekomendasi baru)`
+      );
+      return {
+        snapshot: this.getFullSnapshot(),
+        deduplicated: false,
+        existingReportId: bundle.report.id,
+      };
+    });
+  }
+
+  decideMarketingRecommendation(
+    actorId: string | undefined,
+    recId: string,
+    input: { status: MarketingRecommendationStatus; ownerNotes?: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    const allowed: MarketingRecommendationStatus[] = [
+      'PROPOSED',
+      'NEED_OWNER_APPROVAL',
+      'APPROVED',
+      'REJECTED',
+      'IN_PROGRESS',
+      'IMPLEMENTED',
+    ];
+    if (!allowed.includes(input.status)) {
+      throw new QueueEngineError(400, 'INVALID_STATUS', 'Status rekomendasi tidak valid.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const recs = this.getKv<MarketingRecommendation[]>('marketingRecommendations', []);
+      const idx = recs.findIndex((r) => r.id === recId);
+      if (idx < 0) throw new QueueEngineError(404, 'REC_NOT_FOUND', 'Rekomendasi marketing tidak ditemukan.');
+
+      const current = recs[idx];
+      const next: MarketingRecommendation = {
+        ...current,
+        status: input.status,
+        ownerNotes: input.ownerNotes !== undefined ? input.ownerNotes.trim() || null : current.ownerNotes ?? null,
+        decidedById: actor.id,
+        decidedByName: actor.displayName,
+        decidedAt: now,
+        implementedAt: input.status === 'IMPLEMENTED' ? now : current.implementedAt ?? null,
+        updatedAt: now,
+      };
+      const updated = recs.map((r, i) => (i === idx ? next : r));
+      this.setKv('marketingRecommendations', updated, now);
+
+      const logs = this.getKv<MarketingAgentLog[]>('marketingAgentLogs', []);
+      this.setKv(
+        'marketingAgentLogs',
+        [
+          {
+            id: generateId('mlog'),
+            jobId: null,
+            actorId: actor.id,
+            actorName: actor.displayName,
+            action: 'MKT_DECIDE_RECOMMENDATION',
+            status: 'SUCCESS',
+            message: `${next.title} -> ${input.status}`,
+            createdAt: now,
+          },
+          ...logs,
+        ].slice(0, 150),
+        now
+      );
+      this.insertAuditLog(actor, 'MKT_DECIDE_REC', 'MarketingRecommendation', recId, `${next.title} -> ${input.status}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  upsertMarketingCampaign(
+    actorId: string | undefined,
+    input: {
+      id?: string;
+      recommendationId?: string | null;
+      title: string;
+      channel: MarketingChannelType;
+      targetSegment: string;
+      objective: string;
+      headline: string;
+      copyText: string;
+      ctaText: string;
+      promoOffer?: string | null;
+      budgetRp?: number;
+      status?: MarketingCampaignStatus;
+      notes?: string | null;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    if (!input.title?.trim() || !input.copyText?.trim()) {
+      throw new QueueEngineError(400, 'INVALID_CAMPAIGN', 'Judul dan materi pesan campaign wajib diisi.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const list = this.getKv<MarketingCampaignDraft[]>('marketingCampaigns', []);
+      const idx = input.id ? list.findIndex((c) => c.id === input.id) : -1;
+      const requestedStatus: MarketingCampaignStatus = input.status ?? (idx >= 0 ? list[idx].status : 'PENDING_OWNER_APPROVAL');
+      const isApprovalStep = requestedStatus === 'APPROVED' || requestedStatus === 'ACTIVE';
+
+      const saved: MarketingCampaignDraft =
+        idx >= 0
+          ? {
+              ...list[idx],
+              recommendationId:
+                input.recommendationId !== undefined ? input.recommendationId : list[idx].recommendationId ?? null,
+              title: input.title.trim(),
+              channel: input.channel,
+              targetSegment: input.targetSegment.trim() || list[idx].targetSegment,
+              objective: input.objective.trim() || list[idx].objective,
+              headline: input.headline.trim() || input.title.trim(),
+              copyText: input.copyText.trim(),
+              ctaText: input.ctaText.trim() || 'Hubungi Admin via WhatsApp',
+              promoOffer: input.promoOffer !== undefined ? input.promoOffer?.trim() || null : list[idx].promoOffer ?? null,
+              budgetRp: Math.max(0, Math.round(Number(input.budgetRp ?? list[idx].budgetRp ?? 0))),
+              status: requestedStatus,
+              ownerApprovedBy: isApprovalStep ? actor.displayName : list[idx].ownerApprovedBy ?? null,
+              ownerApprovedAt: isApprovalStep ? list[idx].ownerApprovedAt ?? now : list[idx].ownerApprovedAt ?? null,
+              notes: input.notes !== undefined ? input.notes?.trim() || null : list[idx].notes ?? null,
+              updatedAt: now,
+            }
+          : {
+              id: generateId('mcamp'),
+              recommendationId: input.recommendationId ?? null,
+              title: input.title.trim(),
+              channel: input.channel,
+              targetSegment: input.targetSegment.trim() || 'Repeat & Lokal Banjarbaru',
+              objective: input.objective.trim() || 'Meningkatkan repeat order',
+              headline: input.headline.trim() || input.title.trim(),
+              copyText: input.copyText.trim(),
+              ctaText: input.ctaText.trim() || 'Chat WhatsApp ReShoes Banjarbaru',
+              promoOffer: input.promoOffer?.trim() || null,
+              budgetRp: Math.max(0, Math.round(Number(input.budgetRp ?? 0))),
+              status: requestedStatus,
+              ownerApprovedBy: isApprovalStep ? actor.displayName : null,
+              ownerApprovedAt: isApprovalStep ? now : null,
+              notes: input.notes?.trim() || null,
+              createdAt: now,
+              updatedAt: now,
+            };
+
+      const next = idx >= 0 ? list.map((c, i) => (i === idx ? saved : c)) : [saved, ...list];
+      this.setKv('marketingCampaigns', next.slice(0, 80), now);
+      this.insertAuditLog(actor, 'MKT_UPSERT_CAMPAIGN', 'MarketingCampaign', saved.id, `${saved.title} [${saved.status}]`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  upsertMarketingExperiment(
+    actorId: string | undefined,
+    input: {
+      id?: string;
+      campaignId?: string | null;
+      recommendationId?: string | null;
+      title: string;
+      hypothesis: string;
+      metricTarget: string;
+      baselineValue: string;
+      targetValue: string;
+      actualValue?: string | null;
+      sampleSize?: number;
+      status?: MarketingExperimentStatus;
+      learnings?: string | null;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    if (!input.title?.trim() || !input.hypothesis?.trim()) {
+      throw new QueueEngineError(400, 'INVALID_EXPERIMENT', 'Judul dan hipotesis eksperimen wajib diisi.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const list = this.getKv<MarketingExperiment[]>('marketingExperiments', []);
+      const idx = input.id ? list.findIndex((e) => e.id === input.id) : -1;
+      const nextStatus: MarketingExperimentStatus = input.status ?? (idx >= 0 ? list[idx].status : 'PLANNED');
+
+      const saved: MarketingExperiment =
+        idx >= 0
+          ? {
+              ...list[idx],
+              campaignId: input.campaignId !== undefined ? input.campaignId : list[idx].campaignId ?? null,
+              recommendationId:
+                input.recommendationId !== undefined ? input.recommendationId : list[idx].recommendationId ?? null,
+              title: input.title.trim(),
+              hypothesis: input.hypothesis.trim(),
+              metricTarget: input.metricTarget.trim() || list[idx].metricTarget,
+              baselineValue: input.baselineValue.trim() || list[idx].baselineValue,
+              targetValue: input.targetValue.trim() || list[idx].targetValue,
+              actualValue: input.actualValue !== undefined ? input.actualValue?.trim() || null : list[idx].actualValue ?? null,
+              sampleSize: Math.max(0, Math.round(Number(input.sampleSize ?? list[idx].sampleSize ?? 0))),
+              status: nextStatus,
+              startDateMillis:
+                nextStatus === 'RUNNING' && !list[idx].startDateMillis ? now : list[idx].startDateMillis ?? null,
+              endDateMillis:
+                nextStatus === 'WON' || nextStatus === 'LOST' || nextStatus === 'INCONCLUSIVE'
+                  ? list[idx].endDateMillis ?? now
+                  : list[idx].endDateMillis ?? null,
+              learnings: input.learnings !== undefined ? input.learnings?.trim() || null : list[idx].learnings ?? null,
+              updatedAt: now,
+            }
+          : {
+              id: generateId('mexp'),
+              campaignId: input.campaignId ?? null,
+              recommendationId: input.recommendationId ?? null,
+              title: input.title.trim(),
+              hypothesis: input.hypothesis.trim(),
+              metricTarget: input.metricTarget.trim() || 'Repeat Order Rate (%)',
+              baselineValue: input.baselineValue.trim() || '-',
+              targetValue: input.targetValue.trim() || '-',
+              actualValue: input.actualValue?.trim() || null,
+              sampleSize: Math.max(0, Math.round(Number(input.sampleSize ?? 0))),
+              startDateMillis: nextStatus === 'RUNNING' ? now : null,
+              endDateMillis: null,
+              status: nextStatus,
+              learnings: input.learnings?.trim() || null,
+              createdAt: now,
+              updatedAt: now,
+            };
+
+      const next = idx >= 0 ? list.map((e, i) => (i === idx ? saved : e)) : [saved, ...list];
+      this.setKv('marketingExperiments', next.slice(0, 80), now);
+      this.insertAuditLog(actor, 'MKT_UPSERT_EXPERIMENT', 'MarketingExperiment', saved.id, `${saved.title} [${saved.status}]`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  recordMarketingSourceVerification(
+    actorId: string | undefined,
+    source: MarketingResearchSource,
+    verificationStatus: MarketingSourceVerificationStatus,
+    notes?: string | null
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const sources = this.getKv<MarketingResearchSource[]>('marketingResearchSources', []);
+      const idx = sources.findIndex((s) => s.id === source.id || (source.url && s.url === source.url));
+      const updatedSource: MarketingResearchSource = {
+        ...source,
+        verificationStatus,
+        accessedAt: now,
+        relevanceNotes: notes !== undefined ? notes : source.relevanceNotes ?? null,
+      };
+      const next =
+        idx >= 0
+          ? sources.map((s, i) => (i === idx ? updatedSource : s))
+          : [updatedSource, ...sources].slice(0, 180);
+      this.setKv('marketingResearchSources', next, now);
+      this.insertAuditLog(actor, 'MKT_VERIFY_SOURCE', 'MarketingResearchSource', updatedSource.id, `${updatedSource.url ?? updatedSource.title} -> ${verificationStatus}`);
+      return this.getFullSnapshot();
+    });
+  }
+
+  appendMarketingLog(
+    actorId: string | undefined,
+    entry: Omit<MarketingAgentLog, 'id' | 'actorId' | 'actorName' | 'createdAt'>
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const logs = this.getKv<MarketingAgentLog[]>('marketingAgentLogs', []);
+      const item: MarketingAgentLog = {
+        id: generateId('mlog'),
+        jobId: entry.jobId ?? null,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        action: entry.action,
+        status: entry.status,
+        message: entry.message,
+        createdAt: now,
+      };
+      this.setKv('marketingAgentLogs', [item, ...logs].slice(0, 150), now);
+      return this.getFullSnapshot();
+    });
   }
 }

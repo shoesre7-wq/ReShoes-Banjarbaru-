@@ -54,6 +54,7 @@ export const AuthScreen: React.FC = () => {
     testServerConnection,
     connectionStatus,
     needsCloudRestore,
+    cloudPreview,
   } = useReShoes();
 
   const [submitting, setSubmitting] = useState(false);
@@ -63,11 +64,20 @@ export const AuthScreen: React.FC = () => {
   const [testingConn, setTestingConn] = useState(false);
   const [connTestResult, setConnTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const activeMembers = state.members.filter((m) => m.active);
-  const pendingInvites = state.invites.filter((inv) => inv.active && !inv.claimedByUid);
+  const displayedMembers =
+    needsCloudRestore && cloudPreview?.members && cloudPreview.members.length > 0
+      ? cloudPreview.members
+      : state.members;
+  const displayedInvites =
+    needsCloudRestore && cloudPreview?.invites && cloudPreview.invites.length > 0
+      ? cloudPreview.invites
+      : state.invites;
+
+  const activeMembers = displayedMembers.filter((m) => m.active);
+  const pendingInvites = displayedInvites.filter((inv) => inv.active && !inv.claimedByUid);
   const ownerMember =
     activeMembers.find((m) => m.role === 'OWNER') ??
-    state.members.find((m) => m.role === 'OWNER');
+    displayedMembers.find((m) => m.role === 'OWNER');
   const ownerEmail = (ownerMember?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL).toLowerCase();
   const usingNativePhoneBridge = isAndroidGoogleBridgeAvailable();
 
@@ -75,7 +85,8 @@ export const AuthScreen: React.FC = () => {
   const connectedIsRegistered = Boolean(
     connectedEmailLower &&
       (activeMembers.some((m) => m.email.trim().toLowerCase() === connectedEmailLower) ||
-        pendingInvites.some((inv) => inv.email.trim().toLowerCase() === connectedEmailLower))
+        pendingInvites.some((inv) => inv.email.trim().toLowerCase() === connectedEmailLower) ||
+        Boolean(cloudPreview))
   );
 
   const handleGmailConnectAndLogin = async (forcePickAccount: boolean) => {
@@ -212,10 +223,18 @@ export const AuthScreen: React.FC = () => {
 
             {needsCloudRestore && (
               <div className="rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--brand-gold)]/10 px-3 py-2.5 text-xs text-[var(--text-primary)]">
-                <div className="font-bold text-[var(--brand-gold)]">Pemulihan Cloud Siap Dijalankan</div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-[var(--brand-gold)]">Pemulihan Cloud Siap Dijalankan</span>
+                  {cloudPreview && (
+                    <StatusBadge
+                      label={`Cloud: ${cloudPreview.ordersCount} order · ${cloudPreview.shoesCount} sepatu`}
+                      tone="gold"
+                    />
+                  )}
+                </div>
                 <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                  Server baru dimulai ulang. Masuk menggunakan akun Gmail Owner (
-                  <span className="font-mono-num font-semibold">{ownerEmail}</span>) untuk memulihkan data workshop dari Cloud Firestore secara otomatis.
+                  Server baru aktif kembali. Masuk menggunakan Gmail Owner (
+                  <span className="font-mono-num font-semibold">{ownerEmail}</span>), Admin, atau Teknisi terdaftar untuk memulihkan data workshop &amp; antrean dari Single Source of Truth (Live Database Google Drive &amp; Server SSOT) secara otomatis.
                 </p>
               </div>
             )}

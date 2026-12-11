@@ -1,4 +1,8 @@
 import {
+  REWORK_DEFECT_LABELS,
+  SERVICE_CODE_LABELS,
+} from '../types/models.ts';
+import type {
   HoldRequest,
   MasterServiceItem,
   OperationalReportPeriod,
@@ -6,23 +10,21 @@ import {
   PairInventoryUsage,
   PaymentTransaction,
   QcInspection,
-  REWORK_DEFECT_LABELS,
   ReworkDefectCategory,
   ReworkRecord,
-  SERVICE_CODE_LABELS,
   ServiceCode,
   Shoe,
   SystemSettings,
   Technician,
   TechnicianEarning,
   WorkAssignment,
-} from '../types/models';
+} from '../types/models.ts';
 import {
   formatDateTime,
   formatLiveCountdown,
   formatRupiah,
-} from '../utils/formatters';
-import { PeriodWindow, resolvePeriodWindow, safePercent } from './financialEngine';
+} from '../utils/formatters.ts';
+import { type PeriodWindow, resolvePeriodWindow, safePercent } from './financialEngine.ts';
 
 export interface TechnicianProductivityRow {
   technicianId: string;

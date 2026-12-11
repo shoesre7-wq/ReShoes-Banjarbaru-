@@ -11,20 +11,29 @@ const SECURE_TOKEN_CERTS_URL =
 
 interface FirebaseConfigFile {
   projectId?: string;
+  firestoreDatabaseId?: string;
 }
 
-function loadFirebaseProjectId(): string {
+function loadFirebaseConfig(): { projectId: string; databaseId: string } {
   try {
     const configPath = path.resolve(__dirname, '..', 'firebase-applet-config.json');
     const raw = fs.readFileSync(configPath, 'utf8');
     const parsed = JSON.parse(raw) as FirebaseConfigFile;
-    if (parsed.projectId && parsed.projectId !== 'remixed-project-id') {
-      return parsed.projectId.trim();
-    }
+    const projectId =
+      parsed.projectId && parsed.projectId !== 'remixed-project-id'
+        ? parsed.projectId.trim()
+        : (process.env.FIREBASE_PROJECT_ID || '').trim();
+    const databaseId =
+      parsed.firestoreDatabaseId && parsed.firestoreDatabaseId.trim()
+        ? parsed.firestoreDatabaseId.trim()
+        : (process.env.FIRESTORE_DATABASE_ID || '(default)').trim();
+    return { projectId, databaseId };
   } catch {
-    // Fallback to env var if file is unavailable
+    return {
+      projectId: (process.env.FIREBASE_PROJECT_ID || '').trim(),
+      databaseId: (process.env.FIRESTORE_DATABASE_ID || '(default)').trim(),
+    };
   }
-  return (process.env.FIREBASE_PROJECT_ID || '').trim();
 }
 
 let cachedCerts: Record<string, string> = {};
@@ -65,6 +74,266 @@ export interface VerifiedFirebaseGmailClaims {
   picture?: string;
 }
 
+export interface VerifiedCloudStaffProfile {
+  id: string;
+  firebaseUid: string;
+  email: string;
+  displayName: string;
+  role: 'OWNER' | 'ADMIN' | 'QC_INSPECTOR' | 'TECHNICIAN';
+  slotCode: string;
+  linkedTechnicianId: string | null;
+  hasPin: boolean;
+  pinUpdatedAt: number | null;
+  active: boolean;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+type FirestoreRestValue = {
+  stringValue?: string;
+  booleanValue?: boolean;
+  integerValue?: string;
+  doubleValue?: number;
+  nullValue?: unknown;
+  arrayValue?: { values?: FirestoreRestValue[] };
+  mapValue?: { fields?: Record<string, FirestoreRestValue> };
+};
+
+export function decodeFirestoreRestValue(val: FirestoreRestValue | undefined): unknown {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return val.stringValue ?? '';
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) {
+    const n = Number(val.integerValue);
+    return Number.isFinite(n) ? n : null;
+  }
+  if ('doubleValue' in val) {
+    const n = Number(val.doubleValue);
+    return Number.isFinite(n) ? n : null;
+  }
+  if ('nullValue' in val) return null;
+  if ('arrayValue' in val) {
+    const arr = val.arrayValue?.values;
+    return Array.isArray(arr) ? arr.map((item) => decodeFirestoreRestValue(item)) : [];
+  }
+  if ('mapValue' in val) {
+    return parseFirestoreRestFields(val.mapValue?.fields);
+  }
+  return undefined;
+}
+
+export function parseFirestoreRestFields(
+  fields?: Record<string, FirestoreRestValue>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!fields || typeof fields !== 'object') return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeFirestoreRestValue(v);
+  }
+  return out;
+}
+
+function normalizeCloudRole(
+  rawRole: unknown
+): 'OWNER' | 'ADMIN' | 'QC_INSPECTOR' | 'TECHNICIAN' {
+  if (
+    rawRole === 'OWNER' ||
+    rawRole === 'ADMIN' ||
+    rawRole === 'QC_INSPECTOR' ||
+    rawRole === 'TECHNICIAN'
+  ) {
+    return rawRole;
+  }
+  return 'TECHNICIAN';
+}
+
+function defaultSlotForRole(role: 'OWNER' | 'ADMIN' | 'QC_INSPECTOR' | 'TECHNICIAN'): string {
+  if (role === 'OWNER') return 'OWNER';
+  if (role === 'ADMIN') return 'ADMIN';
+  if (role === 'QC_INSPECTOR') return 'QC';
+  return 'TEK';
+}
+
+export async function lookupVerifiedStaffInFirestore(
+  idToken: string,
+  verifiedEmail: string,
+  verifiedUid: string,
+  workshopId: string,
+  fallbackDisplayName?: string
+): Promise<VerifiedCloudStaffProfile | null> {
+  const { projectId, databaseId } = loadFirebaseConfig();
+  const cleanEmail = (verifiedEmail ?? '').trim().toLowerCase();
+  const cleanUid = (verifiedUid ?? '').trim();
+  const cleanWorkshop = (workshopId ?? '').trim();
+  const cleanToken = (idToken ?? '').trim();
+
+  if (!projectId || !databaseId || !cleanEmail || !cleanUid || !cleanWorkshop || !cleanToken) {
+    return null;
+  }
+
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents`;
+  const workshopDocPath = `workshops/${encodeURIComponent(cleanWorkshop)}`;
+  const authHeaders = {
+    Authorization: `Bearer ${cleanToken}`,
+    Accept: 'application/json',
+  };
+
+  let grantData: Record<string, unknown> | null = null;
+  let memberData: Record<string, unknown> | null = null;
+  let inviteData: Record<string, unknown> | null = null;
+
+  try {
+    const [grantRes, memberQueryRes, invitesDocRes] = await Promise.all([
+      fetch(`${baseUrl}/${workshopDocPath}/staffAccess/${encodeURIComponent(cleanUid)}`, {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(4500),
+      }).catch(() => null),
+      fetch(`${baseUrl}/${workshopDocPath}:runQuery`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'members' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'email' },
+                op: 'EQUAL',
+                value: { stringValue: cleanEmail },
+              },
+            },
+            limit: 1,
+          },
+        }),
+        signal: AbortSignal.timeout(4500),
+      }).catch(() => null),
+      fetch(`${baseUrl}/${workshopDocPath}/configDocs/invites`, {
+        method: 'GET',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(4500),
+      }).catch(() => null),
+    ]);
+
+    if (grantRes && grantRes.ok) {
+      const json = (await grantRes.json()) as { fields?: Record<string, FirestoreRestValue> };
+      if (json.fields) {
+        grantData = parseFirestoreRestFields(json.fields);
+      }
+    }
+
+    if (memberQueryRes && memberQueryRes.ok) {
+      const rows = (await memberQueryRes.json()) as Array<{
+        document?: { fields?: Record<string, FirestoreRestValue> };
+      }>;
+      const firstDoc = Array.isArray(rows) ? rows.find((r) => r?.document?.fields) : undefined;
+      if (firstDoc?.document?.fields) {
+        memberData = parseFirestoreRestFields(firstDoc.document.fields);
+      }
+    }
+
+    if (invitesDocRes && invitesDocRes.ok) {
+      const json = (await invitesDocRes.json()) as { fields?: Record<string, FirestoreRestValue> };
+      if (json.fields) {
+        const parsedDoc = parseFirestoreRestFields(json.fields);
+        const itemsList = Array.isArray(parsedDoc.itemsList) ? parsedDoc.itemsList : [];
+        const matchedInvite = itemsList.find((item) => {
+          if (!item || typeof item !== 'object') return false;
+          const rec = item as Record<string, unknown>;
+          const invEmail = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : '';
+          return invEmail === cleanEmail && rec.active !== false;
+        }) as Record<string, unknown> | undefined;
+        if (matchedInvite) {
+          inviteData = matchedInvite;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (grantData && grantData.active === false && !memberData && !inviteData) {
+    return null;
+  }
+  if (memberData && memberData.active === false && !inviteData) {
+    return null;
+  }
+
+  if (memberData && memberData.active === true) {
+    const role = normalizeCloudRole(grantData?.role ?? memberData.role);
+    const id = String(memberData.id || grantData?.memberId || '').trim();
+    if (!id) return null;
+    return {
+      id,
+      firebaseUid: cleanUid,
+      email: cleanEmail,
+      displayName: String(memberData.displayName || fallbackDisplayName || cleanEmail.split('@')[0] || 'Staff').trim(),
+      role,
+      slotCode: String(memberData.slotCode || defaultSlotForRole(role)).trim(),
+      linkedTechnicianId:
+        typeof memberData.linkedTechnicianId === 'string' && memberData.linkedTechnicianId.trim()
+          ? memberData.linkedTechnicianId.trim()
+          : null,
+      hasPin: Boolean(memberData.hasPin),
+      pinUpdatedAt: typeof memberData.pinUpdatedAt === 'number' ? memberData.pinUpdatedAt : null,
+      active: true,
+      createdAt: typeof memberData.recordCreatedAt === 'number' ? memberData.recordCreatedAt : undefined,
+      updatedAt: typeof memberData.recordUpdatedAt === 'number' ? memberData.recordUpdatedAt : undefined,
+    };
+  }
+
+  if (grantData && grantData.active === true) {
+    const role = normalizeCloudRole(grantData.role);
+    const id = String(grantData.memberId || '').trim();
+    if (!id) return null;
+    return {
+      id,
+      firebaseUid: cleanUid,
+      email: cleanEmail,
+      displayName: (fallbackDisplayName || cleanEmail.split('@')[0] || 'Staff Workshop').trim(),
+      role,
+      slotCode: defaultSlotForRole(role),
+      linkedTechnicianId: null,
+      hasPin: false,
+      pinUpdatedAt: null,
+      active: true,
+    };
+  }
+
+  if (inviteData) {
+    const role = normalizeCloudRole(inviteData.role);
+    const claimedId =
+      typeof inviteData.claimedByUid === 'string' && inviteData.claimedByUid.trim()
+        ? inviteData.claimedByUid.trim()
+        : '';
+    const invId = typeof inviteData.id === 'string' && inviteData.id.trim() ? inviteData.id.trim() : 'inv';
+    const id = claimedId || `acc_${invId.replace(/^inv_?/, '')}`;
+    return {
+      id,
+      firebaseUid: cleanUid,
+      email: cleanEmail,
+      displayName: String(
+        inviteData.displayName || fallbackDisplayName || cleanEmail.split('@')[0] || 'Staff Workshop'
+      ).trim(),
+      role,
+      slotCode: String(inviteData.slotCode || defaultSlotForRole(role)).trim(),
+      linkedTechnicianId:
+        typeof inviteData.linkedTechnicianId === 'string' && inviteData.linkedTechnicianId.trim()
+          ? inviteData.linkedTechnicianId.trim()
+          : null,
+      hasPin: false,
+      pinUpdatedAt: null,
+      active: true,
+    };
+  }
+
+  return null;
+}
+
 function decodeBase64UrlJson<T>(segment: string): T {
   const padded = segment.replace(/-/g, '+').replace(/_/g, '/');
   const jsonText = Buffer.from(padded, 'base64').toString('utf8');
@@ -72,7 +341,7 @@ function decodeBase64UrlJson<T>(segment: string): T {
 }
 
 export async function verifyFirebaseGoogleIdToken(idToken: string): Promise<VerifiedFirebaseGmailClaims> {
-  const projectId = loadFirebaseProjectId();
+  const { projectId } = loadFirebaseConfig();
   if (!projectId) {
     throw new Error('Konfigurasi Firebase projectId belum tersedia di server.');
   }

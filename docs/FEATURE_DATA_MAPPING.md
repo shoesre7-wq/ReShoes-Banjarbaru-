@@ -1,0 +1,22 @@
+# FEATURE TO DATA MAPPING — RESHOES BI & OPERATIONAL ECOSYSTEM
+
+| Capability | Authoritative Data Sources | Persisted Entities / Tables | Backend Endpoints (OWNER unless noted) |
+|---|---|---|---|
+| **POS Order Service Edit** | `orders`, `shoes`, `catalogItems`, `templates`, `work_assignments`, `partners` | `orders`, `shoes`, `work_assignments`, `auditLogs`, `outbox_events` | `PATCH /api/orders/:id` (Manager: `OWNER \| ADMIN`) |
+| **Cash Flow Management** | `paymentTransactions`, `payrollPayments`, `operatingExpenses`, `inventoryMovements` (`STOCK_IN_*`), `otherFinancialEntries`, `cashTransactions`, `cashAccounts` | `cash_accounts`, `cash_transactions` | `GET /api/owner/bi/overview`, `POST /api/owner/bi/cash-accounts`, `POST /api/owner/bi/cash-transactions` |
+| **Break-Even Analysis** | `financialEngine` revenue/variable costs + `operatingExpenses` fixed vs variable split + `serviceLines` mix | Computed dynamically + saved period target | `GET /api/owner/bi/overview` (BEP panel & scenario) |
+| **Budget vs Actual** | `financial_budgets`, `budget_revisions`, actuals from P&L / `operatingExpenses` | `financial_budgets`, `budget_revisions` | `POST /api/owner/bi/budgets`, `POST /api/owner/bi/budgets/:id/approve`, `POST /api/owner/bi/budgets/:id/revise` |
+| **Revenue & Profit Forecast** | Historical daily/monthly orders, `shoes`, `assignments`, `operatingExpenses`, `capacityConfig` | Computed dynamically with confidence & sufficiency | `GET /api/owner/bi/overview` (Forecast tabs) |
+| **Technician Performance Score** | `work_assignments`, `qc_inspections`, `reworkRecords`, `holdRequests`, `techScoreWeights` | `tech_score_weights` | `PUT /api/owner/bi/tech-weights` |
+| **Automatic Material Consumption (BOM)** | `service_material_recipes`, `inventoryItems`, `pairInventoryUsage`, `work_assignments`, `qc_inspections` | `service_material_recipes`, `material_consumption_records`, `inventoryItems`, `inventoryMovements` | `POST /api/owner/bi/bom-recipes`, `DELETE /api/owner/bi/bom-recipes/:id`, `PATCH /api/owner/bi/material-consumption/:id/actual`, `POST /api/owner/bi/material-consumption/:id/reverse` |
+| **Capacity Planning** | `technicians`, `work_assignments` (WIP/backlog), `templates`, `capacityConfig` | `capacity_config` | `PUT /api/owner/bi/capacity-config` |
+| **Digital SOP Checklist** | `sop_templates` (versioned), `sop_execution_records` (immutable when completed) | `sop_templates`, `sop_execution_records` | `POST /api/owner/bi/sop-templates`, `POST /api/owner/bi/sop-executions`, `POST /api/owner/bi/sop-executions/:id/verify` |
+| **Pickup & Delivery Tracking** | `delivery_jobs`, `orders`, `customers` | `delivery_jobs`, `outbox_events` | `POST /api/owner/bi/deliveries`, `PATCH /api/owner/bi/deliveries/:id/status` |
+| **Loyalty & Membership** | `loyaltyConfig`, `customerMemberships`, `loyaltyTransactions`, `paymentTransactions`, `orders` | `loyalty_config`, `customer_memberships`, `loyalty_transactions` | `PUT /api/owner/bi/loyalty-config`, `POST /api/owner/bi/loyalty/points` |
+| **Customer Lifetime Value (CLV)** | `customers`, `orders`, `shoes`, `operatingExpenses`/direct costs (`contribution margin`) | Computed dynamically per customer | `GET /api/owner/bi/overview` (Customer Intelligence) |
+| **Customer Feedback & Review** | `customer_feedback`, `orders`, `customers` | `customer_feedback` | `POST /api/owner/bi/feedback`, `PATCH /api/owner/bi/feedback/:id` |
+| **Referral Management** | `referral_records`, `customers`, `orders`, `paymentTransactions` | `referral_records` | `POST /api/owner/bi/referrals`, `POST /api/owner/bi/referrals/:id/decision` |
+| **Financial Anomaly Detection** | `paymentTransactions`, `orders` (discounts), `material_consumption_records`, `inventoryMovements`, `operatingExpenses`, `payrolls` | `anomaly_alerts` | `POST /api/owner/bi/anomalies/scan`, `PATCH /api/owner/bi/anomalies/:id` |
+| **AI Business Copilot** | Authorized server-side P&L, Cash Flow, BEP, Operational, Customer BI snapshots | Audit log entry + stateless verified response | `POST /api/owner/bi/copilot` (`gemini-4-hydrogen` + grounded fallback) |
+| **AI Demand Forecasting** | Historical volume by day-of-week & service line + active backlog + capacity | Computed dynamically with intervals & sufficiency | `GET /api/owner/bi/overview` (AI Intelligence) |
+| **AI Shoe Condition Assessment** | Uploaded shoe photo + brand/material + `catalogItems` | `ai_assessments` (`humanVerified`, `pricingApproved`) | `POST /api/owner/bi/shoe-assessment`, `PATCH /api/owner/bi/shoe-assessment/:id/approve` |

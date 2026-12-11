@@ -599,3 +599,244 @@ export function computeIntegrityHash(input: string): string {
   const hex = ((h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')).toUpperCase();
   return `RS-${hex}`;
 }
+
+const DUMMY_SIM_PARTNER_IDS = new Set(['prt_sim_01', 'prt_sim_02', 'prt_sim_03']);
+const DUMMY_SIM_OPEX_IDS = new Set([
+  'opex_d1',
+  'opex_d2',
+  'opex_m1',
+  'opex_m2',
+  'opex_m3',
+  'opex_m4',
+  'opex_m5',
+  'opex_m6',
+  'opex_m7',
+  'opex_m8',
+]);
+const DUMMY_SIM_OTHER_FIN_IDS = new Set(['oth_m1', 'oth_m2']);
+const DUMMY_SIM_CUSTOMER_PHONES = new Set([
+  '081234509876',
+  '081998877665',
+  '085611223344',
+  '081277889900',
+  '085712345678',
+  '082198765432',
+  '081355667788',
+  '085233445566',
+  '081290123456',
+  '087811223344',
+  '081144556677',
+  '082211009988',
+  '081255001122',
+  '081344556677',
+  '085266778899',
+]);
+const DUMMY_QUICK_NOTES = new Set([
+  'Sepatu lari & sneaker harian, sol depan renggang',
+  'Reglue minor sisi kanan & kiri',
+  'Swap sole Vibram + unyellowing midsole Jordan',
+]);
+
+export function isDummySimulationOrder(order: Partial<Order> | null | undefined): boolean {
+  if (!order) return false;
+  const notes = (order.notes ?? '').trim();
+  if (/^Order simulasi harian ke-\d+$/i.test(notes)) return true;
+  if (/^Batch Mitra (SneakerHub Banjarbaru|Outlet Sepatu Martapura|Komunitas Lari Kalsel) \(\d+ pasang\)$/i.test(notes)) {
+    return true;
+  }
+  if (order.partnerId && DUMMY_SIM_PARTNER_IDS.has(order.partnerId)) return true;
+  if (DUMMY_QUICK_NOTES.has(notes) && DUMMY_SIM_CUSTOMER_PHONES.has((order.customerPhone ?? '').trim())) {
+    return true;
+  }
+  return false;
+}
+
+export function scrubDummySimulationFromSnapshot<T extends Record<string, unknown>>(
+  snapshot: T
+): { scrubbed: T; removedOrdersCount: number; hadDummyRecords: boolean } {
+  const rawOrders = Array.isArray(snapshot.orders) ? (snapshot.orders as Order[]) : null;
+  const removedOrderIds = new Set<string>();
+  let filteredOrders: Order[] | null = null;
+
+  if (rawOrders) {
+    filteredOrders = [];
+    for (const ord of rawOrders) {
+      if (isDummySimulationOrder(ord)) {
+        removedOrderIds.add(ord.id);
+      } else {
+        filteredOrders.push(ord);
+      }
+    }
+  }
+
+  const rawShoes = Array.isArray(snapshot.shoes) ? (snapshot.shoes as Shoe[]) : null;
+  const removedShoeIds = new Set<string>();
+  let filteredShoes: Shoe[] | null = null;
+  if (rawShoes) {
+    filteredShoes = [];
+    for (const sh of rawShoes) {
+      if (removedOrderIds.has(sh.orderId)) {
+        removedShoeIds.add(sh.id);
+      } else {
+        filteredShoes.push(sh);
+      }
+    }
+  }
+
+  const rawAssignments = Array.isArray(snapshot.assignments)
+    ? (snapshot.assignments as Array<{ id: string; orderId: string; shoeId: string }>)
+    : null;
+  const removedAssignmentIds = new Set<string>();
+  let filteredAssignments: unknown[] | null = null;
+  if (rawAssignments) {
+    filteredAssignments = [];
+    for (const asg of rawAssignments) {
+      if (removedOrderIds.has(asg.orderId) || removedShoeIds.has(asg.shoeId)) {
+        removedAssignmentIds.add(asg.id);
+      } else {
+        filteredAssignments.push(asg);
+      }
+    }
+  }
+
+  let hadDummyRecords = removedOrderIds.size > 0 || removedShoeIds.size > 0 || removedAssignmentIds.size > 0;
+  const next: Record<string, unknown> = { ...snapshot };
+
+  if (filteredOrders && removedOrderIds.size > 0) {
+    next.orders = filteredOrders;
+  }
+  if (filteredShoes && removedShoeIds.size > 0) {
+    next.shoes = filteredShoes;
+  }
+  if (filteredAssignments && removedAssignmentIds.size > 0) {
+    next.assignments = filteredAssignments;
+  }
+
+  const filterByOrderShoeAsg = (arr: unknown): unknown => {
+    if (!Array.isArray(arr)) return arr;
+    const before = arr.length;
+    const out = arr.filter((item) => {
+      if (!item || typeof item !== 'object') return true;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.orderId === 'string' && removedOrderIds.has(rec.orderId)) return false;
+      if (typeof rec.shoeId === 'string' && removedShoeIds.has(rec.shoeId)) return false;
+      if (typeof rec.workOrderId === 'string' && (removedOrderIds.has(rec.workOrderId) || removedShoeIds.has(rec.workOrderId))) return false;
+      if (typeof rec.assignmentId === 'string' && removedAssignmentIds.has(rec.assignmentId)) return false;
+      return true;
+    });
+    if (out.length !== before) hadDummyRecords = true;
+    return out;
+  };
+
+  for (const key of [
+    'workPhotos',
+    'orderPhotos',
+    'qcInspections',
+    'earnings',
+    'reworkRecords',
+    'stageHistory',
+    'notifications',
+    'queueOverrides',
+    'paymentTransactions',
+    'pairInventoryUsage',
+    'inventoryMovements',
+  ]) {
+    if (key in next) {
+      next[key] = filterByOrderShoeAsg(next[key]);
+    }
+  }
+
+  if (Array.isArray(next.partners)) {
+    const before = next.partners.length;
+    next.partners = (next.partners as Array<{ id?: string }>).filter(
+      (p) => !p?.id || !DUMMY_SIM_PARTNER_IDS.has(p.id)
+    );
+    if ((next.partners as unknown[]).length !== before) hadDummyRecords = true;
+  }
+
+  if (Array.isArray(next.operatingExpenses)) {
+    const before = next.operatingExpenses.length;
+    next.operatingExpenses = (next.operatingExpenses as Array<{ id?: string }>).filter(
+      (o) => !o?.id || !DUMMY_SIM_OPEX_IDS.has(o.id)
+    );
+    if ((next.operatingExpenses as unknown[]).length !== before) hadDummyRecords = true;
+  }
+
+  if (Array.isArray(next.otherFinancialEntries)) {
+    const before = next.otherFinancialEntries.length;
+    next.otherFinancialEntries = (next.otherFinancialEntries as Array<{ id?: string; title?: string }>).filter(
+      (e) =>
+        (!e?.id || !DUMMY_SIM_OTHER_FIN_IDS.has(e.id)) &&
+        !String(e?.title ?? '').includes('(Simulasi Bulanan)')
+    );
+    if ((next.otherFinancialEntries as unknown[]).length !== before) hadDummyRecords = true;
+  }
+
+  if (Array.isArray(next.holdRequests)) {
+    const before = next.holdRequests.length;
+    next.holdRequests = (next.holdRequests as Array<{ id?: string; orderId?: string; shoeId?: string }>).filter(
+      (h) =>
+        h?.id !== 'hreq_sim_01' &&
+        (!h?.orderId || !removedOrderIds.has(h.orderId)) &&
+        (!h?.shoeId || !removedShoeIds.has(h.shoeId))
+    );
+    if ((next.holdRequests as unknown[]).length !== before) hadDummyRecords = true;
+  }
+
+  if (Array.isArray(next.payrollPayments)) {
+    const before = next.payrollPayments.length;
+    next.payrollPayments = (next.payrollPayments as Array<{ referenceNote?: string }>).filter(
+      (p) => p?.referenceNote !== 'Pembayaran bertahap gaji teknisi (simulasi)'
+    );
+    if ((next.payrollPayments as unknown[]).length !== before) hadDummyRecords = true;
+  }
+
+  if (hadDummyRecords && Array.isArray(next.earnings) && (next.earnings as unknown[]).length === 0 && Array.isArray(next.payrolls)) {
+    if ((next.payrolls as unknown[]).length > 0) {
+      next.payrolls = [];
+    }
+  }
+
+  if (Array.isArray(next.customers)) {
+    const remainingPhones = new Set(
+      (filteredOrders ?? []).map((o) => (o.customerPhone ?? '').trim()).filter(Boolean)
+    );
+    const before = next.customers.length;
+    next.customers = (next.customers as Array<{ phone?: string; normalizedPhone?: string }>).filter((c) => {
+      const rawPhone = (c?.phone ?? '').trim();
+      if (DUMMY_SIM_CUSTOMER_PHONES.has(rawPhone) && !remainingPhones.has(rawPhone)) {
+        return false;
+      }
+      return true;
+    });
+    if ((next.customers as unknown[]).length !== before) hadDummyRecords = true;
+  }
+
+  if (Array.isArray(next.auditLogs)) {
+    const before = next.auditLogs.length;
+    next.auditLogs = (next.auditLogs as Array<{ action?: string }>).filter(
+      (a) => a?.action !== 'LOAD_DEMO_DATA' && a?.action !== 'LOAD_MONTH_SIMULATION'
+    );
+    if ((next.auditLogs as unknown[]).length !== before) hadDummyRecords = true;
+  }
+
+  if (
+    hadDummyRecords &&
+    filteredOrders &&
+    filteredOrders.length === 0 &&
+    next.settings &&
+    typeof next.settings === 'object'
+  ) {
+    next.settings = {
+      ...(next.settings as Record<string, unknown>),
+      orderSequence: 0,
+      queueSequenceCounter: 0,
+    };
+  }
+
+  return {
+    scrubbed: next as T,
+    removedOrdersCount: removedOrderIds.size,
+    hadDummyRecords,
+  };
+}

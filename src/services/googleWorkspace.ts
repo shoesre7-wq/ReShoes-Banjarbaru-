@@ -333,10 +333,32 @@ export async function syncCustomersToGoogleSheets(
   };
 }
 
+export function hasActiveGoogleWorkspaceToken(): boolean {
+  return Boolean(memoryAccessToken);
+}
+
+export const LIVE_DRIVE_DB_FILENAME = 'reshoes-ssot-live-database.json';
+
+let cachedLiveDriveFileId: string | null = null;
+
 export interface DriveBackupFileEntry {
   id: string;
   name: string;
   modifiedTime: string;
+  size?: string;
+}
+
+export interface LiveDriveDatabaseSummary {
+  found: boolean;
+  fileId: string | null;
+  fileName: string | null;
+  modifiedTime: string | null;
+  webViewLink: string | null;
+  stateVersion: number;
+  storageEpoch: string | number;
+  cloudRevision: number;
+  ordersCount: number;
+  shoesCount: number;
 }
 
 export async function uploadBackupToGoogleDrive(
@@ -389,10 +411,124 @@ export async function uploadBackupToGoogleDrive(
   };
 }
 
+/**
+ * Single Source of Truth (SSOT) Live Database Sync to Google Drive.
+ * Updates `reshoes-ssot-live-database.json` in place every minute (or on demand)
+ * so Google Drive acts as an unlimited, zero-Firestore-quota live database.
+ */
+export async function syncLiveDatabaseToGoogleDrive(
+  backupPayload: unknown,
+  options?: { interactive?: boolean }
+): Promise<{
+  fileId: string;
+  name: string;
+  webViewLink: string;
+  syncedAt: number;
+}> {
+  const interactive = options?.interactive ?? false;
+  let token = memoryAccessToken;
+  if (!token) {
+    if (!interactive) {
+      throw new Error('DRIVE_TOKEN_NOT_CONNECTED');
+    }
+    token = await ensureAccessToken();
+  }
+
+  // 1. Locate existing canonical live database file in Google Drive if not cached
+  if (!cachedLiveDriveFileId) {
+    const q = encodeURIComponent(`name = '${LIVE_DRIVE_DB_FILENAME}' and trashed = false`);
+    const searchRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&pageSize=1&fields=files(id,name,modifiedTime)`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    if (searchRes.status === 401) {
+      memoryAccessToken = null;
+      cachedLiveDriveFileId = null;
+      throw new Error('Sesi Google Drive berakhir. Silakan hubungkan ulang Google Drive.');
+    }
+    if (searchRes.ok) {
+      const searchJson = (await searchRes.json()) as { files?: DriveBackupFileEntry[] };
+      if (searchJson.files && searchJson.files.length > 0) {
+        cachedLiveDriveFileId = searchJson.files[0].id;
+      }
+    }
+  }
+
+  const boundary = `reshoes_ssot_live_${Date.now()}`;
+  const metadata = JSON.stringify({
+    name: LIVE_DRIVE_DB_FILENAME,
+    mimeType: 'application/json',
+    description: 'ReShoes Banjarbaru Single Source of Truth (SSOT) Live Database (Auto-Synced Every Minute)',
+  });
+  const body = JSON.stringify(backupPayload);
+  const multipartBody = [
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    metadata,
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    body,
+    `--${boundary}--`,
+  ].join('\r\n');
+
+  const isUpdate = Boolean(cachedLiveDriveFileId);
+  const endpoint = isUpdate
+    ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(cachedLiveDriveFileId!)}?uploadType=multipart&fields=id,name,webViewLink`
+    : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink';
+
+  const res = await fetch(endpoint, {
+    method: isUpdate ? 'PATCH' : 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': `multipart/related; boundary=${boundary}`,
+    },
+    body: multipartBody,
+  });
+
+  if (res.status === 404 && isUpdate) {
+    // File was deleted externally from Drive; recreate it
+    cachedLiveDriveFileId = null;
+    return syncLiveDatabaseToGoogleDrive(backupPayload, options);
+  }
+
+  if (res.status === 401) {
+    memoryAccessToken = null;
+    cachedLiveDriveFileId = null;
+    throw new Error('Sesi Google OAuth berakhir. Silakan hubungkan ulang Google Drive.');
+  }
+
+  const parsed = (await res.json()) as {
+    id?: string;
+    name?: string;
+    webViewLink?: string;
+    error?: { message?: string };
+  };
+  if (!res.ok || !parsed.id) {
+    throw new Error(parsed.error?.message || `Gagal menyinkronkan Live Database ke Google Drive (HTTP ${res.status}).`);
+  }
+
+  cachedLiveDriveFileId = parsed.id;
+  return {
+    fileId: parsed.id,
+    name: parsed.name || LIVE_DRIVE_DB_FILENAME,
+    webViewLink: parsed.webViewLink || `https://drive.google.com/file/d/${parsed.id}/view`,
+    syncedAt: Date.now(),
+  };
+}
+
 export async function listDriveBackups(): Promise<DriveBackupFileEntry[]> {
-  const q = encodeURIComponent("name contains 'reshoes-database-backup' and trashed = false");
+  const q = encodeURIComponent(
+    `(name = '${LIVE_DRIVE_DB_FILENAME}' or name contains 'reshoes-database-backup') and trashed = false`
+  );
   const data = await googleFetch<{ files?: DriveBackupFileEntry[] }>(
-    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&pageSize=6&fields=files(id,name,modifiedTime)`,
+    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&pageSize=8&fields=files(id,name,modifiedTime,size)`,
     { method: 'GET' }
   );
   return data.files ?? [];
@@ -404,3 +540,107 @@ export async function downloadBackupFromGoogleDrive(fileId: string): Promise<unk
     { method: 'GET' }
   );
 }
+
+export async function fetchLiveDatabaseFromGoogleDrive(options?: {
+  interactive?: boolean;
+}): Promise<{
+  summary: LiveDriveDatabaseSummary;
+  payload: unknown | null;
+}> {
+  const interactive = options?.interactive ?? false;
+  let token = memoryAccessToken;
+  if (!token) {
+    if (!interactive) {
+      return {
+        summary: {
+          found: false,
+          fileId: null,
+          fileName: null,
+          modifiedTime: null,
+          webViewLink: null,
+          stateVersion: 0,
+          storageEpoch: 0,
+          cloudRevision: 0,
+          ordersCount: 0,
+          shoesCount: 0,
+        },
+        payload: null,
+      };
+    }
+    token = await ensureAccessToken();
+  }
+
+  const q = encodeURIComponent(
+    `(name = '${LIVE_DRIVE_DB_FILENAME}' or name contains 'reshoes-database-backup') and trashed = false`
+  );
+  const listRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&pageSize=4&fields=files(id,name,modifiedTime)`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (listRes.status === 401) {
+    memoryAccessToken = null;
+    throw new Error('Sesi Google Drive berakhir. Silakan hubungkan ulang Google Drive.');
+  }
+  if (!listRes.ok) {
+    throw new Error(`Gagal memeriksa Live Database di Google Drive (HTTP ${listRes.status}).`);
+  }
+  const listJson = (await listRes.json()) as { files?: DriveBackupFileEntry[] };
+  const files = listJson.files ?? [];
+  const targetFile =
+    files.find((f) => f.name === LIVE_DRIVE_DB_FILENAME) ?? files[0] ?? null;
+
+  if (!targetFile) {
+    return {
+      summary: {
+        found: false,
+        fileId: null,
+        fileName: null,
+        modifiedTime: null,
+        webViewLink: null,
+        stateVersion: 0,
+        storageEpoch: 0,
+        cloudRevision: 0,
+        ordersCount: 0,
+        shoesCount: 0,
+      },
+      payload: null,
+    };
+  }
+
+  if (targetFile.name === LIVE_DRIVE_DB_FILENAME) {
+    cachedLiveDriveFileId = targetFile.id;
+  }
+
+  const rawPayload = await downloadBackupFromGoogleDrive(targetFile.id);
+  const obj = (rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) as Record<string, unknown>;
+  const snap = ((obj.snapshot && typeof obj.snapshot === 'object' ? obj.snapshot : obj) ?? {}) as Record<
+    string,
+    unknown
+  >;
+
+  const ordersArr = Array.isArray(snap.orders) ? snap.orders : [];
+  const shoesArr = Array.isArray(snap.shoes) ? snap.shoes : [];
+  const stateVersion = Number(snap.stateVersion ?? obj.stateVersion ?? 1) || 1;
+  const storageEpoch = (snap.storageEpoch ?? obj.storageEpoch ?? 1) as string | number;
+  const cloudRevision = Number(snap.cloudRevision ?? obj.cloudRevision ?? stateVersion) || stateVersion;
+
+  return {
+    summary: {
+      found: true,
+      fileId: targetFile.id,
+      fileName: targetFile.name,
+      modifiedTime: targetFile.modifiedTime,
+      webViewLink: `https://drive.google.com/file/d/${targetFile.id}/view`,
+      stateVersion,
+      storageEpoch,
+      cloudRevision,
+      ordersCount: ordersArr.length,
+      shoesCount: shoesArr.length,
+    },
+    payload: rawPayload,
+  };
+}
+

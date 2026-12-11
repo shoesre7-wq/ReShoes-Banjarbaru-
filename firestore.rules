@@ -477,7 +477,8 @@ service cloud.firestore {
         data.workshopId == workshopId &&
         data.docKind in [
           'settings', 'ownerTarget', 'printerSettings', 'templates', 'catalogItems',
-          'inventoryItems', 'technicians', 'whatsappTemplates', 'partners', 'invites', 'ownerPinRecords'
+          'inventoryItems', 'technicians', 'whatsappTemplates', 'partners', 'invites',
+          'ownerPinRecords', 'biConfig', 'marketingConfig'
         ] &&
         data.docKind == docId &&
         (data.dataMap == null || data.dataMap is map) &&
@@ -505,7 +506,11 @@ service cloud.firestore {
           'EARNING', 'PAYROLL', 'PAYROLL_PAYMENT', 'ADJUSTMENT', 'QC',
           'STAGE_HISTORY', 'NOTIFICATION', 'QUEUE_OVERRIDE', 'PROD_AUDIT', 'AUDIT',
           'OPEX', 'OTHER_FIN', 'FIN_SNAPSHOT', 'HOLD_REQUEST', 'REWORK',
-          'INV_MOVEMENT', 'PAIR_USAGE', 'PAYMENT_TX', 'ARCHIVE_BATCH', 'WA_LOG', 'GOOGLE_SYNC'
+          'INV_MOVEMENT', 'PAIR_USAGE', 'PAYMENT_TX', 'ARCHIVE_BATCH', 'WA_LOG', 'GOOGLE_SYNC',
+          'CASH_TX', 'BUDGET', 'BUDGET_REV', 'MAT_CONSUMPTION', 'SOP_EXEC', 'DELIVERY_JOB',
+          'LOYALTY_MEMBER', 'LOYALTY_TX', 'FEEDBACK', 'REFERRAL', 'ANOMALY_ALERT', 'AI_ASSESSMENT',
+          'MKT_JOB', 'MKT_SOURCE', 'MKT_REPORT', 'MKT_INSIGHT', 'MKT_REC', 'MKT_CAMPAIGN',
+          'MKT_EXPERIMENT', 'MKT_LOG'
         ] &&
         isReqStr(data.entityId, 1, 128) &&
         isOptStr(data.periodMonth, 32) &&
@@ -516,11 +521,20 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isOwnerOnlyLedgerKind(kind) {
+      return kind in [
+        'CASH_TX', 'BUDGET', 'BUDGET_REV', 'MAT_CONSUMPTION', 'SOP_EXEC', 'DELIVERY_JOB',
+        'LOYALTY_MEMBER', 'LOYALTY_TX', 'FEEDBACK', 'REFERRAL', 'ANOMALY_ALERT', 'AI_ASSESSMENT',
+        'MKT_JOB', 'MKT_SOURCE', 'MKT_REPORT', 'MKT_INSIGHT', 'MKT_REC', 'MKT_CAMPAIGN',
+        'MKT_EXPERIMENT', 'MKT_LOG'
+      ];
+    }
+
     function isSensitiveFinanceKind(kind) {
       return kind in [
         'OPEX', 'OTHER_FIN', 'FIN_SNAPSHOT', 'PAYROLL', 'PAYROLL_PAYMENT',
         'ADJUSTMENT', 'PAYMENT_TX', 'WA_LOG'
-      ];
+      ] || isOwnerOnlyLedgerKind(kind);
     }
 
     // =========================================================================
@@ -894,7 +908,7 @@ service cloud.firestore {
 
       match /configDocs/{docId} {
         allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(docId) && (
-          docId == 'ownerPinRecords'
+          docId in ['ownerPinRecords', 'biConfig', 'marketingConfig']
             ? isWorkshopOwner(workshopId)
             : (docId in ['invites', 'partners']
                 ? (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId))
@@ -909,7 +923,7 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           workshopExists(workshopId) && (
-            docId == 'ownerPinRecords'
+            docId in ['ownerPinRecords', 'biConfig', 'marketingConfig']
               ? isWorkshopOwner(workshopId)
               : (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId))
           );
@@ -924,7 +938,7 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['dataMap', 'itemsList', 'updatedAt']) && (
-            docId == 'ownerPinRecords'
+            docId in ['ownerPinRecords', 'biConfig', 'marketingConfig']
               ? isWorkshopOwner(workshopId)
               : (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId))
           );
@@ -935,13 +949,17 @@ service cloud.firestore {
       match /ledgerRecords/{recordId} {
         allow get: if isVerifiedUser() && isValidId(workshopId) && isValidId(recordId) && (
           isWorkshopOwner(workshopId) ||
-          isWorkshopAdmin(workshopId) ||
-          (isWorkshopTechnician(workshopId) && !isSensitiveFinanceKind(existing().recordKind))
+          (!isOwnerOnlyLedgerKind(existing().recordKind) && (
+            isWorkshopAdmin(workshopId) ||
+            (isWorkshopTechnician(workshopId) && !isSensitiveFinanceKind(existing().recordKind))
+          ))
         );
         allow list: if isVerifiedUser() && (
           isWorkshopOwner(workshopId) ||
-          isWorkshopAdmin(workshopId) ||
-          (isWorkshopTechnician(workshopId) && !isSensitiveFinanceKind(existing().recordKind))
+          (!isOwnerOnlyLedgerKind(existing().recordKind) && (
+            isWorkshopAdmin(workshopId) ||
+            (isWorkshopTechnician(workshopId) && !isSensitiveFinanceKind(existing().recordKind))
+          ))
         );
         allow create: if isVerifiedUser() &&
           isValidId(workshopId) &&
@@ -953,8 +971,10 @@ service cloud.firestore {
           workshopExists(workshopId) &&
           isWorkshopStaff(workshopId) && (
             isWorkshopOwner(workshopId) ||
-            isWorkshopAdmin(workshopId) ||
-            !isSensitiveFinanceKind(incoming().recordKind)
+            (!isOwnerOnlyLedgerKind(incoming().recordKind) && (
+              isWorkshopAdmin(workshopId) ||
+              !isSensitiveFinanceKind(incoming().recordKind)
+            ))
           );
         allow update: if isVerifiedUser() &&
           isValidId(workshopId) &&
@@ -971,8 +991,10 @@ service cloud.firestore {
             'periodMonth', 'recordCreatedAt', 'payload', 'updatedAt'
           ]) && (
             isWorkshopOwner(workshopId) ||
-            isWorkshopAdmin(workshopId) ||
-            !isSensitiveFinanceKind(existing().recordKind)
+            (!isOwnerOnlyLedgerKind(existing().recordKind) && (
+              isWorkshopAdmin(workshopId) ||
+              !isSensitiveFinanceKind(existing().recordKind)
+            ))
           );
         allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(recordId) &&
           isWorkshopOwner(workshopId);

@@ -7,7 +7,7 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "lint": "tsc --noEmit && eslint src server server.ts audit-engine",
-    "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts tests/addendum.integration.test.ts tests/uwsae.test.ts tests/firestoreRules.test.ts",
+    "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts tests/addendum.integration.test.ts tests/uwsae.test.ts tests/firestoreRules.test.ts tests/biEcosystem.test.ts tests/marketingIntelligence.test.ts",
     "audit:uwsae": "tsx audit-engine/cli.ts",
     "build:apk": "node scripts/build-android-apk.mjs",
     "start": "node server.ts"

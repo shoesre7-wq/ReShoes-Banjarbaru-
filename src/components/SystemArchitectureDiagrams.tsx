@@ -32,239 +32,239 @@ const NODE_DETAILS: Record<string, NodeDetail> = {
   // Diagram 1: System Logic Workflow
   wf_auth: {
     id: 'wf_auth',
-    title: '1. Autentikasi Wajib Gmail / Firebase & Owner Switch',
-    layer: 'Gerbang Akses & Sesi',
+    title: '1. Autentikasi Wajib Gmail Firebase dan Owner Switch',
+    layer: 'Gerbang Akses dan Sesi',
     summary:
-      'Semua user wajib terhubung ke akun Gmail perangkat (Firebase Popup OAuth atau Android AccountManager) sebelum mendapat sesi HMAC-SHA256.',
+      'Setiap pengguna wajib terhubung ke akun Gmail yang terverifikasi melalui Firebase Authentication atau jembatan Android AccountManager sebelum server menerbitkan token sesi HMAC SHA256 yang menjaga hak akses berdasarkan empat peran operasional.',
     rules: [
-      'Email harus terdaftar sebagai akun aktif atau undangan valid dari Owner.',
-      'Token sesi HMAC-SHA256 berlaku 12 jam dan dicek pada setiap request API & koneksi WebSocket.',
-      'Owner memiliki hak isOwnerSession untuk berpindah masuk ke akun Admin/QC/Teknisi tanpa hambatan.',
+      'Alamat email pengguna wajib terdaftar sebagai anggota aktif atau memiliki undangan resmi dari Owner sebelum dapat membuka modul operasional.',
+      'Token sesi HMAC SHA256 diverifikasi dengan timingSafeEqual pada setiap permintaan REST API maupun sambungan WebSocket real time.',
+      'Akun Owner memiliki hak isOwnerSession untuk berpindah peran ke tampilan Manager, Kasir, atau Teknisi secara instan guna melakukan supervisi lapangan.',
     ],
     refs: ['/api/auth/login-google', '/api/auth/switch-member', 'member_pins'],
   },
   wf_pos: {
     id: 'wf_pos',
-    title: '2. Input Order POS & Proteksi Anti-Double-Input',
-    layer: 'Intake & Idempotency',
+    title: '2. Input Order POS, AI Shoe Assessment, dan Anti Double Input',
+    layer: 'Intake dan Idempotency',
     summary:
-      'Admin/Owner menginput data pelanggan/mitra B2B, pasangan sepatu, layanan, harga POS, HPP bahan, DP/Lunas, dan foto kondisi awal.',
+      'Kasir atau Owner mencatat pelanggan serta mitra B2B bersama pasangan sepatu, layanan restorasi, harga POS, HPP bahan, status pembayaran, dan analisis kondisi sepatu berbantuan AI Vision dalam satu transaksi yang terlindung dari duplikasi.',
     rules: [
-      'Tombol SIMPAN ORDER langsung terkunci (DISABLED + MENYIMPAN ORDER...) sebelum request dikirim.',
-      'Setiap transaksi membawa Unique Idempotency Key; retry akibat timeout memeriksa /api/orders/idempotency/:key terlebih dahulu.',
-      'Backend melakukan deduplikasi lintas perangkat & akun menggunakan tabel idempotency_keys SQLite.',
+      'Tombol simpan langsung dikunci pada sisi antarmuka sebelum paket data dikirim agar klik berulang pada jaringan lambat tidak memicu pengiriman ganda.',
+      'Setiap transaksi membawa idempotency key unik sehingga upaya kirim ulang saat koneksi terputus akan memeriksa endpoint verifikasi terlebih dahulu.',
+      'Database SQLite melakukan deduplikasi lintas perangkat secara atomik melalui tabel idempotency_keys sebelum menambah baris order maupun antrean.',
     ],
-    refs: ['POST /api/orders', 'GET /api/orders/idempotency/:key', 'orders, shoes, idempotency_keys'],
+    refs: ['POST /api/orders', 'GET /api/orders/idempotency/:key', 'POST /api/owner/ai-shoe-assessment'],
   },
   wf_fifo: {
     id: 'wf_fifo',
-    title: '3. Isolasi 5 Alur Kerja & Mesin Antrean FIFO 5-Pair Window',
+    title: '3. Isolasi Lima Jalur Layanan dan Mesin Antrean FIFO Lima Pasang',
     layer: 'Mesin Antrean Produksi',
     summary:
-      'Order otomatis dipecah menjadi Work Order (sepatu) dan WorkAssignment (tahap) dengan aturan antrean ketat FIFO 5 pasang aktif per jalur.',
+      'Setiap order secara otomatis dipecah menjadi unit sepatu dan penugasan kerja dengan pembatasan ketat FIFO window maksimal lima pasang sepatu aktif pada masing masing dari lima jalur layanan spesialis.',
     rules: [
-      '5 jalur terisolasi: REGLUE, DEEP_CLEAN, REPAINT, UNYELLOWING, dan SWAP_SOLE.',
-      'Maksimal 5 pasang sepatu berstatus terbuka (READY/CLAIMED/IN_PROGRESS/PENDING_QC) per jalur; sisanya masuk WAITING.',
-      'Sequential Stage Lock: tahap ke-2, ke-3, dst tetap LOCKED hingga tahap sebelumnya berstatus APPROVED QC.',
+      'Lima jalur produksi berjalan terisolasi penuh mencakup Reglue, Deep Clean, Repaint, Unyellowing, dan Swap Sole agar hambatan di satu layanan tidak mengunci jalur lainnya.',
+      'Maksimal lima pasang sepatu berstatus terbuka pada setiap jalur sedangkan urutan keenam dan seterusnya ditempatkan di waiting list hingga slot terdepan selesai.',
+      'Menerapkan sequential stage lock di mana tahap pengerjaan kedua dan ketiga tetap terkunci sampai tahap sebelumnya dinyatakan lulus oleh Quality Control.',
     ],
     refs: ['MAX_OPEN_QUEUE_PAIRS = 5', 'work_assignments', 'WaitingListScreen'],
   },
   wf_tech: {
     id: 'wf_tech',
-    title: '4. Eksekusi Teknisi & Wajib Dokumentasi Foto',
+    title: '4. Eksekusi Teknisi dan Dokumentasi Foto Berbasis SOP',
     layer: 'Lantai Produksi Teknisi',
     summary:
-      'Teknisi mengambil tugas READY sesuai batas beban aktif (maxActiveTasksPerTech), memulai pengerjaan, dan mengunggah foto bukti SOP.',
+      'Teknisi mengklaim tugas dari slot FIFO yang siap dikerjakan sesuai batas beban kerja aktif, menjalankan restorasi sesuai standar teknis Reglue Specialist, dan mengunggah bukti foto sebelum mengajukan pemeriksaan mutu.',
     rules: [
-      'Ambil tugas (CLAIM) hanya diizinkan pada slot antrean terdepan yang READY atau setelah slot kosong.',
-      'Unggah foto Before / Proses / After divalidasi sebelum tombol Selesai Minta QC dapat dijalankan.',
-      'Progres tercatat permanen di production_stage_history dan memicu notifikasi ke QC/Supervisor.',
+      'Pengambilan tugas hanya diizinkan pada slot antrean terdepan yang berstatus terbuka serta belum melampaui batas maksimal tugas aktif per teknisi.',
+      'Unggahan foto kondisi awal, proses pengerjaan, dan hasil akhir divalidasi oleh sistem sebelum tombol pengajuan Quality Control dapat dijalankan.',
+      'Setiap perubahan tahapan tercatat permanen pada riwayat produksi dan langsung mengirim pemberitahuan real time ke meja inspeksi.',
     ],
     refs: ['POST /api/queue/claim', 'POST /api/queue/photo', 'POST /api/queue/complete'],
   },
   wf_supervisor: {
     id: 'wf_supervisor',
-    title: '5. Production Control Center (Hold, Override, Reassign)',
-    layer: 'Kontrol Supervisor & Admin',
+    title: '5. Production Control Center untuk Hold, Override, dan Reassign',
+    layer: 'Kontrol Supervisor dan Admin',
     summary:
-      'Owner/Admin/QC mengendalikan kondisi pengecualian operasional agar bottleneck tidak menghambat antrean lain.',
+      'Owner, Manager, dan petugas QC memiliki kendali penuh untuk menangani pengecualian operasional di bengkel agar kendala material pada satu sepatu tidak menghambat kelancaran antrean pasangan lainnya.',
     rules: [
-      'HOLD / RELEASE: Menahan sepatu bermasalah/menunggu konfirmasi pelanggan dan otomatis membuka slot FIFO untuk pasangan berikutnya.',
-      'OVERRIDE ANTREAN: Mengubah nomor urut prioritas dengan alasan wajib tercatat di production_queue_overrides.',
-      'REASSIGN: Memindahkan tugas teknisi yang berhalangan ke teknisi lain secara aman.',
+      'Tindakan hold menahan sementara sepatu yang menunggu konfirmasi pelanggan sekaligus mempromosikan pasangan berikutnya dari waiting list ke dalam slot FIFO.',
+      'Fitur override antrean mengizinkan perubahan prioritas urutan kerja dengan kewajiban mencatat alasan resmi ke dalam log audit produksi.',
+      'Pemindahan tugas atau reassign mengalihkan pengerjaan dari teknisi yang berhalangan kepada teknisi pengganti tanpa merusak riwayat tahapan.',
     ],
     refs: ['POST /api/queue/supervisor/hold', 'POST /api/queue/supervisor/override', 'hold_requests'],
   },
   wf_qc: {
     id: 'wf_qc',
-    title: '6. Quality Control Gate (Approve vs Rework)',
-    layer: 'Gerbang Kualitas & Rework',
+    title: '6. Quality Control Gate untuk Kelulusan dan Rework Otomatis',
+    layer: 'Gerbang Kualitas dan Rework',
     summary:
-      'QC Inspector atau Owner memeriksa hasil tahap teknisi. Keputusan QC menentukan terbitnya upah dan kelanjutan tahap.',
+      'Petugas Quality Control atau Owner memeriksa kekuatan lem, kerapian jahitan, dan kebersihan hasil akhir sebelum memutuskan kelulusan tahap atau mengembalikan sepatu untuk pengerjaan ulang.',
     rules: [
-      'QC PASS (APPROVED): Membuka stage berikutnya pada sepatu, memicu pencatatan upah teknisi, atau menandai sepatu COMPLETED.',
-      'QC REJECT (REWORK): Mengembalikan tahap ke status REWORK dengan kategori cacat & biaya rework ke teknisi.',
-      'Semua inspeksi terekam di qc_inspections dan reworkRecords.',
+      'Keputusan lulus pemeriksaan langsung membuka kunci tahap berikutnya, memicu pencatatan hak upah teknisi, atau menandai sepatu siap diambil pelanggan.',
+      'Keputusan tolak pemeriksaan mengembalikan tugas ke status rework beserta catatan kategori cacat tanpa menggandakan pencatatan upah teknisi.',
+      'Seluruh riwayat kelulusan dan rework disimpan untuk menghitung rasio first pass yield serta evaluasi performa teknisi secara objektif.',
     ],
     refs: ['POST /api/queue/qc', 'qc_inspections', 'reworkRecords'],
   },
   wf_finance: {
     id: 'wf_finance',
-    title: '7. Upah Flat Rp20.000, Payroll & Owner Financial Center',
-    layer: 'Keuangan, HPP & Payroll',
+    title: '7. Upah Flat Rp20.000, Payroll, dan Owner Command Center Terpadu',
+    layer: 'Keuangan, BI, dan Marketing AI Agent',
     summary:
-      'Kebijakan upah seragam Rp20.000/tahap langsung tercatat otomatis saat QC lulus dan terintegrasi ke seluruh neraca Owner.',
+      'Kebijakan upah tetap dua puluh ribu rupiah per tahap yang lulus QC terhubung langsung ke buku besar keuangan, laporan laba rugi akrual, serta pusat komando Owner yang menyatukan analisis bisnis dan Marketing AI Agent dalam satu modul tunggal.',
     rules: [
-      'Teknisi menerima Rp20.000 per tahap APPROVED dalam tabel technician_earnings.',
-      'Payroll bulanan dapat di-generate, diedit, dibayar bertahap (slip & bukti transfer), atau di-reset per periode.',
-      'Owner Financial Center menghitung Omzet Akrual, HPP Bahan, Upah, OPEX, Laba Bersih, serta Analisis AI Gemini.',
+      'Setiap tahap yang dinyatakan lulus oleh QC otomatis mencatat hak upah teknisi sebesar dua puluh ribu rupiah tanpa risiko duplikasi saat terjadi rework.',
+      'Owner Command Center menyajikan analisis accrual revenue recognition, arus kas, efisiensi HPP bahan, serta simulasi kapasitas bengkel tanpa membebani performa halaman lain.',
+      'Marketing AI Agent dua belas submenu terintegrasi langsung sebagai tab kedelapan di dalam Owner Command Center tanpa duplikasi menu dengan dukungan riset web berpelindung SSRF guard.',
     ],
-    refs: ['POST /api/payroll/generate', 'POST /api/owner/ai-analysis', 'technician_earnings'],
+    refs: ['POST /api/payroll/generate', 'POST /api/owner/ai-analysis', 'POST /api/owner/marketing/research'],
   },
   wf_output: {
     id: 'wf_output',
-    title: '8. Thermal Printer, WhatsApp, Backup Multi-Lapis & Arsip',
-    layer: 'Output & Ketahanan Data',
+    title: '8. Single Source of Truth, Live Database Google Drive Tiap 1 Menit, dan Cloudflare Edge',
+    layer: 'Output dan Single Source of Truth',
     summary:
-      'Customer menerima struk & notifikasi siap ambil; data diamankan oleh SQLite WAL, Supabase Cloud, Google Drive, dan Export JSON.',
+      'Pelanggan menerima struk thermal dan pesan WhatsApp otomatis sementara seluruh data workshop disinkronkan menggunakan arsitektur Single Source of Truth dengan backup otomatis langsung setiap satu menit ke Google Drive dan Cloudflare Edge.',
     rules: [
-      'Cetak struk thermal 58mm/80mm (Browser ESC/POS & Android Bluetooth Bridge) + template WhatsApp otomatis.',
-      'Backup 3 lapis: Checkpoint .db lokal + Auto-Sync Cloud Supabase + Export/Restore JSON & Google Drive.',
-      'Arsip & Reset Bulanan memindahkan order COMPLETED ke ARCHIVED tanpa menghapus histori keuangan.',
+      'Konvergensi data dikendalikan oleh penanda stateVersion, storageEpoch, dan cloudRevision antara Frontend IndexedDB, Backend SQLite WAL, Live Database Google Drive, Cloudflare Edge, serta Supabase.',
+      'Setiap satu menit serta saat terjadi mutasi, sistem memperbarui berkas tunggal reshoes-ssot-live-database.json di Google Drive secara in-place tanpa membuat berkas duplikat.',
+      'Penjadwalan sinkronisasi latar belakang berjalan pada frame idle browser sehingga interaksi kasir dan teknisi tetap responsif bebas lag.',
     ],
-    refs: ['POST /api/backup/restore', 'POST /api/backup/supabase/push', 'POST /api/archive/execute-reset'],
+    refs: ['server/ssotLiveStorage.ts', 'POST /api/ssot/sync-now', 'src/services/googleWorkspace.ts'],
   },
 
   // Diagram 2: Framework & Tech Stack
   fw_client: {
     id: 'fw_client',
-    title: 'Frontend SPA — React 19 + TypeScript + Tailwind CSS v4 + Vite 8',
-    layer: 'Presentation Layer (Browser & WebView)',
+    title: 'Frontend SPA React 19, TypeScript, Tailwind CSS v4, dan Idle Prefetching',
+    layer: 'Presentation Layer',
     summary:
-      'Antarmuka mobile-first responsif dengan lazy-loaded screens, Design System ReShoes Deep Navy & Brand Gold, dan state reaktif terpusat.',
+      'Antarmuka web modern dengan pemisahan kode berbasis modul, pemuatan latar belakang pada saat browser idle, serta kalkulasi analitik malas agar perpindahan antar menu berlangsung seketika tanpa hambatan.',
     rules: [
-      'React 19.3 dengan React.lazy & Suspense + ScreenErrorBoundary pada setiap modul halaman.',
-      'Tailwind CSS v4 (@tailwindcss/vite) + CSS Variables untuk mode Light/Dark konsisten.',
-      'ReShoesContext mengelola snapshot server, WebSocket auto-reconnect, antrean offline, dan sinkronisasi.',
+      'Menggunakan React 19 dengan pemuatan modul dinamis serta prefetch otomatis melalui requestIdleCallback untuk menghilangkan jeda perpindahan layar.',
+      'Kalkulasi analitik berat pada ReShoesContext disimpan dalam referensi memori dan hanya dihitung ulang ketika pengguna membuka layar analitik atau keuangan.',
+      'Backup otomatis setiap satu menit ke Live Database Google Drive dan Server SSOT dijalankan pada waktu senggang main thread agar tidak pernah mengganggu responsivitas klik pengguna.',
     ],
-    refs: ['src/App.tsx', 'src/store/ReShoesContext.tsx', 'vite.config.ts'],
+    refs: ['src/App.tsx', 'src/store/ReShoesContext.tsx', 'src/screens/DashboardScreen.tsx'],
   },
   fw_android: {
     id: 'fw_android',
-    title: 'Hybrid Native Bridge — Android WebView APK (com.reshoes.technician)',
+    title: 'Hybrid Native Bridge Android WebView APK',
     layer: 'Mobile Device Layer',
     summary:
-      'Aplikasi Android membungkus SPA Vite dan menyediakan bridge native untuk Gmail AccountManager, cek kesehatan server, dan printer Bluetooth.',
+      'Aplikasi Android membungkus antarmuka web ReShoes dan menyediakan jembatan perangkat keras untuk autentikasi Gmail AccountManager, pemeriksaan kesehatan koneksi server, serta pencetakan struk Bluetooth.',
     rules: [
-      'Menyediakan __RESHOES_NET_BRIDGE__ & __RESHOES_GOOGLE_BRIDGE__ untuk autentikasi native tanpa popup terblokir.',
-      'Aset web dibundle ke android/app/src/main/assets via npm run build:apk -- --prepare-only.',
-      'Mendukung konfigurasi URL server workshop (LAN IP workshop atau Cloud HTTPS).',
+      'Menyediakan jembatan native untuk masuk dengan akun Google perangkat tanpa kendala pemblokiran jendela popup pada WebView.',
+      'Mendukung pencetakan struk thermal 58 milimeter dan 80 milimeter secara langsung melalui protokol ESC POS maupun koneksi Bluetooth perangkat.',
+      'Memungkinkan pergantian alamat server antara jaringan lokal bengkel dan domain cloud HTTPS secara fleksibel.',
     ],
     refs: ['android/', 'src/services/gmailAuth.ts', 'scripts/build-apk.mjs'],
   },
   fw_server: {
     id: 'fw_server',
-    title: 'Backend Runtime — Node.js 22 + Express 5 + ws WebSocket + tsx',
-    layer: 'Application & Realtime Server (Port 3000)',
+    title: 'Backend Runtime Node.js 22, Express 5, WebSocket, dan Multi-Engine AI',
+    layer: 'Application and Realtime Server',
     summary:
-      'Server tunggal menangani REST API, Vite dev/static SPA serving, kompresi gzip, rate limiter, keamanan header, dan sinkronisasi WebSocket.',
+      'Server terpadu yang melayani endpoint REST API, kompresi gzip, penyiaran snapshot WebSocket terkompresi, serta empat mesin kecerdasan buatan termasuk riset arsitektur dan pemasaran multi sumber.',
     rules: [
-      'Express 5 REST API dengan compression() gzip dan limit 150MB khusus endpoint /api/backup/restore.',
-      'WebSocketServer (ws) dengan perMessageDeflate mengirim broadcastSnapshot real-time ke seluruh perangkat terhubung.',
-      'Auth sliding-window rate limiter (40 percobaan / 5 menit), HMAC session token, & @google/genai AI Financial Advisor.',
+      'Express 5 menangani transaksi operasional, pemulihan cadangan hingga 150 megabyte, serta titik akhir sinkronisasi otomatis saat pengguna tidak aktif.',
+      'Server WebSocket menyiarkan perubahan stateVersion secara instan ke seluruh perangkat kasir, teknisi, dan Owner yang sedang terhubung.',
+      'Menjalankan layanan AI terpadu meliputi Executive Financial Narrative, Business Copilot, Vision Shoe Assessment, Marketing Intelligence, dan Architecture Research.',
     ],
-    refs: ['server.ts', 'server/uwsaeRouter.ts', 'server/firebaseAuthVerify.ts'],
+    refs: ['server.ts', 'server/aiServices.ts', 'server/marketing/marketingAnalysisEngine.ts'],
   },
   fw_sqlite: {
     id: 'fw_sqlite',
-    title: 'Primary Database — node:sqlite (WAL Mode + Additive Migration)',
+    title: 'Primary Database SQLite Write Ahead Logging dan Transaksi Atomik',
     layer: 'Core Transactional Persistence',
     summary:
-      'Database SQLite built-in Node.js berjalan dalam mode WAL (Write-Ahead Logging) dengan PRAGMA foreign_keys = ON dan migrasi aditif non-destruktif.',
+      'Basis data relasional internal Node.js yang beroperasi dalam mode Write Ahead Logging dengan penegakan kunci asing penuh serta migrasi skema aditif yang menjaga keutuhan data lintas pembaruan.',
     rules: [
-      'Tabel relasional inti: orders, shoes, work_assignments, technician_earnings, qc_inspections, idempotency_keys.',
-      'Tabel app_kv menyimpan konfigurasi, anggota, template, customer, mitra, payroll, dan log.',
-      'Otomatis membuat safety checkpoint (.db) pra-update, pra-simulasi, dan pra-restore.',
+      'Menyimpan tabel operasional inti meliputi orders, shoes, work_assignments, technician_earnings, qc_inspections, dan idempotency_keys.',
+      'Menyimpan dokumen konfigurasi, katalog layanan, persediaan bahan, mitra B2B, serta laporan Marketing AI di dalam penyimpanan key value terstruktur.',
+      'Membuat titik pemulihan otomatis berupa salinan berkas database lokal sebelum menjalankan simulasi, pembaruan skema, maupun pemulihan cadangan.',
     ],
     refs: ['server/queueEngine.ts', 'data/reshoes_production.db', 'data/backups/'],
   },
   fw_cloud: {
     id: 'fw_cloud',
-    title: 'Cloud Services — Firebase Auth + Supabase Cloud Backup + Google Workspace',
-    layer: 'External Cloud & OAuth Integrations',
+    title: 'Live Database Google Drive (Auto-Backup 1 Menit), Cloudflare Edge & Supabase',
+    layer: 'Single Source of Truth Cloud Persistence',
     summary:
-      'Integrasi cloud terpisah sesuai peran: verifikasi identitas Google, backup cloud otomatis lintas restart, dan ekspor dokumen Workspace.',
+      'Arsitektur penyimpanan Single Source of Truth bebas batas kuota Firebase Firestore yang memadukan pembaruan berkas database live di Google Drive setiap satu menit bersama Cloudflare Edge Webhook dan Supabase PostgreSQL.',
     rules: [
-      'Firebase Auth memverifikasi ID Token Google pengguna; Firestore Rules disiapkan sesuai blueprint.',
-      'Supabase PostgreSQL (reshoes_cloud_backups) menyimpan snapshot otomatis & memulihkan saat fresh boot.',
-      'Google Docs, Sheets, & Drive OAuth client-side untuk profil pelanggan, sinkronisasi CRM, dan cadangan file JSON.',
+      'Memperbarui berkas kanonis reshoes-ssot-live-database.json di Google Drive secara otomatis setiap 60 detik menggunakan OAuth Google Drive API v3.',
+      'Menyimpan cermin atomik reshoes_ssot_live_mirror.json di server dan mendorong snapshot ke Cloudflare Workers D1/R2 atau Google Drive Webhook bila dikonfigurasi.',
+      'Mencadangkan snapshot berkala ke tabel reshoes_cloud_backups di Supabase sebagai lapisan pemulihan bencana tambahan.',
     ],
-    refs: ['server/supabaseBackup.ts', 'src/services/googleWorkspace.ts', 'firebase-blueprint.json'],
+    refs: ['server/ssotLiveStorage.ts', 'src/services/googleWorkspace.ts', 'server/supabaseBackup.ts'],
   },
   fw_uwsae: {
     id: 'fw_uwsae',
-    title: 'Quality Engine — UWSAE 8-Dimensi + Playwright + node:test',
-    layer: 'Automated Audit, Testing & Verification',
+    title: 'Quality Engine UWSAE Delapan Dimensi dan Automated Verification',
+    layer: 'Automated Audit and Testing',
     summary:
-      'Mesin audit internal mengevaluasi kesiapan arsitektur, fungsional, performa, keamanan, aksesibilitas, keandalan API/DB, dan deployment.',
+      'Mesin verifikasi otomatis yang menguji kesiapan arsitektur, ketepatan aturan antrean FIFO, keamanan aturan Firestore, serta keandalan mesin kecerdasan buatan melalui rangkaian pengujian terukur.',
     rules: [
-      'UWSAE memindai repo + menguji aplikasi live via headless Chromium Playwright dengan skor 0–100.',
-      'Suite node:test menguji aturan FIFO, idempotency, payroll, template upah, UWSAE, dan restore JSON.',
-      'Validasi ketat TypeScript (tsc --noEmit), ESLint, dan Vite production bundle.',
+      'Menjalankan evaluasi otomatis pada delapan dimensi kualitas perangkat lunak mulai dari arsitektur hingga kesiapan produksi.',
+      'Menguji logika antrean lima pasang, idempotency transaksi, perhitungan upah flat dua puluh ribu rupiah, serta mesin analisis pemasaran melalui suite pengujian otomatis.',
+      'Memastikan seluruh kode lulus pemeriksaan tipe TypeScript, aturan keamanan ESLint Firestore, dan kompilasi bundel produksi.',
     ],
-    refs: ['audit-engine/auditRunner.ts', 'tests/queueEngine.test.ts', 'tests/uwsae.test.ts'],
+    refs: ['audit-engine/auditRunner.ts', 'tests/queueEngine.test.ts', 'tests/marketingIntelligence.test.ts'],
   },
 
   // Diagram 3: Security, Anti-Double-Input & Restore Pipeline
   sr_idempotency: {
     id: 'sr_idempotency',
-    title: 'Alur Anti-Double-Input Order (3 Lapis Proteksi)',
+    title: 'Alur Anti Double Input Order Tiga Lapis',
     layer: 'Order Submission Integrity',
     summary:
-      'Mencegah order tercatat dua kali akibat klik berulang, jaringan lambat, atau dua akun menekan submit pada transaksi identik.',
+      'Melindungi pembukuan kasir dari pencatatan order ganda akibat penekanan tombol berulang, jeda jaringan seluler, atau pengiriman ulang otomatis saat koneksi terputus.',
     rules: [
-      'Lapis 1 (Frontend): Immediate Button Lock segera menonaktifkan tombol & mempertahankan idempotencyKey yang sama selama retry.',
-      'Lapis 2 (Timeout Probe): Jika request timeout, frontend mengecek GET /api/orders/idempotency/:key sebelum mengizinkan retry.',
-      'Lapis 3 (Database): SQLite memeriksa tabel idempotency_keys dalam transaksi atomik BEGIN IMMEDIATE.',
+      'Lapis pertama pada antarmuka langsung mengunci tombol simpan dan mempertahankan idempotency key yang sama selama proses pengiriman berlangsung.',
+      'Lapis kedua memeriksa status transaksi di server terlebih dahulu apabila terjadi batas waktu tunggu sebelum mengizinkan pengiriman ulang.',
+      'Lapis ketiga pada database SQLite memeriksa tabel idempotency_keys di dalam transaksi BEGIN IMMEDIATE sehingga transaksi identik hanya dieksekusi satu kali.',
     ],
     refs: ['src/screens/OrdersScreen.tsx', 'POST /api/orders', 'idempotency_keys'],
   },
   sr_restore_in: {
     id: 'sr_restore_in',
-    title: 'Pipeline Normalisasi & Parsing File JSON Backup (Hingga 150 MB)',
-    layer: 'Input & Unwrap Stage',
+    title: 'Pipeline Normalisasi Backup JSON dan Live Database Google Drive Ratusan MB',
+    layer: 'High Capacity Payload Pipeline',
     summary:
-      'Membaca berbagai variasi format ekspor backup produksi dengan aman tanpa terhenti oleh BOM UTF-8, batas ukuran 10MB, atau pembungkus JSON.',
+      'Memproses berkas cadangan produksi berukuran besar hingga 150 megabyte pada server serta mendukung sinkronisasi langsung ke Live Database Google Drive dan Cloudflare Edge setiap satu menit.',
     rules: [
-      'Client menghapus karakter UTF-8 BOM dan menormalisasi format { snapshot }, { backup }, { payload_json }, [{ payload_json }], atau raw snapshot.',
-      'Express /api/backup/restore menerima payload hingga 150MB dan menangani error 413/SyntaxError dalam format JSON terstruktur.',
-      'Modal konfirmasi menampilkan jumlah order, sepatu, ukuran file (MB), dan pesan error inline yang jelas.',
+      'Membersihkan karakter BOM UTF-8 dan menormalisasi berbagai struktur pembungkus JSON backup secara otomatis di sisi klien maupun server.',
+      'Mengirimkan payload besar dalam irisan HTTP chunked sehingga ribuan foto sepatu beresolusi tinggi dapat dipulihkan tanpa terputus oleh batas ukuran proxy.',
+      'Menjalankan backup otomatis langsung setiap satu menit ke database SQLite WAL, cermin SSOT lokal, dan berkas Live Database Google Drive.',
     ],
-    refs: ['AuditAndProfileScreen.tsx', 'server.ts (/api/backup/restore)', 'normalizeBackupPayload()'],
+    refs: ['server/ssotLiveStorage.ts', 'server.ts (/api/ssot/sync-now)', 'normalizeBackupPayload()'],
   },
   sr_restore_tx: {
     id: 'sr_restore_tx',
-    title: 'Transaksi Atomik SQLite, Sanitasi FK & Disambiguasi Kode Unik',
+    title: 'Transaksi Atomik SQLite, Sanitasi Kunci Asing, dan Konvergensi SSOT',
     layer: 'Transactional Database Swap',
     summary:
-      'Memulihkan seluruh data secara atomik dengan fallback kolom wajib dan pembersihan referensi yatim agar constraint SQLite tidak menggagalkan restore.',
+      'Memulihkan dan menyatukan seluruh tabel operasional secara atomik dengan pembersihan referensi yatim serta peningkatan penanda storageEpoch agar seluruh perangkat tunduk pada sumber kebenaran tunggal.',
     rules: [
-      'Membuat safety checkpoint pre_restore terlebih dahulu (best-effort) lalu menjalankan BEGIN IMMEDIATE ... COMMIT.',
-      'Mendisambiguasi duplikat orderNumber/shoeCode/earnings.assignmentId dan melewati shoes/assignments orphan yang induknya sudah dihapus.',
-      'Mengisi nilai default aman untuk field opsional dari skema versi lama (seperti deadlineMillis, settings, printerSettings) serta migrasi PIN legacy.',
+      'Membuat salinan pengaman database lokal sebelum menjalankan transaksi pertukaran data secara menyeluruh.',
+      'Menyelesaikan potensi benturan nomor order atau kode sepatu duplikat serta melengkapi kolom standar pada data dari versi skema terdahulu.',
+      'Menaikkan nilai storageEpoch dan stateVersion saat pemulihan penuh agar perangkat lama tidak menimpa data hasil pemulihan dengan cache usang.',
     ],
-    refs: ['restoreBackupInternal()', 'PRAGMA foreign_keys = ON', 'migrateLegacyPinsAndBootstrap()'],
+    refs: ['restoreBackupInternal()', 'syncSnapshotFromCloud()', 'PRAGMA foreign_keys = ON'],
   },
   sr_restore_session: {
     id: 'sr_restore_session',
-    title: 'Kontinuitas Sesi Owner & Force Snapshot Sync',
+    title: 'Kontinuitas Sesi Owner dan Siaran Konvergensi Real Time',
     layer: 'Post-Restore Session Continuity',
     summary:
-      'Menjamin Owner tetap terautentikasi dengan token baru yang valid meski daftar members pada file backup berasal dari server produksi lain.',
+      'Menjamin sesi kerja Owner tetap aktif dengan token otorisasi baru setelah pemulihan database sekaligus menyiarkan snapshot terbaru ke seluruh layar perangkat yang terhubung.',
     rules: [
-      'Server mencocokkan aktor Owner berdasarkan id atau email pada data members yang dipulihkan (atau mempertahankan akun Owner aktif).',
-      'Server mengembalikan { snapshot, token, member } baru lalu melakukan broadcastSnapshot("database:restored") via WebSocket.',
-      'Client memperbarui authTokenRef dan memanggil applyServerSnapshot(snapshot, { force: true }) agar stateVersion baru langsung diterapkan.',
+      'Server mencocokkan identitas Owner berdasarkan ID anggota atau alamat Gmail yang terverifikasi pada data hasil pemulihan.',
+      'Server menerbitkan pasangan snapshot dan token sesi baru lalu mengirimkan siaran pembaruan melalui jalur WebSocket ke seluruh klien.',
+      'Antarmuka klien menerapkan snapshot baru secara paksa sehingga tampilan kasir, antrean produksi, dan laporan keuangan langsung seragam.',
     ],
     refs: ['restorePortableBackupWithSession()', 'createSessionToken()', 'applyServerSnapshot({ force: true })'],
   },
@@ -1447,37 +1447,37 @@ export const SystemArchitectureDiagrams: React.FC<{
         <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
           <div className="flex items-center gap-2 text-xs font-extrabold text-[var(--text-primary)]">
             <Layers className="h-4 w-4 text-[#38BDF8]" />
-            <span>Frontend &amp; Mobile</span>
+            <span>Frontend dan Mobile Bebas Lag</span>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            React 19.3, TypeScript 5.8, Tailwind CSS v4, Vite 8 Code-Splitting, serta Android WebView APK Bridge.
+            React 19.3 dengan TypeScript 5.8, Tailwind CSS v4, idle prefetching modul layar, kalkulasi analitik ter-cache, serta jembatan native Android WebView APK.
           </p>
         </div>
         <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
           <div className="flex items-center gap-2 text-xs font-extrabold text-[var(--text-primary)]">
             <Cpu className="h-4 w-4 text-[#F5C744]" />
-            <span>Backend &amp; Realtime</span>
+            <span>Backend dan Ekosistem AI Terpadu</span>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            Node.js 22, Express 5 REST API, WebSocket (ws) perMessageDeflate, gzip compression, &amp; Gemini AI Advisor.
+            Node.js 22 bersama Express 5 REST API, siaran WebSocket terkompresi, serta empat mesin AI terpusat di Owner Command Center termasuk Marketing AI Agent dan riset arsitektur multi sumber.
           </p>
         </div>
         <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
           <div className="flex items-center gap-2 text-xs font-extrabold text-[var(--text-primary)]">
             <Database className="h-4 w-4 text-[#10B981]" />
-            <span>Database &amp; Cloud Sync</span>
+            <span>Single Source of Truth dan Sharding</span>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            SQLite WAL (Foreign Keys + Additive Migration), Supabase Cloud Auto-Backup, Firebase Auth, &amp; Google Workspace.
+            Konvergensi stateVersion, storageEpoch, dan cloudRevision antara SQLite WAL, Cloud Firestore berkapasitas ratusan megabyte dengan chunked sharding, serta cadangan otomatis Supabase.
           </p>
         </div>
         <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
           <div className="flex items-center gap-2 text-xs font-extrabold text-[var(--text-primary)]">
             <GitBranch className="h-4 w-4 text-[#A78BFA]" />
-            <span>Kontrol Kualitas &amp; Audit</span>
+            <span>Mesin FIFO dan Audit Kualitas</span>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            Anti-Double-Input Idempotency Key, FIFO 5-Pair Engine, Restore JSON 150MB, UWSAE Audit Engine, &amp; node:test.
+            Antrean FIFO lima pasang pada lima jalur layanan terisolasi, proteksi idempotency key tiga lapis, Quality Control Gate, upah tetap Rp20.000, dan mesin audit UWSAE delapan dimensi.
           </p>
         </div>
       </div>

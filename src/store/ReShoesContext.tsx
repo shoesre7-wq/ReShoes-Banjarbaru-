@@ -70,10 +70,56 @@ import {
   WorkPhoto,
   WorkshopInvite,
   WorkshopMember,
+  CashAccount,
+  CashAccountType,
+  CashTransaction,
+  CashTransactionDirection,
+  CashTransactionCategory,
+  FinancialBudget,
+  BudgetPeriodType,
+  BudgetTargetType,
+  BudgetRevision,
+  TechScoreWeights,
+  CapacityConfig,
+  ServiceMaterialRecipe,
+  BomConsumptionPolicy,
+  MaterialConsumptionRecord,
+  ServiceCode,
+  SopTemplate,
+  SopExecutionRecord,
+  SopExecutionCheckResult,
+  DeliveryJob,
+  DeliveryJobStatus,
+  DeliveryCourierType,
+  LoyaltyConfig,
+  CustomerMembership,
+  LoyaltyTransaction,
+  CustomerFeedback,
+  FeedbackComplaintCategory,
+  FeedbackResolutionStatus,
+  ReferralRecord,
+  AnomalyAlert,
+  AnomalyAlertStatus,
+  AiShoeAssessment,
+  MarketingAgentLog,
+  MarketingAgentSettings,
+  MarketingCampaignDraft,
+  MarketingCampaignStatus,
+  MarketingChannelType,
+  MarketingExperiment,
+  MarketingExperimentStatus,
+  MarketingInsight,
+  MarketingJobType,
+  MarketingRecommendation,
+  MarketingRecommendationStatus,
+  MarketingReport,
+  MarketingResearchJob,
+  MarketingResearchSource,
 } from '../types/models';
 import {
   computeIntegrityHash,
   generateId,
+  scrubDummySimulationFromSnapshot,
 } from '../utils/formatters';
 import {
   ConnectedGmailState,
@@ -84,16 +130,38 @@ import {
   subscribeGmailAuthState,
 } from '../services/gmailAuth';
 import {
-  deleteOrderDocsFromFirestore,
+  fetchLiveDatabaseFromGoogleDrive,
+  hasActiveGoogleWorkspaceToken,
+  syncLiveDatabaseToGoogleDrive,
+} from '../services/googleWorkspace';
+import {
   fetchWorkshopCloudMeta,
-  FIRESTORE_QUOTA_UPGRADE_URL,
-  isFirestoreQuotaError,
   loadBackupPayloadFromFirestore,
   PinRecordEntry,
-  resetFirestoreSyncCache,
+  splitBackupPayloadIntoHttpChunks,
   syncWorkshopStateToFirestore,
-  testFirestoreConnection,
+  WorkshopCloudPreview,
 } from '../services/firestoreSync';
+import {
+  hasDurableMembersOrData,
+  loadStateFromIndexedDbVault,
+  saveStateToIndexedDbVault,
+} from '../services/indexedDbVault';
+
+interface SsotBackupPayloadShape {
+  backupFormat?: string;
+  version?: number;
+  exportedAt?: number;
+  workshopName?: string;
+  stateVersion?: number;
+  storageEpoch?: string | number;
+  cloudRevision?: number;
+  snapshot?: Record<string, unknown>;
+  pinRecords?: PinRecordEntry[];
+  [key: string]: unknown;
+}
+
+export type CloudRestoreMode = 'NONE' | 'FULL_REQUIRED' | 'PARTIAL_TECH';
 
 export type AiNarrativeState =
   | { status: 'idle' }
@@ -112,6 +180,8 @@ export interface ToastItem {
 export type DeltaSnapshotPayload = Partial<PersistedState> & {
   serverTimestamp?: number;
   stateVersion?: number;
+  storageEpoch?: string;
+  cloudRevision?: number;
   isPartialSnapshot?: boolean;
   isRowPatchSnapshot?: boolean;
   baseStateVersion?: number;
@@ -161,8 +231,33 @@ function mergeById<T extends { id: string }>(
 
 export type { PersistedState } from '../types/models';
 
-const STORAGE_KEY = 'reshoes_web_state_v2';
+const LEGACY_OPERATIONAL_STORAGE_KEY = 'reshoes_web_state_v2';
+const LEGACY_WORKSHOP_STORAGE_KEY = 'reshoes_workshop_v1';
+const UI_PREFS_STORAGE_KEY = 'reshoes_ui_prefs_v1';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
+const STAY_SIGNED_IN_KEY = 'reshoes_stay_signed_in';
+
+function getStaySignedInFlag(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(STAY_SIGNED_IN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setStaySignedInFlag(enabled: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (enabled) {
+      localStorage.setItem(STAY_SIGNED_IN_KEY, '1');
+    } else {
+      localStorage.removeItem(STAY_SIGNED_IN_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 const FALLBACK_SHARED_APP_URL = 'https://ais-pre-m2xegghi5nketrtw2oka5z-149422170415.asia-northeast1.run.app';
 const RETIRED_APK_SERVER_URLS = new Set([
   'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app',
@@ -257,6 +352,83 @@ function loadInitialServerUrl(): string {
   return detectStandaloneShell() && defaultUrl ? defaultUrl : '';
 }
 
+function createDefaultBiFields() {
+  const now = Date.now();
+  const techScoreWeights: TechScoreWeights = {
+    productivityWeight: 25,
+    qualityWeight: 35,
+    onTimeWeight: 20,
+    reworkControlWeight: 20,
+    excludeHoldTime: true,
+    excludeExternalDefects: true,
+    updatedAt: now,
+  };
+  const capacityConfig: CapacityConfig = {
+    workHoursPerDay: 8,
+    workDaysPerWeek: 6,
+    utilizationTargetPct: 85,
+    maxOvertimePct: 20,
+    updatedAt: now,
+  };
+  const loyaltyConfig: LoyaltyConfig = {
+    enabled: true,
+    pointsPerRp: 10_000,
+    rpValuePerPoint: 500,
+    minSpendForPointsRp: 50_000,
+    pointExpiryDays: 365,
+    silverMinPoints: 30,
+    goldMinPoints: 100,
+    vipMinPoints: 250,
+    excludeDiscountedOrders: false,
+    updatedAt: now,
+  };
+  return {
+    cashAccounts: [] as CashAccount[],
+    cashTransactions: [] as CashTransaction[],
+    financialBudgets: [] as FinancialBudget[],
+    budgetRevisions: [] as BudgetRevision[],
+    techScoreWeights,
+    capacityConfig,
+    serviceMaterialRecipes: [] as ServiceMaterialRecipe[],
+    materialConsumptionRecords: [] as MaterialConsumptionRecord[],
+    sopTemplates: [] as SopTemplate[],
+    sopExecutionRecords: [] as SopExecutionRecord[],
+    deliveryJobs: [] as DeliveryJob[],
+    loyaltyConfig,
+    customerMemberships: [] as CustomerMembership[],
+    loyaltyTransactions: [] as LoyaltyTransaction[],
+    customerFeedback: [] as CustomerFeedback[],
+    referralRecords: [] as ReferralRecord[],
+    anomalyAlerts: [] as AnomalyAlert[],
+    aiAssessments: [] as AiShoeAssessment[],
+    outboxEvents: [],
+    marketingResearchJobs: [] as MarketingResearchJob[],
+    marketingResearchSources: [] as MarketingResearchSource[],
+    marketingReports: [] as MarketingReport[],
+    marketingInsights: [] as MarketingInsight[],
+    marketingRecommendations: [] as MarketingRecommendation[],
+    marketingCampaigns: [] as MarketingCampaignDraft[],
+    marketingExperiments: [] as MarketingExperiment[],
+    marketingAgentSettings: {
+      webResearchEnabled: true,
+      searchProvider: 'GEMINI_GOOGLE_SEARCH' as const,
+      allowedSourceDomains: [] as string[],
+      marketRegion: 'Banjarbaru & Kalimantan Selatan',
+      scheduleDailyEnabled: false,
+      scheduleWeeklyEnabled: true,
+      scheduleMonthlyEnabled: true,
+      autoTriggerScansEnabled: true,
+      minPredictiveDaysCoverage: 14,
+      minPredictiveOrdersCount: 10,
+      piiMaskingEnabled: true,
+      dataRetentionDays: 180,
+      updatedById: null,
+      updatedAt: now,
+    } satisfies MarketingAgentSettings,
+    marketingAgentLogs: [] as MarketingAgentLog[],
+  };
+}
+
 function createInitialPersistedState(): PersistedState {
   const now = Date.now();
   return {
@@ -300,52 +472,48 @@ function createInitialPersistedState(): PersistedState {
     notifications: [],
     queueOverrides: [],
     productionAuditLogs: [],
+    ...createDefaultBiFields(),
   };
 }
 
 function loadInitialState(): PersistedState {
+  const defaults = createInitialPersistedState();
   try {
-    try {
-      localStorage.removeItem('reshoes_active_member');
-    } catch {
-      // Ignore cleanup errors
+    let resolvedAppearance: AppearanceMode = defaults.appearanceMode;
+    const rawUiPrefs = localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (rawUiPrefs) {
+      const parsedPrefs = JSON.parse(rawUiPrefs) as { appearanceMode?: AppearanceMode };
+      if (
+        parsedPrefs.appearanceMode === 'light' ||
+        parsedPrefs.appearanceMode === 'dark' ||
+        parsedPrefs.appearanceMode === 'system'
+      ) {
+        resolvedAppearance = parsedPrefs.appearanceMode;
+      }
+    } else {
+      const legacyRaw = localStorage.getItem(LEGACY_OPERATIONAL_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacyParsed = JSON.parse(legacyRaw) as { appearanceMode?: AppearanceMode };
+        if (
+          legacyParsed.appearanceMode === 'light' ||
+          legacyParsed.appearanceMode === 'dark' ||
+          legacyParsed.appearanceMode === 'system'
+        ) {
+          resolvedAppearance = legacyParsed.appearanceMode;
+        }
+      }
     }
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createInitialPersistedState();
-    const parsed = JSON.parse(raw) as Partial<PersistedState>;
-    const defaults = createInitialPersistedState();
-    const sanitizedMembers = (parsed.members?.length ? parsed.members : defaults.members).map((m) => {
-      const { pinCode: _omit, ...rest } = m;
-      void _omit;
-      return rest as WorkshopMember;
-    });
+    // Purge legacy operational localStorage caches so browser localStorage never competes with Backend + Firestore SSOT
+    localStorage.removeItem('reshoes_active_member');
+    localStorage.removeItem(LEGACY_OPERATIONAL_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_WORKSHOP_STORAGE_KEY);
     return {
       ...defaults,
-      ...parsed,
-      // Enforce PIN login every browser session; never restore activeMemberId from localStorage
+      appearanceMode: resolvedAppearance,
       activeMemberId: null,
-      settings: { ...defaults.settings, ...(parsed.settings ?? {}) },
-      ownerTarget: { ...defaults.ownerTarget, ...(parsed.ownerTarget ?? {}) },
-      printerSettings: { ...defaults.printerSettings, ...(parsed.printerSettings ?? {}) },
-      templates: parsed.templates?.length ? parsed.templates : defaults.templates,
-      catalogItems: parsed.catalogItems?.length ? parsed.catalogItems : defaults.catalogItems,
-      inventoryItems: parsed.inventoryItems?.length ? parsed.inventoryItems : defaults.inventoryItems,
-      whatsappTemplates: parsed.whatsappTemplates?.length ? parsed.whatsappTemplates : defaults.whatsappTemplates,
-      members: sanitizedMembers,
-      technicians: parsed.technicians?.length ? parsed.technicians : defaults.technicians,
-      customers: parsed.customers ?? [],
-      partners: parsed.partners ?? [],
-      pairInventoryUsage: parsed.pairInventoryUsage ?? [],
-      paymentTransactions: parsed.paymentTransactions ?? [],
-      holdRequests: parsed.holdRequests ?? [],
-      reworkRecords: parsed.reworkRecords ?? [],
-      googleSyncLogs: parsed.googleSyncLogs ?? [],
-      notifications: parsed.notifications ?? [],
-      queueOverrides: parsed.queueOverrides ?? [],
-      productionAuditLogs: parsed.productionAuditLogs ?? [],
     };
   } catch {
-    return createInitialPersistedState();
+    return defaults;
   }
 }
 
@@ -405,6 +573,138 @@ export interface ActionResult {
   error?: string;
 }
 
+export interface MarketingTriggerSignalItem {
+  id: string;
+  triggerType: string;
+  severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  title: string;
+  observation: string;
+  suggestedAction: string;
+}
+
+export interface MarketingWebStatusInfo {
+  ready: boolean;
+  status: 'OK' | 'DISABLED_BY_OWNER' | 'UNCONFIGURED';
+  provider: string;
+  region: string;
+  reason: string;
+}
+
+export interface MarketingInternalOverviewData {
+  generatedAt: number;
+  periodLabel: string;
+  piiMaskingApplied: boolean;
+  dataCoverage: {
+    distinctOrderDays: number;
+    spanDays: number;
+    totalOrdersAllTime: number;
+    totalShoesAllTime: number;
+    periodOrdersCount: number;
+    periodShoesCount: number;
+    predictiveMinDaysRequired: number;
+    predictiveMinOrdersRequired: number;
+    predictiveReady: boolean;
+    coverageScorePct: number;
+  };
+  transactionsAndRevenue: {
+    grossOrderBillRp: number;
+    recognizedRevenueRp: number;
+    cashCollectedRp: number;
+    outstandingReceivablesRp: number;
+    directCostsRp: number;
+    contributionProfitRp: number;
+    contributionMarginPct: number | null;
+    operatingProfitRp: number;
+    netProfitRp: number;
+    marketingPromoOpexRp: number;
+    estimatedCacRp: number | null;
+    newCustomersCountInPeriod: number;
+    averageOrderValueRp: number;
+    avgPairsPerOrder: number;
+    totalDiscountRp: number;
+    discountSharePct: number | null;
+    byOrderSource: Array<{
+      source: string;
+      ordersCount: number;
+      totalBillRp: number;
+      sharePct: number;
+    }>;
+  };
+  servicesPerformance: Array<{
+    catalogCode: string;
+    serviceName: string;
+    serviceCode: string;
+    pairsCount: number;
+    revenueRp: number;
+    directCostRp: number;
+    contributionProfitRp: number;
+    marginPct: number | null;
+    revenueSharePct: number;
+    reworkCount: number;
+    reworkRatePct: number;
+  }>;
+  customerSegments: {
+    totalCustomers: number;
+    maskedSampleLabel: string;
+    bySegment: Array<{
+      segment: string;
+      customersCount: number;
+      totalOrders: number;
+      totalSpentRp: number;
+      shareOfCustomersPct: number;
+    }>;
+    repeatRatePct: number | null;
+    churnRiskOver45dCount: number;
+    loyaltyEnabled: boolean;
+    loyaltyMembersCount: number;
+    avgHistoricalClvRp: number;
+    referralsTotal: number;
+    referralsRewarded: number;
+  };
+  capacityAndOperations: {
+    activeTechniciansCount: number;
+    wipTotalStages: number;
+    utilizationPct: number;
+    overdueOrdersCount: number;
+    totalReworkCount: number;
+    reworkRatePct: number;
+    qcPassRatePct: number | null;
+    bottleneckStages: Array<{
+      stageCode: string;
+      stageName: string;
+      pendingCount: number;
+    }>;
+    deliveryCompletedCount: number;
+    deliveryFailedCount: number;
+  };
+  reviewsAndFeedback: {
+    reviewDataState: 'AVAILABLE' | 'DATA_UNAVAILABLE';
+    totalReviews: number;
+    averageRating: number | null;
+    complaintBreakdown: Array<{ category: string; count: number }>;
+  };
+  inventoryReadiness: {
+    activeItemsCount: number;
+    lowStockItemsCount: number;
+    lowStockNames: string[];
+  };
+  triggers: MarketingTriggerSignalItem[];
+}
+
+export interface MarketingOverviewPayload {
+  internal: MarketingInternalOverviewData;
+  webStatus: MarketingWebStatusInfo;
+  settings: MarketingAgentSettings;
+  reports: MarketingReport[];
+  insights: MarketingInsight[];
+  recommendations: MarketingRecommendation[];
+  campaigns: MarketingCampaignDraft[];
+  experiments: MarketingExperiment[];
+  jobs: MarketingResearchJob[];
+  sources: MarketingResearchSource[];
+  logs: MarketingAgentLog[];
+}
+
 interface ReShoesContextValue {
   state: PersistedState;
   activeMember: WorkshopMember | null;
@@ -429,6 +729,10 @@ interface ReShoesContextValue {
   isSyncing: boolean;
   firestoreSyncStatus: FirestoreSyncStatusInfo;
   needsCloudRestore: boolean;
+  cloudRestoreMode: CloudRestoreMode;
+  isResumingSession: boolean;
+  cloudRestoringBoot: boolean;
+  cloudPreview: WorkshopCloudPreview | null;
   syncNowToFirestore: (forceFull?: boolean) => Promise<ActionResult>;
   restoreFromFirestoreCloud: () => Promise<ActionResult>;
   refreshFirestoreSummary: () => Promise<void>;
@@ -653,6 +957,207 @@ interface ReShoesContextValue {
   aiNarrativeState: AiNarrativeState;
   runAiFinancialAnalysis: () => Promise<void>;
 
+  // Strictly OWNER-ONLY Business Intelligence & Command Center actions
+  upsertCashAccount: (input: {
+    id?: string;
+    name: string;
+    accountType: CashAccountType;
+    openingBalanceRp: number;
+    notes?: string;
+  }) => Promise<ActionResult>;
+  recordCashTransaction: (input: {
+    accountId: string;
+    direction: CashTransactionDirection;
+    category: CashTransactionCategory;
+    amountRp: number;
+    transactionDateMillis?: number;
+    notes: string;
+  }) => Promise<ActionResult>;
+  createFinancialBudget: (input: {
+    title: string;
+    periodKey: string;
+    periodType: BudgetPeriodType;
+    targetType: BudgetTargetType;
+    categoryCode: string;
+    costCenter: string;
+    budgetAmountRp: number;
+    notes?: string;
+  }) => Promise<ActionResult>;
+  approveFinancialBudget: (budgetId: string, lock?: boolean) => Promise<ActionResult>;
+  reviseFinancialBudget: (
+    budgetId: string,
+    input: { newAmountRp: number; reason: string; forceOverride?: boolean }
+  ) => Promise<ActionResult>;
+  updateTechScoreWeights: (weights: Partial<TechScoreWeights>) => Promise<ActionResult>;
+  updateCapacityConfig: (config: Partial<CapacityConfig>) => Promise<ActionResult>;
+  upsertBomRecipe: (recipe: {
+    id?: string;
+    serviceCatalogCode: string;
+    serviceName: string;
+    stageCode?: string | null;
+    inventoryItemId: string;
+    standardQtyPerPair: number;
+    consumptionPolicy: BomConsumptionPolicy;
+  }) => Promise<ActionResult>;
+  deleteBomRecipe: (recipeId: string) => Promise<ActionResult>;
+  reverseMaterialConsumption: (consumptionId: string, reason: string) => Promise<ActionResult>;
+  adjustMaterialConsumptionActual: (consumptionId: string, actualQty: number, notes?: string) => Promise<ActionResult>;
+  upsertSopTemplate: (tpl: {
+    id?: string;
+    serviceCode: ServiceCode;
+    stageCode: string;
+    title: string;
+    items: SopTemplate['items'];
+  }) => Promise<ActionResult>;
+  recordSopExecution: (input: {
+    templateId: string;
+    assignmentId: string;
+    checks: SopExecutionCheckResult[];
+    completed: boolean;
+  }) => Promise<ActionResult>;
+  verifySopExecutionQc: (executionId: string) => Promise<ActionResult>;
+  createDeliveryJob: (input: {
+    orderId: string;
+    pickupAddress: string;
+    deliveryAddress: string;
+    zoneLabel?: string;
+    courierType: DeliveryCourierType;
+    courierName: string;
+    courierPhone?: string;
+    deliveryFeeRp: number;
+    scheduledAtMillis?: number;
+  }) => Promise<ActionResult>;
+  updateDeliveryJobStatus: (
+    jobId: string,
+    input: { status: DeliveryJobStatus; proofNotes?: string; failureReason?: string }
+  ) => Promise<ActionResult>;
+  updateLoyaltyConfig: (cfg: Partial<LoyaltyConfig>) => Promise<ActionResult>;
+  adjustOrRedeemLoyaltyPoints: (input: {
+    customerId: string;
+    mode: 'OWNER_ADJUST' | 'REDEEM';
+    pointsDelta: number;
+    notes: string;
+  }) => Promise<ActionResult>;
+  createCustomerFeedback: (input: {
+    orderId: string;
+    rating: number;
+    reviewText: string;
+    complaintCategory: FeedbackComplaintCategory;
+  }) => Promise<ActionResult>;
+  moderateCustomerFeedback: (
+    feedbackId: string,
+    input: { status: FeedbackResolutionStatus; adminResponse?: string; internalNotes?: string }
+  ) => Promise<ActionResult>;
+  createReferralRecord: (input: {
+    referrerCustomerId: string;
+    referredPhone?: string;
+    referredName?: string;
+    minQualifyingOrderRp?: number;
+    referrerRewardRp?: number;
+    referredRewardRp?: number;
+  }) => Promise<ActionResult>;
+  rewardOrRejectReferral: (referralId: string, action: 'REWARD' | 'REJECT', reason?: string) => Promise<ActionResult>;
+  scanBiAnomalies: () => Promise<ActionResult>;
+  updateAnomalyStatus: (
+    anomalyId: string,
+    input: { status: AnomalyAlertStatus; investigationNotes?: string }
+  ) => Promise<ActionResult>;
+  runOwnerCopilot: (params: {
+    question: string;
+    periodFilter?: FinancialPeriodFilter;
+    customStartMillis?: number;
+    customEndMillis?: number;
+  }) => Promise<{ ok: boolean; answer?: string; modelUsed?: string; groundedMetrics?: Record<string, unknown>; error?: string }>;
+  runAiShoeAssessment: (params: {
+    imageDataUrl: string;
+    brandHint?: string;
+    notes?: string;
+    orderId?: string | null;
+    shoeId?: string | null;
+  }) => Promise<{ ok: boolean; assessment?: AiShoeAssessment; error?: string }>;
+  approveAiShoeAssessment: (
+    assessmentId: string,
+    input: { humanVerified: boolean; pricingApproved: boolean; humanNotes?: string }
+  ) => Promise<ActionResult>;
+
+  fetchMarketingOverview: (periodFilter?: FinancialPeriodFilter) => Promise<{
+    ok: boolean;
+    data?: MarketingOverviewPayload;
+    error?: string;
+  }>;
+  runMarketingResearch: (params: {
+    focusTopic?: string;
+    queryText?: string;
+    jobType?: MarketingJobType;
+    includeWebResearch?: boolean;
+    periodFilter?: FinancialPeriodFilter;
+  }) => Promise<{
+    ok: boolean;
+    report?: MarketingReport;
+    deduplicated?: boolean;
+    existingReportId?: string;
+    triggers?: MarketingTriggerSignalItem[];
+    webStatus?: MarketingWebStatusInfo;
+    error?: string;
+  }>;
+  scanMarketingTriggers: (periodFilter?: FinancialPeriodFilter) => Promise<{
+    ok: boolean;
+    triggers?: MarketingTriggerSignalItem[];
+    error?: string;
+  }>;
+  verifyMarketingSourceUrl: (params: {
+    url: string;
+    sourceId?: string;
+    jobId?: string;
+  }) => Promise<{
+    ok: boolean;
+    openResult?: {
+      ok: boolean;
+      url: string;
+      domain: string | null;
+      title: string;
+      excerpt: string;
+      accessedAt: number;
+      verificationStatus: string;
+      errorMessage?: string | null;
+    };
+    error?: string;
+  }>;
+  decideMarketingRecommendation: (
+    recId: string,
+    input: { status: MarketingRecommendationStatus; ownerNotes?: string }
+  ) => Promise<ActionResult>;
+  upsertMarketingCampaign: (input: {
+    id?: string;
+    recommendationId?: string | null;
+    title: string;
+    channel: MarketingChannelType;
+    targetSegment: string;
+    objective: string;
+    headline: string;
+    copyText: string;
+    ctaText: string;
+    promoOffer?: string | null;
+    budgetRp?: number;
+    status?: MarketingCampaignStatus;
+    notes?: string | null;
+  }) => Promise<ActionResult>;
+  upsertMarketingExperiment: (input: {
+    id?: string;
+    campaignId?: string | null;
+    recommendationId?: string | null;
+    title: string;
+    hypothesis: string;
+    metricTarget: string;
+    baselineValue: string;
+    targetValue: string;
+    actualValue?: string | null;
+    sampleSize?: number;
+    status?: MarketingExperimentStatus;
+    learnings?: string | null;
+  }) => Promise<ActionResult>;
+  updateMarketingSettings: (patch: Partial<MarketingAgentSettings>) => Promise<ActionResult>;
+
   getDatabasePersistenceInfo: () => Promise<{ ok: boolean; info?: DatabasePersistenceInfo; error?: string }>;
   createDatabaseBackupCheckpoint: () => Promise<{ ok: boolean; backupFile?: string | null; info?: DatabasePersistenceInfo; error?: string }>;
   exportDatabaseBackup: () => Promise<{ ok: boolean; backup?: unknown; error?: string }>;
@@ -688,6 +1193,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [ownerMemberId, setOwnerMemberId] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [needsCloudRestore, setNeedsCloudRestore] = useState<boolean>(false);
+  const [cloudRestoreMode, setCloudRestoreMode] = useState<CloudRestoreMode>('NONE');
+  const [isResumingSession, setIsResumingSession] = useState<boolean>(() => getStaySignedInFlag());
+  const [cloudRestoringBoot, setCloudRestoringBoot] = useState<boolean>(false);
+  const [cloudPreview, setCloudPreview] = useState<WorkshopCloudPreview | null>(null);
   const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<FirestoreSyncStatusInfo>({
     status: 'idle',
     lastSyncedAt: null,
@@ -732,15 +1241,44 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const lastLocalMutationAtRef = useRef<number>(0);
   const lastFocusSyncAtRef = useRef<number>(0);
   const lastAppliedStateVersionRef = useRef<number>(0);
+  const lastAppliedStorageEpochRef = useRef<string>('');
+  const lastKnownCloudRevisionRef = useRef<number>(0);
   const lastSnapshotReceivedAtRef = useRef<number>(0);
   const refreshFromServerRef = useRef<((manual?: boolean) => Promise<void>) | null>(null);
+  const syncNowToFirestoreRef = useRef<((forceFull?: boolean) => Promise<ActionResult>) | null>(null);
   const pendingGapResyncRef = useRef<boolean>(false);
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
   const cloudSyncInFlightRef = useRef<boolean>(false);
   const autoRestoreRunningRef = useRef<boolean>(false);
+  const suppressNextFirestorePushAfterCloudPullRef = useRef<boolean>(false);
   const cloudRestoreAttemptedKeyRef = useRef<string | null>(null);
   const cloudWarnedMemberRef = useRef<string | null>(null);
   const cachedPinRecordsRef = useRef<{ pinSig: string; records: PinRecordEntry[] } | null>(null);
+  const needsCloudRestoreRef = useRef<boolean>(false);
+  const cloudRestoreModeRef = useRef<CloudRestoreMode>('NONE');
+  const resumeInFlightRef = useRef<Promise<boolean> | null>(null);
+  const resumeGmailSessionRef = useRef<((options?: { showBootBanner?: boolean }) => Promise<boolean>) | null>(null);
+  const runBootCloudRecoveryRef = useRef<
+    ((member: WorkshopMember, needsRestore: boolean, mode: CloudRestoreMode) => Promise<void>) | null
+  >(null);
+  const bootRecoveryPromiseRef = useRef<Promise<void> | null>(null);
+  const silentResumeAttemptedForEmailRef = useRef<string | null>(null);
+  const firestoreDirtyRef = useRef<boolean>(false);
+  const firestoreMutationEpochRef = useRef<number>(0);
+  const pendingCloudResyncRef = useRef<boolean>(false);
+  const nextCloudRetryAtRef = useRef<number>(0);
+  const cloudRetryBackoffMsRef = useRef<number>(15_000);
+  const lastFlushedServerVersionRef = useRef<number>(0);
+  const initialFirestoreSyncMountRef = useRef<boolean>(true);
+  const explicitOperationalClearRef = useRef<boolean>(false);
+
+  const updateCloudRestoreState = useCallback((needs: boolean, mode?: CloudRestoreMode) => {
+    const resolvedMode: CloudRestoreMode = mode ?? (needs ? (cloudRestoreModeRef.current === 'NONE' ? 'FULL_REQUIRED' : cloudRestoreModeRef.current) : 'NONE');
+    needsCloudRestoreRef.current = needs;
+    cloudRestoreModeRef.current = resolvedMode;
+    setNeedsCloudRestore(needs);
+    setCloudRestoreMode(resolvedMode);
+  }, []);
 
   const showToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
     const id = generateId('toast');
@@ -781,7 +1319,65 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const applyServerSnapshot = useCallback(
-    (snapshot: DeltaSnapshotPayload, options?: { force?: boolean }) => {
+    (rawSnapshot: DeltaSnapshotPayload, options?: { force?: boolean; allowEmptyWipe?: boolean }) => {
+      let snapshot = rawSnapshot;
+      let allowEmptyFromDummyScrub = false;
+      if (Array.isArray(rawSnapshot.orders) && rawSnapshot.orders.length > 0) {
+        const { scrubbed, hadDummyRecords } = scrubDummySimulationFromSnapshot(
+          rawSnapshot as unknown as Record<string, unknown>
+        );
+        if (hadDummyRecords) {
+          snapshot = scrubbed as unknown as DeltaSnapshotPayload;
+          allowEmptyFromDummyScrub = true;
+        }
+      }
+
+      const incomingIsFullEmptyReset =
+        Array.isArray(snapshot.orders) &&
+        snapshot.orders.length === 0 &&
+        !snapshot.ordersPatch &&
+        !options?.allowEmptyWipe &&
+        !allowEmptyFromDummyScrub &&
+        !explicitOperationalClearRef.current;
+
+      if (incomingIsFullEmptyReset && stateRef.current.orders.length > 0) {
+        const currentScrub = scrubDummySimulationFromSnapshot(
+          stateRef.current as unknown as Record<string, unknown>
+        );
+        const realOrdersInMemory = Array.isArray((currentScrub.scrubbed as unknown as PersistedState).orders)
+          ? (currentScrub.scrubbed as unknown as PersistedState).orders.length
+          : 0;
+        if (realOrdersInMemory === 0) {
+          // In-memory orders were only dummy simulation records; allow clean reset!
+          explicitOperationalClearRef.current = true;
+        }
+      }
+
+      if (incomingIsFullEmptyReset && stateRef.current.orders.length > 0 && !explicitOperationalClearRef.current) {
+        // ANTI-RESET GUARD: Server container just cold-booted empty after hourly rotation!
+        // Never let an empty cold-boot server snapshot wipe out the browser's populated workshop state.
+        // Instead, mark needsCloudRestore = true and immediately push our populated state back to the server!
+        updateCloudRestoreState(true, 'FULL_REQUIRED');
+        const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
+        if (currentMember && runBootCloudRecoveryRef.current) {
+          cloudRestoreAttemptedKeyRef.current = null;
+          setTimeout(() => {
+            void runBootCloudRecoveryRef.current?.(currentMember, true, 'FULL_REQUIRED');
+          }, 40);
+        }
+        return;
+      }
+
+      if (snapshot.storageEpoch && snapshot.storageEpoch !== lastAppliedStorageEpochRef.current) {
+        lastAppliedStorageEpochRef.current = snapshot.storageEpoch;
+        lastAppliedStateVersionRef.current = 0;
+      }
+      if (
+        typeof snapshot.cloudRevision === 'number' &&
+        snapshot.cloudRevision > lastKnownCloudRevisionRef.current
+      ) {
+        lastKnownCloudRevisionRef.current = snapshot.cloudRevision;
+      }
       if (
         !options?.force &&
         typeof snapshot.stateVersion === 'number' &&
@@ -887,6 +1483,34 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           notifications: nextNotifications,
           queueOverrides: nextQueueOverrides,
           productionAuditLogs: nextProdAudits,
+          cashAccounts: snapshot.cashAccounts ?? prev.cashAccounts,
+          cashTransactions: snapshot.cashTransactions ?? prev.cashTransactions,
+          financialBudgets: snapshot.financialBudgets ?? prev.financialBudgets,
+          budgetRevisions: snapshot.budgetRevisions ?? prev.budgetRevisions,
+          techScoreWeights: snapshot.techScoreWeights ?? prev.techScoreWeights,
+          capacityConfig: snapshot.capacityConfig ?? prev.capacityConfig,
+          serviceMaterialRecipes: snapshot.serviceMaterialRecipes ?? prev.serviceMaterialRecipes,
+          materialConsumptionRecords: snapshot.materialConsumptionRecords ?? prev.materialConsumptionRecords,
+          sopTemplates: snapshot.sopTemplates ?? prev.sopTemplates,
+          sopExecutionRecords: snapshot.sopExecutionRecords ?? prev.sopExecutionRecords,
+          deliveryJobs: snapshot.deliveryJobs ?? prev.deliveryJobs,
+          loyaltyConfig: snapshot.loyaltyConfig ?? prev.loyaltyConfig,
+          customerMemberships: snapshot.customerMemberships ?? prev.customerMemberships,
+          loyaltyTransactions: snapshot.loyaltyTransactions ?? prev.loyaltyTransactions,
+          customerFeedback: snapshot.customerFeedback ?? prev.customerFeedback,
+          referralRecords: snapshot.referralRecords ?? prev.referralRecords,
+          anomalyAlerts: snapshot.anomalyAlerts ?? prev.anomalyAlerts,
+          aiAssessments: snapshot.aiAssessments ?? prev.aiAssessments,
+          outboxEvents: snapshot.outboxEvents ?? prev.outboxEvents,
+          marketingResearchJobs: snapshot.marketingResearchJobs ?? prev.marketingResearchJobs,
+          marketingResearchSources: snapshot.marketingResearchSources ?? prev.marketingResearchSources,
+          marketingReports: snapshot.marketingReports ?? prev.marketingReports,
+          marketingInsights: snapshot.marketingInsights ?? prev.marketingInsights,
+          marketingRecommendations: snapshot.marketingRecommendations ?? prev.marketingRecommendations,
+          marketingCampaigns: snapshot.marketingCampaigns ?? prev.marketingCampaigns,
+          marketingExperiments: snapshot.marketingExperiments ?? prev.marketingExperiments,
+          marketingAgentSettings: snapshot.marketingAgentSettings ?? prev.marketingAgentSettings,
+          marketingAgentLogs: snapshot.marketingAgentLogs ?? prev.marketingAgentLogs,
         };
       });
       setLastSyncedAt(snapshot.serverTimestamp ?? Date.now());
@@ -899,8 +1523,53 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }, 60);
       }
     },
-    []
+    [updateCloudRestoreState]
   );
+
+  // Hydrate immediately from Browser IndexedDB Durable Vault on startup so hourly server resets never show an empty screen
+  useEffect(() => {
+    let cancelled = false;
+    void loadStateFromIndexedDbVault().then((vault) => {
+      if (
+        cancelled ||
+        !vault ||
+        !vault.snapshot ||
+        (vault.ordersCount === 0 && !hasDurableMembersOrData(vault.snapshot))
+      ) {
+        return;
+      }
+      if (stateRef.current.orders.length === 0 && !explicitOperationalClearRef.current) {
+        setState((prev) => ({
+          ...prev,
+          ...vault.snapshot,
+          activeMemberId: prev.activeMemberId,
+          appearanceMode: prev.appearanceMode,
+        }));
+        if (vault.pinRecords && vault.pinRecords.length > 0 && !cachedPinRecordsRef.current) {
+          cachedPinRecordsRef.current = {
+            pinSig: `vault_${vault.savedAt || Date.now()}`,
+            records: vault.pinRecords,
+          };
+        }
+        if (vault.cloudRevision > lastKnownCloudRevisionRef.current) {
+          lastKnownCloudRevisionRef.current = vault.cloudRevision;
+        }
+        setFirestoreSyncStatus((prev) => ({
+          ...prev,
+          status: 'synced',
+          lastSyncedAt: vault.savedAt || prev.lastSyncedAt,
+          cloudOrdersCount: Math.max(prev.cloudOrdersCount, vault.ordersCount),
+          cloudShoesCount: Math.max(prev.cloudShoesCount, vault.shoesCount),
+          cloudRevision: Math.max(prev.cloudRevision, vault.cloudRevision, vault.stateVersion),
+          error: null,
+          quotaUrl: null,
+        }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const fetchPublicAccounts = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -919,25 +1588,58 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         pendingInvites?: WorkshopInvite[];
         ownerInitialized?: boolean;
         needsCloudRestore?: boolean;
+        cloudRestoreMode?: CloudRestoreMode;
       };
+      if (typeof data.needsCloudRestore === 'boolean') {
+        updateCloudRestoreState(
+          data.needsCloudRestore,
+          data.cloudRestoreMode ?? (data.needsCloudRestore ? 'FULL_REQUIRED' : 'NONE')
+        );
+      }
       if (Array.isArray(data.accounts) || Array.isArray(data.pendingInvites)) {
-        setState((prev) => ({
-          ...prev,
-          members: Array.isArray(data.accounts) ? data.accounts : prev.members,
-          invites: Array.isArray(data.pendingInvites) ? data.pendingInvites : prev.invites,
-        }));
+        setState((prev) => {
+          const serverNeedsRestore = Boolean(data.needsCloudRestore);
+          const localHasDurable = prev.orders.length > 0 || hasDurableMembersOrData(prev);
+          if (serverNeedsRestore && localHasDurable) {
+            const mergedMembers = [...prev.members];
+            for (const acc of data.accounts ?? []) {
+              const exists = mergedMembers.some(
+                (m) => m.id === acc.id || m.email.trim().toLowerCase() === acc.email.trim().toLowerCase()
+              );
+              if (!exists) {
+                mergedMembers.push(acc);
+              }
+            }
+            const mergedInvites = [...prev.invites];
+            for (const inv of data.pendingInvites ?? []) {
+              const exists = mergedInvites.some(
+                (i) => i.id === inv.id || i.email.trim().toLowerCase() === inv.email.trim().toLowerCase()
+              );
+              if (!exists) {
+                mergedInvites.push(inv);
+              }
+            }
+            return {
+              ...prev,
+              members: mergedMembers,
+              invites: mergedInvites,
+            };
+          }
+          return {
+            ...prev,
+            members: Array.isArray(data.accounts) ? data.accounts : prev.members,
+            invites: Array.isArray(data.pendingInvites) ? data.pendingInvites : prev.invites,
+          };
+        });
       }
       if (typeof data.ownerInitialized === 'boolean') {
         setOwnerInitialized(data.ownerInitialized);
-      }
-      if (typeof data.needsCloudRestore === 'boolean') {
-        setNeedsCloudRestore(data.needsCloudRestore);
       }
       setConnectionStatus('online');
     } catch {
       setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
     }
-  }, [buildApiUrl, isStandaloneApp]);
+  }, [buildApiUrl, isStandaloneApp, updateCloudRestoreState]);
 
   const refreshFromServer = useCallback(
     async (manual = false) => {
@@ -963,6 +1665,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.status === 401) {
+          if (getStaySignedInFlag() && (await resumeGmailSessionRef.current?.())) {
+            if (manual) showToast('Sesi Gmail & data workshop disinkronkan.', 'success');
+            return;
+          }
           clearSessionState();
           await fetchPublicAccounts();
           if (manual) showToast('Sesi login berakhir. Silakan masuk ulang dengan email.', 'warning');
@@ -972,14 +1678,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const data = (await res.json()) as {
           snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
           needsCloudRestore?: boolean;
+          cloudRestoreMode?: CloudRestoreMode;
         };
         if (typeof data.needsCloudRestore === 'boolean') {
-          setNeedsCloudRestore(data.needsCloudRestore);
+          updateCloudRestoreState(
+            data.needsCloudRestore,
+            data.cloudRestoreMode ?? (data.needsCloudRestore ? 'FULL_REQUIRED' : 'NONE')
+          );
         }
         if (data.snapshot) {
           applyServerSnapshot(data.snapshot);
           setConnectionStatus('online');
-          if (manual) showToast('Data workshop tersinkron dengan server.', 'success');
+          if (manual) {
+            if (!cloudSyncInFlightRef.current) {
+              void syncNowToFirestoreRef.current?.(false);
+            }
+            showToast('Data workshop & Single Source of Truth berhasil disinkronkan.', 'success');
+          }
         }
       } catch {
         setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
@@ -988,7 +1703,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsSyncing(false);
       }
     },
-    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp, showToast]
+    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp, showToast, updateCloudRestoreState]
   );
 
   useEffect(() => {
@@ -1078,6 +1793,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           wsOpen = false;
           if (unmounted) return;
           if (ev.code === 1008) {
+            if (getStaySignedInFlag() && resumeGmailSessionRef.current) {
+              void resumeGmailSessionRef.current().then((recovered) => {
+                if (!recovered && !unmounted) {
+                  clearSessionState();
+                }
+              });
+              return;
+            }
             clearSessionState();
             return;
           }
@@ -1122,9 +1845,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
 
+    const handleVisibilityCheck = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      const staleSnapshot = now - lastSnapshotReceivedAtRef.current > 60_000;
+      if ((!wsOpen || staleSnapshot) && now - lastFocusSyncAtRef.current > 8000) {
+        lastFocusSyncAtRef.current = now;
+        void refreshFromServer(false);
+        if (!ws || ws.readyState === WebSocket.CLOSED) {
+          connectWs();
+        }
+      }
+    };
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityCheck);
 
     return () => {
       unmounted = true;
@@ -1133,47 +1870,22 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityCheck);
       ws?.close();
     };
   }, [applyServerSnapshot, authToken, buildWsUrl, clearSessionState, isStandaloneApp, refreshFromServer, serverUrl, showToast]);
 
-  // Debounced warm-boot cache write without heavy base64 photos so UI thread never freezes
+  // Persist ONLY UI preferences (appearanceMode) in localStorage; operational state comes exclusively from Backend + Cloud Firestore SSOT
   useEffect(() => {
-    const timer = setTimeout(() => {
-      const writeCache = () => {
-        try {
-          const sanitizedForCache: PersistedState = {
-            ...state,
-            activeMemberId: null,
-            workPhotos: [],
-            orderPhotos: [],
-            auditLogs: state.auditLogs.slice(0, 40),
-            productionAuditLogs: state.productionAuditLogs.slice(0, 40),
-            stageHistory: state.stageHistory.slice(0, 80),
-            notifications: state.notifications.slice(0, 80),
-            operatingExpenses: state.operatingExpenses.map((e) => ({ ...e, receiptImageDataUrl: null })),
-            members: state.members.map((m) => {
-              const { pinCode: _omit, ...rest } = m;
-              void _omit;
-              return rest as WorkshopMember;
-            }),
-          };
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedForCache));
-        } catch {
-          // Ignore quota errors
-        }
-      };
-      if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-        (window as unknown as { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback(
-          writeCache,
-          { timeout: 1500 }
-        );
-      } else {
-        writeCache();
-      }
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [state]);
+    try {
+      localStorage.setItem(
+        UI_PREFS_STORAGE_KEY,
+        JSON.stringify({ appearanceMode: state.appearanceMode })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [state.appearanceMode]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -1405,7 +2117,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const apiRequest = useCallback(
     async <T,>(
       url: string,
-      options?: { method?: string; body?: unknown; timeoutMs?: number; forceApplySnapshot?: boolean }
+      options?: {
+        method?: string;
+        body?: unknown;
+        timeoutMs?: number;
+        forceApplySnapshot?: boolean;
+        _retriedAfterAuth?: boolean;
+      }
     ): Promise<{ ok: boolean; data?: T; error?: string }> => {
       if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
         return {
@@ -1423,7 +2141,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!token) {
         return {
           ok: false,
-          error: 'Sesi login belum aktif. Silakan masuk terlebih dahulu menggunakan PIN akun Anda.',
+          error: 'Sesi login belum aktif. Silakan masuk terlebih dahulu menggunakan Gmail akun Anda.',
         };
       }
       lastLocalMutationAtRef.current = Date.now();
@@ -1455,6 +2173,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
         if (res.status === 401) {
+          if (!options?._retriedAfterAuth && getStaySignedInFlag() && (await resumeGmailSessionRef.current?.())) {
+            return apiRequest<T>(url, { ...options, _retriedAfterAuth: true });
+          }
           clearSessionState();
           void fetchPublicAccounts();
           return { ok: false, error: json.error || 'Sesi login berakhir. Silakan login kembali menggunakan email Anda.' };
@@ -1489,7 +2210,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const syncKvPatchToServer = useCallback(
     async (
       patch: Partial<PersistedState>,
-      auditEntry?: { action: string; entityType: string; entityId: string; details: string }
+      auditEntry?: { action: string; entityType: string; entityId: string; details: string },
+      retriedAfterAuth = false
     ): Promise<void> => {
       if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) return;
       const token = authTokenRef.current;
@@ -1506,10 +2228,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           body: JSON.stringify({ patch, auditEntry }),
         });
         const data = (await r.json()) as {
-          snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+          snapshot?: DeltaSnapshotPayload;
           error?: string;
         };
         if (r.status === 401) {
+          if (!retriedAfterAuth && getStaySignedInFlag() && (await resumeGmailSessionRef.current?.())) {
+            await syncKvPatchToServer(patch, auditEntry, true);
+            return;
+          }
           clearSessionState();
           return;
         }
@@ -1517,13 +2243,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           throw new Error(data.error || `Gagal menyimpan perubahan (HTTP ${r.status}).`);
         }
         if (data.snapshot) {
-          applyServerSnapshot(data.snapshot);
+          applyServerSnapshot(data.snapshot, { force: true });
           setConnectionStatus('online');
         }
       } catch (err) {
         if (err instanceof Error && err.message && err.message.startsWith('Gagal')) {
           setToasts((prev) => [...prev.slice(-3), { id: generateId('toast'), message: err.message, tone: 'error' }]);
         }
+        // Authoritative SSOT rollback: immediately re-pull canonical backend state on any rejected or failed mutation
+        void refreshFromServerRef.current?.(false);
       }
     },
     [applyServerSnapshot, buildApiUrl, clearSessionState, isStandaloneApp]
@@ -1596,11 +2324,50 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [applyServerSnapshot, buildApiUrl, showToast]
   );
 
+  const collectClientAuthDirectory = useCallback(async () => {
+    const memberMap = new Map<string, WorkshopMember>();
+    const inviteMap = new Map<string, WorkshopInvite>();
+    const pinMap = new Map<string, PinRecordEntry>();
+
+    for (const m of stateRef.current.members ?? []) {
+      if (m?.id && m?.email) memberMap.set(m.id, m);
+    }
+    for (const inv of stateRef.current.invites ?? []) {
+      if (inv?.id && inv?.email) inviteMap.set(inv.id, inv);
+    }
+    for (const p of cachedPinRecordsRef.current?.records ?? []) {
+      if (p?.memberId && p?.pinHash) pinMap.set(p.memberId, p);
+    }
+
+    try {
+      const vault = await loadStateFromIndexedDbVault();
+      if (vault?.snapshot) {
+        for (const m of vault.snapshot.members ?? []) {
+          if (m?.id && m?.email) memberMap.set(m.id, m);
+        }
+        for (const inv of vault.snapshot.invites ?? []) {
+          if (inv?.id && inv?.email) inviteMap.set(inv.id, inv);
+        }
+      }
+      for (const p of vault?.pinRecords ?? []) {
+        if (p?.memberId && p?.pinHash) pinMap.set(p.memberId, p);
+      }
+    } catch {
+      // Non-fatal vault directory lookup
+    }
+
+    return {
+      clientMembers: Array.from(memberMap.values()),
+      clientInvites: Array.from(inviteMap.values()),
+      clientPinRecords: Array.from(pinMap.values()),
+    };
+  }, []);
+
   const connectAndLoginWithGmail = useCallback(
     async (forcePickAccount = false): Promise<ActionResult> => {
       try {
-        const existingProof = forcePickAccount ? null : await getCurrentGmailLoginProof();
-        const proof = existingProof ?? (await connectPhoneGmailAccount(true));
+        const existingProof = forcePickAccount ? null : await getCurrentGmailLoginProof(false);
+        let proof = existingProof ?? (await connectPhoneGmailAccount(true));
         setConnectedGmail({
           connected: true,
           email: proof.email,
@@ -1610,27 +2377,41 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           checking: false,
         });
 
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
+        const clientDirectory = await collectClientAuthDirectory();
+        const sendGoogleLogin = async (currentProof: typeof proof) => {
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+          };
+          if (currentProof.source === 'ANDROID_ACCOUNT') {
+            headers['X-Reshoes-Native-Apk'] = 'com.reshoes.technician';
+          }
+          return fetch(buildApiUrl('/api/auth/login-google'), {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              idToken: currentProof.idToken,
+              androidDeviceAccount: currentProof.androidDeviceAccount,
+              ...clientDirectory,
+            }),
+          });
         };
-        if (proof.source === 'ANDROID_ACCOUNT') {
-          headers['X-Reshoes-Native-Apk'] = 'com.reshoes.technician';
+
+        let res = await sendGoogleLogin(proof);
+        if (res.status === 401 && existingProof) {
+          const refreshedProof = await getCurrentGmailLoginProof(true);
+          if (refreshedProof && refreshedProof.idToken) {
+            proof = refreshedProof;
+            res = await sendGoogleLogin(proof);
+          }
         }
 
-        const res = await fetch(buildApiUrl('/api/auth/login-google'), {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            idToken: proof.idToken,
-            androidDeviceAccount: proof.androidDeviceAccount,
-          }),
-        });
         const json = (await res.json()) as {
           token?: string;
           member?: WorkshopMember;
           isOwnerSession?: boolean;
           ownerMemberId?: string | null;
           needsCloudRestore?: boolean;
+          cloudRestoreMode?: CloudRestoreMode;
           snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
           error?: string;
         };
@@ -1646,16 +2427,25 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const ownerFlag = Boolean(json.isOwnerSession || json.member.role === 'OWNER');
         setIsOwnerSession(ownerFlag);
         setOwnerMemberId(ownerFlag ? (json.ownerMemberId ?? json.member.id) : null);
-        if (typeof json.needsCloudRestore === 'boolean') {
-          setNeedsCloudRestore(json.needsCloudRestore);
+        const serverOrdersLen = Array.isArray(json.snapshot?.orders) ? json.snapshot!.orders!.length : 0;
+        const localHasMoreOrders = stateRef.current.orders.length > 0 && serverOrdersLen === 0;
+        const needsRestore = Boolean(json.needsCloudRestore || localHasMoreOrders);
+        const nextMode: CloudRestoreMode = json.cloudRestoreMode ?? (needsRestore ? 'FULL_REQUIRED' : 'NONE');
+        if (typeof json.needsCloudRestore === 'boolean' || localHasMoreOrders) {
+          updateCloudRestoreState(needsRestore, nextMode);
         }
+        setStaySignedInFlag(true);
+        silentResumeAttemptedForEmailRef.current = proof.email.trim().toLowerCase();
         if (json.snapshot) {
-          applyServerSnapshot(json.snapshot);
+          applyServerSnapshot(json.snapshot, { force: true });
         }
         setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
         setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
         setConnectionStatus('online');
         showToast(`Terhubung Gmail (${proof.email}) · Selamat datang, ${json.member.displayName}`, 'success');
+        if (needsRestore) {
+          void runBootCloudRecoveryRef.current?.(json.member, needsRestore, nextMode);
+        }
         return { ok: true };
       } catch (err) {
         const msg =
@@ -1666,13 +2456,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: msg };
       }
     },
-    [applyServerSnapshot, buildApiUrl, showToast]
+    [applyServerSnapshot, buildApiUrl, collectClientAuthDirectory, showToast, updateCloudRestoreState]
   );
 
   const disconnectGmailAccount = useCallback(async () => {
-    resetFirestoreSyncCache();
     cachedPinRecordsRef.current = null;
     cloudRestoreAttemptedKeyRef.current = null;
+    silentResumeAttemptedForEmailRef.current = null;
+    setStaySignedInFlag(false);
+    setCloudPreview(null);
     await disconnectPhoneGmailAccount();
     setConnectedGmail({
       connected: false,
@@ -1760,10 +2552,16 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       const cleanedPin = (pinAttempt ?? '').trim();
       try {
+        const clientDirectory = await collectClientAuthDirectory();
         const res = await fetch(buildApiUrl('/api/auth/login'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ memberId, pin: cleanedPin, email: target?.email }),
+          body: JSON.stringify({
+            memberId,
+            pin: cleanedPin,
+            email: target?.email,
+            ...clientDirectory,
+          }),
         });
         const json = (await res.json()) as {
           token?: string;
@@ -1771,6 +2569,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           isOwnerSession?: boolean;
           ownerMemberId?: string | null;
           needsCloudRestore?: boolean;
+          cloudRestoreMode?: CloudRestoreMode;
           snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
           error?: string;
         };
@@ -1784,16 +2583,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const ownerFlag = Boolean(json.isOwnerSession || json.member.role === 'OWNER');
         setIsOwnerSession(ownerFlag);
         setOwnerMemberId(ownerFlag ? (json.ownerMemberId ?? json.member.id) : null);
-        if (typeof json.needsCloudRestore === 'boolean') {
-          setNeedsCloudRestore(json.needsCloudRestore);
+        const serverOrdersLen = Array.isArray(json.snapshot?.orders) ? json.snapshot!.orders!.length : 0;
+        const localHasMoreOrders = stateRef.current.orders.length > 0 && serverOrdersLen === 0;
+        const needsRestore = Boolean(json.needsCloudRestore || localHasMoreOrders);
+        const nextMode: CloudRestoreMode = json.cloudRestoreMode ?? (needsRestore ? 'FULL_REQUIRED' : 'NONE');
+        if (typeof json.needsCloudRestore === 'boolean' || localHasMoreOrders) {
+          updateCloudRestoreState(needsRestore, nextMode);
         }
         if (json.snapshot) {
-          applyServerSnapshot(json.snapshot);
+          applyServerSnapshot(json.snapshot, { force: true });
         }
         setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
         setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
         setConnectionStatus('online');
         showToast(`Selamat datang, ${json.member.displayName}`, 'success');
+        if (needsRestore) {
+          void runBootCloudRecoveryRef.current?.(json.member, needsRestore, nextMode);
+        }
         return { ok: true };
       } catch {
         const err = 'Gagal menghubungi server autentikasi workshop.';
@@ -1801,7 +2607,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: err };
       }
     },
-    [applyServerSnapshot, buildApiUrl, loginWithEmail, showToast]
+    [applyServerSnapshot, buildApiUrl, collectClientAuthDirectory, loginWithEmail, showToast, updateCloudRestoreState]
   );
 
   const logout = useCallback(() => {
@@ -1812,10 +2618,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => undefined);
     }
-    resetFirestoreSyncCache();
     cachedPinRecordsRef.current = null;
     cloudRestoreAttemptedKeyRef.current = null;
     cloudWarnedMemberRef.current = null;
+    silentResumeAttemptedForEmailRef.current = null;
+    setStaySignedInFlag(false);
+    setCloudPreview(null);
     clearSessionState();
     void fetchPublicAccounts();
   }, [buildApiUrl, clearSessionState, fetchPublicAccounts]);
@@ -2002,15 +2810,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15_000);
       try {
-        const res = await fetch(buildApiUrl('/api/orders'), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ ...params, idempotencyKey: key }),
-          signal: controller.signal,
-        });
+        const sendOrderRequest = (bearerToken: string) =>
+          fetch(buildApiUrl('/api/orders'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${bearerToken}`,
+            },
+            body: JSON.stringify({ ...params, idempotencyKey: key }),
+            signal: controller.signal,
+          });
+        let res = await sendOrderRequest(token);
+        if (res.status === 401 && getStaySignedInFlag() && (await resumeGmailSessionRef.current?.()) && authTokenRef.current) {
+          res = await sendOrderRequest(authTokenRef.current);
+        }
         const json = (await res.json()) as {
           order?: Order;
           shoes?: Shoe[];
@@ -2027,6 +2840,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return { ok: false, error: json.error || `Gagal menyimpan order (HTTP ${res.status}).` };
         }
         applyServerSnapshot(json.snapshot);
+        updateCloudRestoreState(false, 'NONE');
         setConnectionStatus('online');
         const orderShoes = json.shoes ?? json.snapshot.shoes?.filter((s) => s.orderId === json.order!.id) ?? [];
         if (!json.deduplicated) {
@@ -2081,7 +2895,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         inFlightOrderKeysRef.current.delete(key);
       }
     },
-    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp, showToast]
+    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp, showToast, updateCloudRestoreState]
   );
 
   const recordOrderPosPayment = useCallback<ReShoesContextValue['recordOrderPosPayment']>(
@@ -2304,10 +3118,6 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteOrder = useCallback(
     async (orderId: string) => {
-      const targetShoeIds = stateRef.current.shoes.filter((s) => s.orderId === orderId).map((s) => s.id);
-      const targetAssignmentIds = stateRef.current.assignments
-        .filter((a) => a.orderId === orderId)
-        .map((a) => a.id);
       const res = await apiRequest('/api/orders/' + encodeURIComponent(orderId), {
         method: 'DELETE',
       });
@@ -2315,9 +3125,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal menghapus order.', 'error');
         return;
       }
-      if (firebaseAuth.currentUser?.emailVerified && stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId)?.role === 'OWNER') {
-        void deleteOrderDocsFromFirestore(orderId, targetShoeIds, targetAssignmentIds).catch(() => undefined);
-      }
+      firestoreDirtyRef.current = true;
       showToast('Order berhasil dihapus & antrean FIFO diperbarui.', 'info');
     },
     [apiRequest, showToast]
@@ -3147,23 +3955,40 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setOwnerCustomEndMillis(end);
   }, []);
 
+  const cachedOwnerAnalyticsRef = useRef<OwnerFinancialAnalytics | null>(null);
+
   const ownerAnalytics = useMemo(() => {
     if (!activeMember || activeMember.role === 'TECHNICIAN') {
-      return computeFullAnalytics({
-        orders: [],
-        shoes: [],
-        earnings: [],
-        operatingExpenses: [],
-        otherEntries: [],
-        qcInspections: [],
-        inventoryItems: [],
-        target: state.ownerTarget,
-        filter: ownerPeriodFilter,
-        customStartMillis: ownerCustomStartMillis,
-        customEndMillis: ownerCustomEndMillis,
-      });
+      if (!cachedOwnerAnalyticsRef.current) {
+        cachedOwnerAnalyticsRef.current = computeFullAnalytics({
+          orders: [],
+          shoes: [],
+          earnings: [],
+          operatingExpenses: [],
+          otherEntries: [],
+          qcInspections: [],
+          inventoryItems: [],
+          target: state.ownerTarget,
+          filter: ownerPeriodFilter,
+          customStartMillis: ownerCustomStartMillis,
+          customEndMillis: ownerCustomEndMillis,
+        });
+      }
+      return cachedOwnerAnalyticsRef.current;
     }
-    return computeFullAnalytics({
+    const needsFreshOwnerAnalytics =
+      currentScreen === 'dashboard' ||
+      currentScreen === 'owner_financial_center' ||
+      currentScreen === 'owner_marketing' ||
+      currentScreen === 'finance' ||
+      currentScreen === 'reports' ||
+      !cachedOwnerAnalyticsRef.current;
+
+    if (!needsFreshOwnerAnalytics && cachedOwnerAnalyticsRef.current) {
+      return cachedOwnerAnalyticsRef.current;
+    }
+
+    const computed = computeFullAnalytics({
       orders: state.orders,
       shoes: state.shoes,
       earnings: state.earnings,
@@ -3176,8 +4001,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       customStartMillis: ownerCustomStartMillis,
       customEndMillis: ownerCustomEndMillis,
     });
+    cachedOwnerAnalyticsRef.current = computed;
+    return computed;
   }, [
     activeMember,
+    currentScreen,
     state.orders,
     state.shoes,
     state.earnings,
@@ -3388,6 +4216,311 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [buildApiUrl, ownerAnalytics]);
 
+  const ownerBiCall = useCallback(
+    async (path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body: unknown, successToast?: string): Promise<ActionResult> => {
+      if (!isOwner) {
+        const msg = 'Akses ditolak: Hanya Owner yang dapat mengakses Business Intelligence Command Center.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      const res = await apiRequest(path, { method, body });
+      if (!res.ok) {
+        showToast(res.error || 'Operasi BI gagal diproses.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (successToast) showToast(successToast, 'success');
+      return { ok: true };
+    },
+    [apiRequest, isOwner, showToast]
+  );
+
+  const upsertCashAccount = useCallback<ReShoesContextValue['upsertCashAccount']>(
+    (input) => ownerBiCall('/api/owner/bi/cash-accounts', 'POST', input, 'Akun kas berhasil disimpan.'),
+    [ownerBiCall]
+  );
+  const recordCashTransaction = useCallback<ReShoesContextValue['recordCashTransaction']>(
+    (input) => ownerBiCall('/api/owner/bi/cash-transactions', 'POST', input, 'Transaksi kas dicatat.'),
+    [ownerBiCall]
+  );
+  const createFinancialBudget = useCallback<ReShoesContextValue['createFinancialBudget']>(
+    (input) => ownerBiCall('/api/owner/bi/budgets', 'POST', input, 'Anggaran baru disimpan (Draft).'),
+    [ownerBiCall]
+  );
+  const approveFinancialBudget = useCallback<ReShoesContextValue['approveFinancialBudget']>(
+    (budgetId, lock = true) =>
+      ownerBiCall(`/api/owner/bi/budgets/${encodeURIComponent(budgetId)}/approve`, 'POST', { lock }, 'Anggaran disetujui.'),
+    [ownerBiCall]
+  );
+  const reviseFinancialBudget = useCallback<ReShoesContextValue['reviseFinancialBudget']>(
+    (budgetId, input) =>
+      ownerBiCall(`/api/owner/bi/budgets/${encodeURIComponent(budgetId)}/revise`, 'POST', input, 'Revisi resmi anggaran tercatat.'),
+    [ownerBiCall]
+  );
+  const updateTechScoreWeights = useCallback<ReShoesContextValue['updateTechScoreWeights']>(
+    (weights) => ownerBiCall('/api/owner/bi/tech-weights', 'PUT', weights, 'Bobot skor performa teknisi diperbarui.'),
+    [ownerBiCall]
+  );
+  const updateCapacityConfig = useCallback<ReShoesContextValue['updateCapacityConfig']>(
+    (config) => ownerBiCall('/api/owner/bi/capacity-config', 'PUT', config, 'Konfigurasi kapasitas workshop diperbarui.'),
+    [ownerBiCall]
+  );
+  const upsertBomRecipe = useCallback<ReShoesContextValue['upsertBomRecipe']>(
+    (recipe) => ownerBiCall('/api/owner/bi/bom-recipes', 'POST', recipe, 'Resep BOM bahan layanan disimpan.'),
+    [ownerBiCall]
+  );
+  const deleteBomRecipe = useCallback<ReShoesContextValue['deleteBomRecipe']>(
+    (recipeId) => ownerBiCall(`/api/owner/bi/bom-recipes/${encodeURIComponent(recipeId)}`, 'DELETE', {}, 'Resep BOM dihapus.'),
+    [ownerBiCall]
+  );
+  const reverseMaterialConsumption = useCallback<ReShoesContextValue['reverseMaterialConsumption']>(
+    (consumptionId, reason) =>
+      ownerBiCall(`/api/owner/bi/material-consumption/${encodeURIComponent(consumptionId)}/reverse`, 'POST', { reason }, 'Pemakaian bahan dibalikkan & stok dikembalikan.'),
+    [ownerBiCall]
+  );
+  const adjustMaterialConsumptionActual = useCallback<ReShoesContextValue['adjustMaterialConsumptionActual']>(
+    (consumptionId, actualQty, notes) =>
+      ownerBiCall(`/api/owner/bi/material-consumption/${encodeURIComponent(consumptionId)}/actual`, 'PATCH', { actualQty, notes }, 'Pemakaian aktual BOM & varians stok diperbarui.'),
+    [ownerBiCall]
+  );
+  const upsertSopTemplate = useCallback<ReShoesContextValue['upsertSopTemplate']>(
+    (tpl) => ownerBiCall('/api/owner/bi/sop-templates', 'POST', tpl, 'Template SOP checklist disimpan.'),
+    [ownerBiCall]
+  );
+  const recordSopExecution = useCallback<ReShoesContextValue['recordSopExecution']>(
+    (input) => ownerBiCall('/api/owner/bi/sop-executions', 'POST', input, 'Eksekusi SOP disimpan.'),
+    [ownerBiCall]
+  );
+  const verifySopExecutionQc = useCallback<ReShoesContextValue['verifySopExecutionQc']>(
+    (executionId) => ownerBiCall(`/api/owner/bi/sop-executions/${encodeURIComponent(executionId)}/verify`, 'POST', {}, 'SOP diverifikasi & dikunci.'),
+    [ownerBiCall]
+  );
+  const createDeliveryJob = useCallback<ReShoesContextValue['createDeliveryJob']>(
+    (input) => ownerBiCall('/api/owner/bi/deliveries', 'POST', input, 'Jadwal Pickup/Delivery dibuat.'),
+    [ownerBiCall]
+  );
+  const updateDeliveryJobStatus = useCallback<ReShoesContextValue['updateDeliveryJobStatus']>(
+    (jobId, input) =>
+      ownerBiCall(`/api/owner/bi/deliveries/${encodeURIComponent(jobId)}/status`, 'PATCH', input, 'Status pengantaran diperbarui.'),
+    [ownerBiCall]
+  );
+  const updateLoyaltyConfig = useCallback<ReShoesContextValue['updateLoyaltyConfig']>(
+    (cfg) => ownerBiCall('/api/owner/bi/loyalty-config', 'PUT', cfg, 'Aturan Loyalty & Tier diperbarui.'),
+    [ownerBiCall]
+  );
+  const adjustOrRedeemLoyaltyPoints = useCallback<ReShoesContextValue['adjustOrRedeemLoyaltyPoints']>(
+    (input) => ownerBiCall('/api/owner/bi/loyalty/points', 'POST', input, 'Poin loyalty member diperbarui.'),
+    [ownerBiCall]
+  );
+  const createCustomerFeedback = useCallback<ReShoesContextValue['createCustomerFeedback']>(
+    (input) => ownerBiCall('/api/owner/bi/feedback', 'POST', input, 'Feedback/keluhan pelanggan dicatat.'),
+    [ownerBiCall]
+  );
+  const moderateCustomerFeedback = useCallback<ReShoesContextValue['moderateCustomerFeedback']>(
+    (feedbackId, input) =>
+      ownerBiCall(`/api/owner/bi/feedback/${encodeURIComponent(feedbackId)}`, 'PATCH', input, 'Status keluhan diperbarui.'),
+    [ownerBiCall]
+  );
+  const createReferralRecord = useCallback<ReShoesContextValue['createReferralRecord']>(
+    (input) => ownerBiCall('/api/owner/bi/referrals', 'POST', input, 'Referral pelanggan dicatat.'),
+    [ownerBiCall]
+  );
+  const rewardOrRejectReferral = useCallback<ReShoesContextValue['rewardOrRejectReferral']>(
+    (referralId, action, reason) =>
+      ownerBiCall(`/api/owner/bi/referrals/${encodeURIComponent(referralId)}/decision`, 'POST', { action, reason }, action === 'REWARD' ? 'Reward referral diberikan.' : 'Referral ditolak.'),
+    [ownerBiCall]
+  );
+  const scanBiAnomalies = useCallback<ReShoesContextValue['scanBiAnomalies']>(
+    () => ownerBiCall('/api/owner/bi/anomalies/scan', 'POST', {}, 'Pemindaian anomali keuangan selesai.'),
+    [ownerBiCall]
+  );
+  const updateAnomalyStatus = useCallback<ReShoesContextValue['updateAnomalyStatus']>(
+    (anomalyId, input) =>
+      ownerBiCall(`/api/owner/bi/anomalies/${encodeURIComponent(anomalyId)}`, 'PATCH', input, 'Status anomali diperbarui.'),
+    [ownerBiCall]
+  );
+
+  const runOwnerCopilot = useCallback<ReShoesContextValue['runOwnerCopilot']>(
+    async (params) => {
+      if (!isOwner) {
+        return { ok: false, error: 'Khusus Owner.' };
+      }
+      const res = await apiRequest<{
+        answer: string;
+        modelUsed: string;
+        groundedMetrics: Record<string, unknown>;
+      }>('/api/owner/bi/copilot', {
+        method: 'POST',
+        body: params,
+        timeoutMs: 45_000,
+      });
+      if (!res.ok || !res.data) {
+        return { ok: false, error: res.error || 'Gagal menjalankan Copilot.' };
+      }
+      return {
+        ok: true,
+        answer: res.data.answer,
+        modelUsed: res.data.modelUsed,
+        groundedMetrics: res.data.groundedMetrics,
+      };
+    },
+    [apiRequest, isOwner]
+  );
+
+  const runAiShoeAssessment = useCallback<ReShoesContextValue['runAiShoeAssessment']>(
+    async (params) => {
+      if (!isOwner) {
+        return { ok: false, error: 'Khusus Owner.' };
+      }
+      const res = await apiRequest<{ assessment: AiShoeAssessment }>('/api/owner/bi/shoe-assessment', {
+        method: 'POST',
+        body: params,
+        timeoutMs: 60_000,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Analisa AI kondisi sepatu gagal.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Draf analisa AI sepatu selesai — wajib verifikasi manual sebelum disetujui.', 'info');
+      return { ok: true, assessment: res.data.assessment };
+    },
+    [apiRequest, isOwner, showToast]
+  );
+
+  const approveAiShoeAssessment = useCallback<ReShoesContextValue['approveAiShoeAssessment']>(
+    (assessmentId, input) =>
+      ownerBiCall(`/api/owner/bi/shoe-assessment/${encodeURIComponent(assessmentId)}/approve`, 'PATCH', input, 'Verifikasi & approval harga AI Assessment disimpan.'),
+    [ownerBiCall]
+  );
+
+  const fetchMarketingOverview = useCallback<ReShoesContextValue['fetchMarketingOverview']>(
+    async (periodFilter = 'THIS_MONTH') => {
+      if (!isOwner) return { ok: false, error: 'Akses Marketing AI khusus untuk Owner.' };
+      const res = await apiRequest<MarketingOverviewPayload>(
+        `/api/owner/marketing/overview?periodFilter=${encodeURIComponent(periodFilter)}`,
+        { method: 'GET' }
+      );
+      if (!res.ok || !res.data) {
+        return { ok: false, error: res.error || 'Gagal memuat Marketing Intelligence.' };
+      }
+      return { ok: true, data: res.data };
+    },
+    [apiRequest, isOwner]
+  );
+
+  const runMarketingResearch = useCallback<ReShoesContextValue['runMarketingResearch']>(
+    async (params) => {
+      if (!isOwner) return { ok: false, error: 'Akses Marketing AI khusus untuk Owner.' };
+      const res = await apiRequest<{
+        report: MarketingReport;
+        snapshot: DeltaSnapshotPayload;
+        deduplicated: boolean;
+        existingReportId?: string;
+        triggers: MarketingTriggerSignalItem[];
+        webStatus: MarketingWebStatusInfo;
+      }>('/api/owner/marketing/research/run', {
+        method: 'POST',
+        body: params,
+        timeoutMs: 90_000,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal menjalankan riset Marketing AI.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (res.data.snapshot) applyServerSnapshot(res.data.snapshot);
+      showToast(
+        res.data.deduplicated
+          ? 'Permintaan riset duplikat digabung dengan laporan terbaru (<2 menit).'
+          : 'Riset Marketing AI selesai & laporan siap ditinjau Owner.',
+        res.data.deduplicated ? 'info' : 'success'
+      );
+      return {
+        ok: true,
+        report: res.data.report,
+        deduplicated: res.data.deduplicated,
+        existingReportId: res.data.existingReportId,
+        triggers: res.data.triggers,
+        webStatus: res.data.webStatus,
+      };
+    },
+    [apiRequest, applyServerSnapshot, isOwner, showToast]
+  );
+
+  const scanMarketingTriggers = useCallback<ReShoesContextValue['scanMarketingTriggers']>(
+    async (periodFilter = 'THIS_MONTH') => {
+      if (!isOwner) return { ok: false, error: 'Khusus Owner.' };
+      const res = await apiRequest<{ triggers: MarketingTriggerSignalItem[]; snapshot: DeltaSnapshotPayload }>(
+        '/api/owner/marketing/triggers/scan',
+        { method: 'POST', body: { periodFilter } }
+      );
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal memindai sinyal marketing.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (res.data.snapshot) applyServerSnapshot(res.data.snapshot);
+      showToast(`Pemindaian selesai: ${res.data.triggers.length} sinyal ditemukan.`, 'info');
+      return { ok: true, triggers: res.data.triggers };
+    },
+    [apiRequest, applyServerSnapshot, isOwner, showToast]
+  );
+
+  const verifyMarketingSourceUrl = useCallback<ReShoesContextValue['verifyMarketingSourceUrl']>(
+    async (params) => {
+      if (!isOwner) return { ok: false, error: 'Khusus Owner.' };
+      const res = await apiRequest<{
+        openResult: NonNullable<Awaited<ReturnType<ReShoesContextValue['verifyMarketingSourceUrl']>>['openResult']>;
+        snapshot: DeltaSnapshotPayload;
+      }>('/api/owner/marketing/sources/verify', {
+        method: 'POST',
+        body: params,
+        timeoutMs: 25_000,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal memverifikasi URL sumber.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (res.data.snapshot) applyServerSnapshot(res.data.snapshot);
+      showToast(
+        res.data.openResult.ok ? 'URL publik berhasil diverifikasi.' : res.data.openResult.errorMessage || 'URL diblokir/gagal.',
+        res.data.openResult.ok ? 'success' : 'warning'
+      );
+      return { ok: true, openResult: res.data.openResult };
+    },
+    [apiRequest, applyServerSnapshot, isOwner, showToast]
+  );
+
+  const decideMarketingRecommendation = useCallback<ReShoesContextValue['decideMarketingRecommendation']>(
+    (recId, input) =>
+      ownerBiCall(`/api/owner/marketing/recommendations/${encodeURIComponent(recId)}`, 'PATCH', input, 'Status rekomendasi diperbarui.'),
+    [ownerBiCall]
+  );
+
+  const upsertMarketingCampaign = useCallback<ReShoesContextValue['upsertMarketingCampaign']>(
+    (input) =>
+      ownerBiCall(
+        input.id ? `/api/owner/marketing/campaigns/${encodeURIComponent(input.id)}` : '/api/owner/marketing/campaigns',
+        input.id ? 'PATCH' : 'POST',
+        input,
+        'Draf / persetujuan campaign disimpan.'
+      ),
+    [ownerBiCall]
+  );
+
+  const upsertMarketingExperiment = useCallback<ReShoesContextValue['upsertMarketingExperiment']>(
+    (input) =>
+      ownerBiCall(
+        input.id ? `/api/owner/marketing/experiments/${encodeURIComponent(input.id)}` : '/api/owner/marketing/experiments',
+        input.id ? 'PATCH' : 'POST',
+        input,
+        'Eksperimen marketing disimpan.'
+      ),
+    [ownerBiCall]
+  );
+
+  const updateMarketingSettings = useCallback<ReShoesContextValue['updateMarketingSettings']>(
+    (patch) => ownerBiCall('/api/owner/marketing/settings', 'PUT', patch, 'Pengaturan Marketing Agent disimpan.'),
+    [ownerBiCall]
+  );
+
   const getDatabasePersistenceInfo = useCallback<ReShoesContextValue['getDatabasePersistenceInfo']>(async () => {
     const res = await apiRequest<DatabasePersistenceInfo>('/api/backup/status', { method: 'GET' });
     if (!res.ok || !res.data) {
@@ -3420,7 +4553,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const fetchOwnerPinRecordsIfChanged = useCallback(async (): Promise<PinRecordEntry[] | undefined> => {
     const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
-    if (!currentMember || currentMember.role !== 'OWNER' || !authTokenRef.current) {
+    if (!currentMember || !authTokenRef.current) {
       return undefined;
     }
     const pinSig = stateRef.current.members
@@ -3444,138 +4577,333 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [buildApiUrl]);
 
   const refreshFirestoreSummary = useCallback(async () => {
-    if (!firebaseAuth.currentUser?.emailVerified) {
-      setFirestoreSyncStatus((prev) => ({
-        ...prev,
-        status: 'auth_required',
-        error: 'Login menggunakan akun Gmail Google Sign-In untuk memeriksa Cloud Firestore.',
-      }));
-      return;
-    }
     try {
-      const meta = await fetchWorkshopCloudMeta();
-      setFirestoreSyncStatus((prev) => ({
-        ...prev,
-        status: meta.exists ? 'synced' : 'idle',
-        lastSyncedAt: meta.updatedAtMillis ?? prev.lastSyncedAt,
-        cloudOrdersCount: meta.ordersCount,
-        cloudShoesCount: meta.shoesCount,
-        cloudRevision: meta.cloudRevision,
-        error: null,
-        quotaUrl: null,
-      }));
+      const vault = await loadStateFromIndexedDbVault();
+      if (vault && vault.ordersCount > 0) {
+        setFirestoreSyncStatus((prev) => ({
+          ...prev,
+          status: 'synced',
+          lastSyncedAt: vault.savedAt || prev.lastSyncedAt,
+          cloudOrdersCount: Math.max(prev.cloudOrdersCount, vault.ordersCount),
+          cloudShoesCount: Math.max(prev.cloudShoesCount, vault.shoesCount),
+          cloudRevision: Math.max(prev.cloudRevision, vault.cloudRevision, vault.stateVersion),
+          error: null,
+          quotaUrl: null,
+        }));
+      }
+
+      const headers: Record<string, string> = {};
+      if (authTokenRef.current) {
+        headers.Authorization = `Bearer ${authTokenRef.current}`;
+      }
+      const res = await fetch(buildApiUrl('/api/ssot/status'), { headers });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          status?: {
+            lastSyncedAt: number | null;
+            ordersCount: number;
+            shoesCount: number;
+            cloudRevision: number;
+            stateVersion: number;
+            error: string | null;
+          };
+        };
+        const st = json.status;
+        if (st) {
+          setFirestoreSyncStatus((prev) => ({
+            ...prev,
+            status: 'synced',
+            lastSyncedAt: st.lastSyncedAt ?? prev.lastSyncedAt ?? Date.now(),
+            cloudOrdersCount: Math.max(prev.cloudOrdersCount, st.ordersCount),
+            cloudShoesCount: Math.max(prev.cloudShoesCount, st.shoesCount),
+            cloudRevision: Math.max(prev.cloudRevision, st.cloudRevision || 0, st.stateVersion || 0),
+            error: null,
+            quotaUrl: null,
+          }));
+        }
+      }
+
+      if (firebaseAuth.currentUser?.emailVerified) {
+        try {
+          const meta = await fetchWorkshopCloudMeta();
+          if (meta.exists) {
+            setFirestoreSyncStatus((prev) => ({
+              ...prev,
+              status: 'synced',
+              lastSyncedAt: meta.updatedAtMillis ?? prev.lastSyncedAt,
+              cloudOrdersCount: Math.max(prev.cloudOrdersCount, meta.ordersCount),
+              cloudShoesCount: Math.max(prev.cloudShoesCount, meta.shoesCount),
+              cloudRevision: Math.max(prev.cloudRevision, meta.cloudRevision),
+              error: null,
+              quotaUrl: null,
+            }));
+          }
+        } catch {
+          // Silent fallback if cloud meta is unreachable
+        }
+      }
+
+      if (hasActiveGoogleWorkspaceToken()) {
+        const driveDb = await fetchLiveDatabaseFromGoogleDrive({ interactive: false });
+        if (driveDb.summary.found) {
+          setFirestoreSyncStatus((prev) => ({
+            ...prev,
+            status: 'synced',
+            lastSyncedAt: driveDb.summary.modifiedTime
+              ? new Date(driveDb.summary.modifiedTime).getTime()
+              : prev.lastSyncedAt,
+            cloudOrdersCount: Math.max(prev.cloudOrdersCount, driveDb.summary.ordersCount),
+            cloudShoesCount: Math.max(prev.cloudShoesCount, driveDb.summary.shoesCount),
+            cloudRevision: Math.max(prev.cloudRevision, driveDb.summary.cloudRevision),
+            error: null,
+            quotaUrl: null,
+          }));
+        }
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal membaca status Cloud Firestore.';
+      const msg = err instanceof Error ? err.message : 'Gagal membaca status Single Source of Truth (SSOT).';
       setFirestoreSyncStatus((prev) => ({
         ...prev,
         status: 'error',
         error: msg,
-        quotaUrl: isFirestoreQuotaError(msg) ? FIRESTORE_QUOTA_UPGRADE_URL : null,
+        quotaUrl: null,
       }));
     }
-  }, []);
+  }, [buildApiUrl]);
 
   const syncNowToFirestore = useCallback(
     async (forceFull = false): Promise<ActionResult> => {
       if (cloudSyncInFlightRef.current) {
-        return { ok: false, error: 'Sinkronisasi Cloud Firestore sedang berjalan.' };
+        pendingCloudResyncRef.current = true;
+        return { ok: false, error: 'Sinkronisasi Single Source of Truth (SSOT) sedang berjalan.' };
       }
-      const fbUser = firebaseAuth.currentUser;
-      if (!fbUser || !fbUser.emailVerified) {
-        setFirestoreSyncStatus((prev) => ({
-          ...prev,
-          status: 'auth_required',
-          error: 'Masuk dengan akun Gmail workshop di browser untuk menyinkronkan ke Cloud Firestore.',
-        }));
-        return { ok: false, error: 'Login Gmail terverifikasi diperlukan untuk menulis ke Cloud Firestore.' };
+
+      // ANTI-EMPTY-OVERWRITE GUARD: Never overwrite populated backups with an empty state when a container just reset
+      if (stateRef.current.orders.length === 0 && !explicitOperationalClearRef.current) {
+        const vault = await loadStateFromIndexedDbVault();
+        if (vault && vault.ordersCount > 0) {
+          const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
+          if (currentMember && runBootCloudRecoveryRef.current) {
+            cloudRestoreAttemptedKeyRef.current = null;
+            void runBootCloudRecoveryRef.current(currentMember, true, 'FULL_REQUIRED');
+          }
+          return { ok: true };
+        }
       }
+
       cloudSyncInFlightRef.current = true;
-      setFirestoreSyncStatus((prev) => ({ ...prev, status: 'syncing', error: null }));
+      const syncStartEpoch = firestoreMutationEpochRef.current;
+      setFirestoreSyncStatus((prev) => ({ ...prev, status: 'syncing', error: null, quotaUrl: null }));
       try {
-        const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
-        const pinRecords =
-          currentMember?.role === 'OWNER' ? await fetchOwnerPinRecordsIfChanged() : undefined;
-        const result = await syncWorkshopStateToFirestore({
+        const pinRecords = await fetchOwnerPinRecordsIfChanged();
+        let ordersCount = stateRef.current.orders.length;
+        let shoesCount = stateRef.current.shoes.length;
+        let nextRevision = Math.max(lastKnownCloudRevisionRef.current, lastAppliedStateVersionRef.current, 1);
+
+        // Tier 1: Save immediately to Browser IndexedDB Durable Vault (survives hourly server resets even offline)
+        await saveStateToIndexedDbVault({
           state: stateRef.current,
-          actorName: currentMember?.displayName || fbUser.displayName || fbUser.email || 'Workshop User',
+          stateVersion: lastAppliedStateVersionRef.current || 1,
+          storageEpoch: lastAppliedStorageEpochRef.current || 'local_epoch',
+          cloudRevision: nextRevision,
           pinRecords,
-          forceFull,
+          allowEmptyOverwrite: explicitOperationalClearRef.current,
         });
-        if (!result.synced) {
-          const reasonMap: Record<string, string> = {
-            AUTH_REQUIRED: 'Login Gmail terverifikasi diperlukan.',
-            NO_STAFF_GRANT: 'Akun Gmail ini belum mendapat grant akses Cloud Firestore dari Owner.',
-            WORKSHOP_NOT_INITIALIZED: 'Workshop cloud belum diinisialisasi oleh Owner (shoesre7@gmail.com).',
+
+        // Tier 2: Sync to Backend SQLite WAL + Local SSOT Mirror + Cloudflare Edge + Supabase
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authTokenRef.current) {
+          headers.Authorization = `Bearer ${authTokenRef.current}`;
+        }
+        const ssotRes = await fetch(buildApiUrl('/api/ssot/sync-now'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ reason: forceFull ? 'manual_sync' : 'auto_1min_live_backup' }),
+        });
+
+        let payloadForDrive: SsotBackupPayloadShape | null = null;
+        if (ssotRes.ok) {
+          const ssotJson = (await ssotRes.json()) as {
+            ok?: boolean;
+            status?: {
+              ordersCount: number;
+              shoesCount: number;
+              cloudRevision: number;
+              stateVersion: number;
+              lastSyncedAt: number | null;
+            };
+            payload?: SsotBackupPayloadShape;
           };
-          const errMsg = reasonMap[result.reason || ''] || 'Sinkronisasi Cloud Firestore dilewati.';
-          setFirestoreSyncStatus((prev) => ({
-            ...prev,
-            status: result.reason === 'AUTH_REQUIRED' ? 'auth_required' : 'error',
-            error: errMsg,
-          }));
-          return { ok: false, error: errMsg };
+          if (ssotJson.payload) {
+            payloadForDrive = ssotJson.payload;
+          }
+          if (ssotJson.status) {
+            ordersCount = Math.max(ordersCount, ssotJson.status.ordersCount);
+            shoesCount = Math.max(shoesCount, ssotJson.status.shoesCount);
+            nextRevision = Math.max(
+              nextRevision,
+              ssotJson.status.cloudRevision || 0,
+              ssotJson.status.stateVersion || 0
+            );
+          }
+        }
+
+        if (!payloadForDrive) {
+          payloadForDrive = {
+            backupFormat: 'RESHOES_FULL_DB_V2',
+            version: 1,
+            exportedAt: Date.now(),
+            workshopName: stateRef.current.settings.shopName || 'ReShoes Banjarbaru',
+            stateVersion: lastAppliedStateVersionRef.current || 1,
+            cloudRevision: nextRevision,
+            snapshot: { ...(stateRef.current as unknown as Record<string, unknown>) },
+            pinRecords: pinRecords ?? [],
+          };
+        }
+
+        // Tier 3: Zero-Popup Multi-Device Cloud Sharded Backup (runs silently in background when Gmail is signed in)
+        if (
+          firebaseAuth.currentUser?.emailVerified &&
+          (stateRef.current.orders.length > 0 || explicitOperationalClearRef.current)
+        ) {
+          try {
+            const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
+            const cloudRes = await syncWorkshopStateToFirestore({
+              state: stateRef.current,
+              actorName:
+                currentMember?.displayName ||
+                firebaseAuth.currentUser.displayName ||
+                firebaseAuth.currentUser.email ||
+                'Workshop User',
+              pinRecords,
+              forceFull,
+            });
+            if (cloudRes.synced && cloudRes.cloudRevision > nextRevision) {
+              nextRevision = cloudRes.cloudRevision;
+            }
+          } catch {
+            // Silent background tier; never fail or show quota warnings when IndexedDB Vault & Drive SSOT are active
+          }
+        }
+
+        // Tier 4: Google Drive Live Database (reshoes-ssot-live-database.json) 1-minute live auto-backup
+        if (hasActiveGoogleWorkspaceToken() || forceFull) {
+          try {
+            await syncLiveDatabaseToGoogleDrive(payloadForDrive, {
+              interactive: Boolean(forceFull),
+            });
+          } catch (driveErr) {
+            if (forceFull && !firebaseAuth.currentUser?.emailVerified) {
+              throw driveErr;
+            }
+          }
+        }
+
+        explicitOperationalClearRef.current = false;
+        if (firestoreMutationEpochRef.current === syncStartEpoch) {
+          firestoreDirtyRef.current = false;
+        } else {
+          pendingCloudResyncRef.current = true;
+        }
+        cloudRetryBackoffMsRef.current = 15_000;
+        nextCloudRetryAtRef.current = 0;
+        if (nextRevision > lastKnownCloudRevisionRef.current) {
+          lastKnownCloudRevisionRef.current = nextRevision;
         }
         setFirestoreSyncStatus({
           status: 'synced',
           lastSyncedAt: Date.now(),
-          cloudOrdersCount: result.ordersCount,
-          cloudShoesCount: result.shoesCount,
-          cloudRevision: result.cloudRevision,
+          cloudOrdersCount: ordersCount,
+          cloudShoesCount: shoesCount,
+          cloudRevision: nextRevision,
           error: null,
           quotaUrl: null,
-          skippedPhotosCount: result.skippedOversizedPhotos,
+          skippedPhotosCount: 0,
         });
         return { ok: true };
       } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : 'Gagal menyinkronkan ke Cloud Firestore.';
-        let readable = rawMsg;
-        try {
-          const parsed = JSON.parse(rawMsg) as { error?: string };
-          if (parsed && parsed.error) readable = parsed.error;
-        } catch {
-          // Keep raw string
-        }
-        const quota = isFirestoreQuotaError(readable);
+        const rawMsg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyinkronkan ke Single Source of Truth (Google Drive Live / Server SSOT).';
+        nextCloudRetryAtRef.current = Date.now() + cloudRetryBackoffMsRef.current;
+        cloudRetryBackoffMsRef.current = Math.min(120_000, cloudRetryBackoffMsRef.current * 2);
         setFirestoreSyncStatus((prev) => ({
           ...prev,
-          status: quota || /offline|unavailable|network/i.test(readable) ? (quota ? 'error' : 'offline') : 'error',
-          error: quota
-            ? 'Kuota harian gratis Cloud Firestore penuh. Upgrade paket Blaze di Firebase Console.'
-            : readable,
-          quotaUrl: quota ? FIRESTORE_QUOTA_UPGRADE_URL : null,
+          status: /offline|unavailable|network/i.test(rawMsg) ? 'offline' : 'error',
+          error: rawMsg,
+          quotaUrl: null,
         }));
-        return { ok: false, error: readable };
+        return { ok: false, error: rawMsg };
       } finally {
         cloudSyncInFlightRef.current = false;
+        if (pendingCloudResyncRef.current && firestoreDirtyRef.current) {
+          pendingCloudResyncRef.current = false;
+          setTimeout(() => {
+            if (firestoreDirtyRef.current && !autoRestoreRunningRef.current) {
+              void syncNowToFirestore(false);
+            }
+          }, 750);
+        }
       }
     },
-    [fetchOwnerPinRecordsIfChanged]
+    [buildApiUrl, fetchOwnerPinRecordsIfChanged]
   );
+
+  useEffect(() => {
+    syncNowToFirestoreRef.current = syncNowToFirestore;
+  }, [syncNowToFirestore]);
 
   const restoreDatabaseBackup = useCallback<ReShoesContextValue['restoreDatabaseBackup']>(
     async (payload) => {
+      const plan = splitBackupPayloadIntoHttpChunks(payload);
       const res = await apiRequest<{
         token?: string;
         member?: WorkshopMember;
         isOwnerSession?: boolean;
         ownerMemberId?: string | null;
         needsCloudRestore?: boolean;
+        cloudRestoreMode?: CloudRestoreMode;
       }>('/api/backup/restore', {
         method: 'POST',
-        body: payload,
+        body: plan.basePayload,
         timeoutMs: 120_000,
-        forceApplySnapshot: true,
+        forceApplySnapshot: plan.appendSlices.length === 0,
       });
       if (!res.ok) {
         showToast(res.error || 'Gagal memulihkan backup database.', 'error');
         return { ok: false, error: res.error };
       }
-      setNeedsCloudRestore(false);
-      cachedPinRecordsRef.current = null;
       if (res.data?.token) {
         authTokenRef.current = res.data.token;
         setAuthToken(res.data.token);
       }
+      for (let i = 0; i < plan.appendSlices.length; i++) {
+        const isLastSlice = i === plan.appendSlices.length - 1;
+        const sliceRes = await apiRequest<{
+          ok?: boolean;
+          needsCloudRestore?: boolean;
+          cloudRestoreMode?: CloudRestoreMode;
+        }>('/api/backup/restore-append', {
+          method: 'POST',
+          body: plan.appendSlices[i],
+          timeoutMs: 120_000,
+          forceApplySnapshot: isLastSlice,
+        });
+        if (!sliceRes.ok) {
+          showToast(
+            sliceRes.error || `Gagal memulihkan bagian backup ke-${i + 2}/${plan.appendSlices.length + 1}.`,
+            'error'
+          );
+          return { ok: false, error: sliceRes.error };
+        }
+      }
+      updateCloudRestoreState(
+        Boolean(res.data?.needsCloudRestore),
+        res.data?.cloudRestoreMode ?? 'NONE'
+      );
+      setCloudPreview(null);
+      cachedPinRecordsRef.current = null;
       if (res.data?.member) {
         const restoredMember = res.data.member;
         setState((prev) => ({ ...prev, activeMemberId: restoredMember.id }));
@@ -3586,172 +4914,498 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (res.data?.ownerMemberId !== undefined) {
         setOwnerMemberId(res.data.ownerMemberId);
       }
-      if (!autoRestoreRunningRef.current && firebaseAuth.currentUser?.emailVerified && (stateRef.current.settings.autoSyncFirestore ?? true)) {
-        setTimeout(() => void syncNowToFirestore(true), 300);
+      if (
+        !autoRestoreRunningRef.current &&
+        !suppressNextFirestorePushAfterCloudPullRef.current &&
+        (stateRef.current.settings.autoSyncFirestore ?? true)
+      ) {
+        setTimeout(() => void syncNowToFirestore(false), 300);
       }
+      suppressNextFirestorePushAfterCloudPullRef.current = false;
       showToast('Database berhasil dipulihkan dari file backup.', 'success');
       return { ok: true };
     },
-    [apiRequest, showToast, syncNowToFirestore]
+    [apiRequest, showToast, syncNowToFirestore, updateCloudRestoreState]
   );
 
   const restoreFromFirestoreCloud = useCallback(async (): Promise<ActionResult> => {
-    const fbUser = firebaseAuth.currentUser;
     const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
-    if (!fbUser || !fbUser.emailVerified || currentMember?.role !== 'OWNER') {
-      const msg = 'Pemulihan dari Cloud Firestore memerlukan akun Owner (shoesre7@gmail.com) yang terhubung Gmail.';
+    if (!currentMember) {
+      const msg = 'Sesi anggota workshop aktif diperlukan untuk memulihkan database dari Single Source of Truth.';
       showToast(msg, 'error');
       return { ok: false, error: msg };
     }
     autoRestoreRunningRef.current = true;
-    setFirestoreSyncStatus((prev) => ({ ...prev, status: 'syncing', error: null }));
+    setFirestoreSyncStatus((prev) => ({ ...prev, status: 'syncing', error: null, quotaUrl: null }));
     try {
-      const payload = await loadBackupPayloadFromFirestore();
-      const res = await restoreDatabaseBackup(payload);
+      let payload: SsotBackupPayloadShape | null = null;
+
+      // 1. Check Google Drive Live Database
+      try {
+        const driveRes = await fetchLiveDatabaseFromGoogleDrive({ interactive: true });
+        if (driveRes.summary.found && driveRes.payload && typeof driveRes.payload === 'object') {
+          payload = driveRes.payload as SsotBackupPayloadShape;
+        }
+      } catch {
+        // Fallback to Cloud Sharded Store / IndexedDB Vault / Server SSOT Mirror
+      }
+
+      // 2. Check Zero-Popup Cloud Sharded Store
+      if (!payload && firebaseAuth.currentUser?.emailVerified) {
+        try {
+          const cloudPayload = await loadBackupPayloadFromFirestore();
+          if (cloudPayload && Array.isArray(cloudPayload.snapshot?.orders) && cloudPayload.snapshot.orders.length > 0) {
+            payload = cloudPayload as unknown as SsotBackupPayloadShape;
+          }
+        } catch {
+          // Fallback to IndexedDB Vault / Server SSOT Mirror
+        }
+      }
+
+      // 3. Check Browser IndexedDB Durable Vault
+      if (!payload) {
+        const vault = await loadStateFromIndexedDbVault();
+        if (vault && vault.ordersCount > 0) {
+          payload = vault as unknown as SsotBackupPayloadShape;
+        }
+      }
+
+      // 4. Check Remote Edge / Server SSOT Mirror
+      if (!payload) {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authTokenRef.current) {
+          headers.Authorization = `Bearer ${authTokenRef.current}`;
+        }
+        const remoteRes = await fetch(buildApiUrl('/api/ssot/pull-remote'), {
+          method: 'POST',
+          headers,
+        });
+        if (remoteRes.ok) {
+          const remoteJson = (await remoteRes.json()) as { payload?: SsotBackupPayloadShape };
+          if (remoteJson.payload) {
+            payload = remoteJson.payload;
+          }
+        }
+      }
+
+      if (!payload) {
+        const notFoundMsg = 'Belum ada cadangan data yang ditemukan di Google Drive, Cloud SSOT, maupun Vault lokal.';
+        setFirestoreSyncStatus((prev) => ({ ...prev, status: 'error', error: notFoundMsg }));
+        showToast(notFoundMsg, 'warning');
+        return { ok: false, error: notFoundMsg };
+      }
+
+      const res = await restoreDatabaseBackup(payload as Parameters<ReShoesContextValue['restoreDatabaseBackup']>[0]);
       if (!res.ok) {
-        setFirestoreSyncStatus((prev) => ({ ...prev, status: 'error', error: res.error || 'Gagal memulihkan backup.' }));
+        setFirestoreSyncStatus((prev) => ({ ...prev, status: 'error', error: res.error || 'Gagal memulihkan backup SSOT.' }));
         return res;
       }
+      const snap = payload.snapshot || {};
+      const ordersCount = Array.isArray(snap.orders) ? snap.orders.length : stateRef.current.orders.length;
+      const shoesCount = Array.isArray(snap.shoes) ? snap.shoes.length : stateRef.current.shoes.length;
       setFirestoreSyncStatus((prev) => ({
         ...prev,
         status: 'synced',
         lastSyncedAt: Date.now(),
-        cloudOrdersCount: payload.snapshot.orders?.length ?? prev.cloudOrdersCount,
-        cloudShoesCount: payload.snapshot.shoes?.length ?? prev.cloudShoesCount,
+        cloudOrdersCount: ordersCount,
+        cloudShoesCount: shoesCount,
+        cloudRevision: Number(payload?.cloudRevision || payload?.stateVersion || prev.cloudRevision || 1),
         error: null,
         quotaUrl: null,
       }));
       return { ok: true };
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : 'Gagal memuat data dari Cloud Firestore.';
-      const quota = isFirestoreQuotaError(rawMsg);
+      const rawMsg = err instanceof Error ? err.message : 'Gagal memuat data dari Live Database Google Drive / SSOT.';
       setFirestoreSyncStatus((prev) => ({
         ...prev,
         status: 'error',
         error: rawMsg,
-        quotaUrl: quota ? FIRESTORE_QUOTA_UPGRADE_URL : null,
+        quotaUrl: null,
       }));
       showToast(rawMsg, 'error');
       return { ok: false, error: rawMsg };
     } finally {
       autoRestoreRunningRef.current = false;
     }
-  }, [restoreDatabaseBackup, showToast]);
+  }, [buildApiUrl, restoreDatabaseBackup, showToast]);
 
-  // Verify Cloud Firestore connectivity once at startup
+  // Verify Single Source of Truth (SSOT) live storage status at startup
   useEffect(() => {
-    void testFirestoreConnection().catch(() => {
-      setFirestoreSyncStatus((prev) => ({
-        ...prev,
-        status: 'offline',
-        error: 'Cloud Firestore tidak terjangkau saat ini (offline).',
-      }));
-    });
-  }, []);
+    void refreshFirestoreSummary();
+  }, [refreshFirestoreSummary]);
 
-  // Automatic fresh-boot cloud restore or first-time cloud baseline push
-  useEffect(() => {
-    if (!activeMember || !needsCloudRestore || connectedGmail.checking || autoRestoreRunningRef.current) {
-      return;
-    }
-    const fbUser = firebaseAuth.currentUser;
-    if (!fbUser || !fbUser.emailVerified) {
-      if (cloudWarnedMemberRef.current !== activeMember.id) {
-        cloudWarnedMemberRef.current = activeMember.id;
-        setFirestoreSyncStatus((prev) => ({ ...prev, status: 'auth_required' }));
-        showToast(
-          'Server baru dimulai ulang. Masuk dengan Gmail Owner (shoesre7@gmail.com) agar data Cloud Firestore dipulihkan otomatis.',
-          'warning'
-        );
+  const runBootCloudRecovery = useCallback(
+    async (member: WorkshopMember, needsRestore: boolean, _mode: CloudRestoreMode): Promise<void> => {
+      if (!needsRestore) return;
+      if (bootRecoveryPromiseRef.current) {
+        return bootRecoveryPromiseRef.current;
       }
-      return;
-    }
-    const attemptKey = `${activeMember.id}:${fbUser.uid}`;
-    if (cloudRestoreAttemptedKeyRef.current === attemptKey) {
-      return;
-    }
-    cloudRestoreAttemptedKeyRef.current = attemptKey;
+      const fbUid = firebaseAuth.currentUser?.uid ?? 'no_fb';
+      const attemptKey = `${member.id}:${fbUid}:ssot_boot`;
+      if (cloudRestoreAttemptedKeyRef.current === attemptKey) {
+        return;
+      }
+      const task = (async () => {
+        autoRestoreRunningRef.current = true;
+        setCloudRestoringBoot(true);
+        try {
+          const candidates: Array<{ ordersCount: number; cloudRevision: number; payload: SsotBackupPayloadShape }> = [];
+          let anyTierHadDummySimulation = false;
 
-    let cancelled = false;
-    (async () => {
-      autoRestoreRunningRef.current = true;
-      try {
-        const meta = await fetchWorkshopCloudMeta();
-        if (cancelled) return;
-        const hasCloudData = meta.exists && (meta.ordersCount > 0 || meta.customersCount > 0 || meta.cloudRevision > 0);
-        if (hasCloudData) {
-          if (activeMember.role === 'OWNER') {
-            setFirestoreSyncStatus((prev) => ({ ...prev, status: 'syncing', error: null }));
-            const payload = await loadBackupPayloadFromFirestore();
-            if (cancelled) return;
-            const restored = await restoreDatabaseBackup(payload);
-            if (restored.ok) {
-              setNeedsCloudRestore(false);
-              setFirestoreSyncStatus({
-                status: 'synced',
-                lastSyncedAt: Date.now(),
-                cloudOrdersCount: meta.ordersCount,
-                cloudShoesCount: meta.shoesCount,
-                cloudRevision: meta.cloudRevision,
-                error: null,
-                quotaUrl: null,
-              });
-              showToast(
-                `Server baru aktif ulang — data workshop (${meta.ordersCount} order) otomatis dipulihkan dari Cloud Firestore.`,
-                'success'
-              );
+          const pushScrubbedCandidate = (
+            rawPayload: SsotBackupPayloadShape | null | undefined,
+            fallbackRevision: number
+          ) => {
+            if (!rawPayload || !rawPayload.snapshot || typeof rawPayload.snapshot !== 'object') return;
+            const { scrubbed, hadDummyRecords } = scrubDummySimulationFromSnapshot(
+              rawPayload.snapshot as Record<string, unknown>
+            );
+            if (hadDummyRecords) {
+              anyTierHadDummySimulation = true;
             }
-          } else if (cloudWarnedMemberRef.current !== activeMember.id) {
-            cloudWarnedMemberRef.current = activeMember.id;
-            showToast(
-              `Server baru dimulai ulang. Minta Owner (${meta.ownerEmail}) masuk sebentar untuk memulihkan ${meta.ordersCount} order dari Cloud Firestore.`,
-              'warning'
+            const cleanOrders = Array.isArray((scrubbed as { orders?: unknown[] }).orders)
+              ? ((scrubbed as { orders?: unknown[] }).orders as unknown[]).length
+              : 0;
+            const hasDurableStaff = hasDurableMembersOrData(scrubbed as Partial<PersistedState>);
+            if (cleanOrders > 0 || hasDurableStaff) {
+              candidates.push({
+                ordersCount: cleanOrders,
+                cloudRevision: Math.max(
+                  Number(rawPayload.cloudRevision || rawPayload.stateVersion || fallbackRevision || 1),
+                  1
+                ),
+                payload: {
+                  ...rawPayload,
+                  snapshot: scrubbed,
+                },
+              });
+            }
+          };
+
+          // Tier 1: In-Memory Populated Browser State (when server rotated while browser tab stayed open)
+          if (
+            (stateRef.current.orders.length > 0 || hasDurableMembersOrData(stateRef.current)) &&
+            !explicitOperationalClearRef.current
+          ) {
+            pushScrubbedCandidate(
+              {
+                backupFormat: 'RESHOES_FULL_DB_V2',
+                version: 1,
+                exportedAt: Date.now(),
+                workshopName: stateRef.current.settings.shopName || 'ReShoes Banjarbaru',
+                stateVersion: lastAppliedStateVersionRef.current || 1,
+                cloudRevision: Math.max(lastKnownCloudRevisionRef.current, 1),
+                snapshot: { ...(stateRef.current as unknown as Record<string, unknown>) },
+                pinRecords: cachedPinRecordsRef.current?.records ?? [],
+              },
+              Math.max(lastKnownCloudRevisionRef.current, lastAppliedStateVersionRef.current, 1)
             );
           }
-          return;
-        }
 
-        if (activeMember.role === 'OWNER') {
-          if (!meta.exists) {
-            await syncNowToFirestore(true);
+          // Tier 2: Browser IndexedDB Durable Vault (instant 1ms recovery across page reloads & hourly container resets)
+          const vault = await loadStateFromIndexedDbVault();
+          if (vault && (vault.ordersCount > 0 || hasDurableMembersOrData(vault.snapshot))) {
+            pushScrubbedCandidate(
+              vault as unknown as SsotBackupPayloadShape,
+              Math.max(vault.cloudRevision, vault.stateVersion, 1)
+            );
           }
-          if (authTokenRef.current) {
-            await fetch(buildApiUrl('/api/backup/cloud-checked'), {
+
+          // Tier 3: Zero-Popup Multi-Device Cloud Sharded Store
+          if (firebaseAuth.currentUser?.emailVerified) {
+            try {
+              const meta = await fetchWorkshopCloudMeta();
+              if (meta.exists) {
+                const cloudPayload = await loadBackupPayloadFromFirestore();
+                pushScrubbedCandidate(
+                  cloudPayload as unknown as SsotBackupPayloadShape,
+                  Math.max(meta.cloudRevision, 1)
+                );
+              }
+            } catch {
+              // Non-fatal; continue checking other tiers
+            }
+          }
+
+          // Tier 4: Google Drive Live Database (reshoes-ssot-live-database.json)
+          if (hasActiveGoogleWorkspaceToken()) {
+            try {
+              const driveRes = await fetchLiveDatabaseFromGoogleDrive({ interactive: false });
+              if (driveRes.summary.found && driveRes.payload && typeof driveRes.payload === 'object') {
+                pushScrubbedCandidate(
+                  driveRes.payload as SsotBackupPayloadShape,
+                  Math.max(driveRes.summary.cloudRevision, driveRes.summary.stateVersion, 1)
+                );
+              }
+            } catch {
+              // Non-fatal
+            }
+          }
+
+          // Tier 5: Remote Edge / Server SSOT Mirror
+          try {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (authTokenRef.current) {
+              headers.Authorization = `Bearer ${authTokenRef.current}`;
+            }
+            const remoteRes = await fetch(buildApiUrl('/api/ssot/pull-remote'), {
               method: 'POST',
-              headers: { Authorization: `Bearer ${authTokenRef.current}` },
-            }).catch(() => undefined);
+              headers,
+            });
+            if (remoteRes.ok) {
+              const remoteJson = (await remoteRes.json()) as { payload?: SsotBackupPayloadShape };
+              if (remoteJson.payload) {
+                pushScrubbedCandidate(
+                  remoteJson.payload,
+                  Number(remoteJson.payload.cloudRevision || remoteJson.payload.stateVersion || 1)
+                );
+              }
+            }
+          } catch {
+            // Non-fatal
           }
-          if (!cancelled) {
-            setNeedsCloudRestore(false);
-          }
-        }
-      } catch (err) {
-        if (!cancelled) {
-          const msg = err instanceof Error ? err.message : 'Gagal memeriksa Cloud Firestore saat boot.';
-          setFirestoreSyncStatus((prev) => ({
-            ...prev,
-            status: 'error',
-            error: msg,
-            quotaUrl: isFirestoreQuotaError(msg) ? FIRESTORE_QUOTA_UPGRADE_URL : null,
-          }));
-        }
-      } finally {
-        autoRestoreRunningRef.current = false;
-      }
-    })();
 
+          // Sort candidates: prefer highest ordersCount first, then highest cloudRevision
+          candidates.sort((a, b) => {
+            if (b.ordersCount !== a.ordersCount) return b.ordersCount - a.ordersCount;
+            return b.cloudRevision - a.cloudRevision;
+          });
+
+          const best = candidates[0];
+          if (
+            best &&
+            (best.ordersCount > 0 || hasDurableMembersOrData(best.payload.snapshot as Partial<PersistedState>))
+          ) {
+            suppressNextFirestorePushAfterCloudPullRef.current = !anyTierHadDummySimulation;
+            const restored = await restoreDatabaseBackup(
+              best.payload as Parameters<ReShoesContextValue['restoreDatabaseBackup']>[0]
+            );
+            if (restored.ok) {
+              cloudRestoreAttemptedKeyRef.current = attemptKey;
+              updateCloudRestoreState(false, 'NONE');
+              setCloudPreview(null);
+            }
+          } else if (anyTierHadDummySimulation) {
+            // All stored orders in cloud/vault were dummy simulation records and have been scrubbed!
+            // Overwrite cloud & local vault with the clean 0-order state so dummy data never returns.
+            cloudRestoreAttemptedKeyRef.current = attemptKey;
+            updateCloudRestoreState(false, 'NONE');
+            setCloudPreview(null);
+            explicitOperationalClearRef.current = true;
+            setTimeout(() => {
+              void syncNowToFirestore(false);
+            }, 200);
+          } else if (firebaseAuth.currentUser?.emailVerified) {
+            // Only mark attempted if Gmail auth was already verified and genuinely had 0 orders
+            cloudRestoreAttemptedKeyRef.current = attemptKey;
+            updateCloudRestoreState(false, 'NONE');
+          }
+        } catch {
+          // Non-fatal boot check
+        } finally {
+          autoRestoreRunningRef.current = false;
+          setCloudRestoringBoot(false);
+          bootRecoveryPromiseRef.current = null;
+        }
+      })();
+      bootRecoveryPromiseRef.current = task;
+      return task;
+    },
+    [buildApiUrl, restoreDatabaseBackup, syncNowToFirestore, updateCloudRestoreState]
+  );
+
+  useEffect(() => {
+    runBootCloudRecoveryRef.current = runBootCloudRecovery;
+  }, [runBootCloudRecovery]);
+
+  const resumeGmailSessionSilently = useCallback(
+    async (options?: { showBootBanner?: boolean }): Promise<boolean> => {
+      if (resumeInFlightRef.current) {
+        return resumeInFlightRef.current;
+      }
+      if (!getStaySignedInFlag()) {
+        return false;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return false;
+      }
+      if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
+        return false;
+      }
+
+      const promise = (async () => {
+        if (options?.showBootBanner) {
+          setIsResumingSession(true);
+        }
+        try {
+          let proof = await getCurrentGmailLoginProof(false);
+          if (!proof) {
+            return false;
+          }
+          setConnectedGmail({
+            connected: true,
+            email: proof.email,
+            displayName: proof.displayName,
+            photoUrl: proof.photoUrl,
+            source: proof.source,
+            checking: false,
+          });
+          const clientDirectory = await collectClientAuthDirectory();
+          const sendResumeLogin = async (currentProof: typeof proof) => {
+            const headers: Record<string, string> = {
+              'Content-Type': 'application/json',
+            };
+            if (currentProof!.source === 'ANDROID_ACCOUNT') {
+              headers['X-Reshoes-Native-Apk'] = 'com.reshoes.technician';
+            }
+            return fetch(buildApiUrl('/api/auth/login-google'), {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                idToken: currentProof!.idToken,
+                androidDeviceAccount: currentProof!.androidDeviceAccount,
+                ...clientDirectory,
+              }),
+            });
+          };
+
+          let res = await sendResumeLogin(proof);
+          if (res.status === 401 && proof.source === 'FIREBASE_GOOGLE') {
+            const refreshedProof = await getCurrentGmailLoginProof(true);
+            if (refreshedProof && refreshedProof.idToken) {
+              proof = refreshedProof;
+              res = await sendResumeLogin(proof);
+            }
+          }
+
+          const json = (await res.json()) as {
+            token?: string;
+            member?: WorkshopMember;
+            isOwnerSession?: boolean;
+            ownerMemberId?: string | null;
+            needsCloudRestore?: boolean;
+            cloudRestoreMode?: CloudRestoreMode;
+            snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+          };
+          if (!res.ok || !json.token || !json.member) {
+            return false;
+          }
+          authTokenRef.current = json.token;
+          setAuthToken(json.token);
+          const ownerFlag = Boolean(json.isOwnerSession || json.member.role === 'OWNER');
+          setIsOwnerSession(ownerFlag);
+          setOwnerMemberId(ownerFlag ? (json.ownerMemberId ?? json.member.id) : null);
+          const serverOrdersLen = Array.isArray(json.snapshot?.orders) ? json.snapshot!.orders!.length : 0;
+          const localHasMoreOrders = stateRef.current.orders.length > 0 && serverOrdersLen === 0;
+          const needsRestore = Boolean(json.needsCloudRestore || localHasMoreOrders);
+          const nextMode: CloudRestoreMode = json.cloudRestoreMode ?? (needsRestore ? 'FULL_REQUIRED' : 'NONE');
+          if (typeof json.needsCloudRestore === 'boolean' || localHasMoreOrders) {
+            updateCloudRestoreState(needsRestore, nextMode);
+          }
+          setStaySignedInFlag(true);
+          silentResumeAttemptedForEmailRef.current = proof.email.trim().toLowerCase();
+          if (json.snapshot) {
+            applyServerSnapshot(json.snapshot, { force: true });
+          }
+          setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
+          setConnectionStatus('online');
+          if (needsRestore) {
+            await runBootCloudRecovery(json.member, needsRestore, nextMode);
+          }
+          return true;
+        } catch {
+          return false;
+        } finally {
+          if (options?.showBootBanner) {
+            setIsResumingSession(false);
+          }
+          resumeInFlightRef.current = null;
+        }
+      })();
+
+      resumeInFlightRef.current = promise;
+      return promise;
+    },
+    [applyServerSnapshot, buildApiUrl, collectClientAuthDirectory, isStandaloneApp, runBootCloudRecovery, updateCloudRestoreState]
+  );
+
+  useEffect(() => {
+    resumeGmailSessionRef.current = resumeGmailSessionSilently;
+  }, [resumeGmailSessionSilently]);
+
+  // Automatic silent Gmail session resume on reload / Cloud Run cold container boot
+  useEffect(() => {
+    if (connectedGmail.checking) return;
+    if (!getStaySignedInFlag() || !connectedGmail.connected || !connectedGmail.email) {
+      setIsResumingSession(false);
+      return;
+    }
+    if (activeMember?.id || authToken) {
+      setIsResumingSession(false);
+      return;
+    }
+    const emailKey = connectedGmail.email.trim().toLowerCase();
+    if (silentResumeAttemptedForEmailRef.current === emailKey) {
+      setIsResumingSession(false);
+      return;
+    }
+    silentResumeAttemptedForEmailRef.current = emailKey;
+    void resumeGmailSessionSilently({ showBootBanner: true });
+  }, [
+    activeMember?.id,
+    authToken,
+    connectedGmail.checking,
+    connectedGmail.connected,
+    connectedGmail.email,
+    resumeGmailSessionSilently,
+  ]);
+
+  // AuthScreen SSOT preview enrichment when server rotated
+  useEffect(() => {
+    if (activeMember?.id || !needsCloudRestore) {
+      setCloudPreview(null);
+      return;
+    }
+    let cancelled = false;
+    void fetch(buildApiUrl('/api/ssot/status'))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: { status?: { ordersCount: number; shoesCount: number; cloudRevision: number; lastSyncedAt: number | null; workshopName: string } } | null) => {
+        if (!cancelled && json?.status && json.status.ordersCount > 0) {
+          setCloudPreview({
+            role: 'OWNER',
+            shopName: json.status.workshopName || 'ReShoes Banjarbaru',
+            ordersCount: json.status.ordersCount,
+            shoesCount: json.status.shoesCount,
+            cloudRevision: json.status.cloudRevision || 1,
+            updatedAtMillis: json.status.lastSyncedAt,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCloudPreview(null);
+        }
+      });
     return () => {
       cancelled = true;
     };
+  }, [activeMember?.id, buildApiUrl, needsCloudRestore]);
+
+  // Trigger role-aware Firestore cloud recovery using primitive dependencies (never canceled by snapshot updates)
+  useEffect(() => {
+    if (!activeMember || !needsCloudRestore || connectedGmail.checking) {
+      return;
+    }
+    void runBootCloudRecovery(activeMember, needsCloudRestore, cloudRestoreMode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    activeMember,
-    buildApiUrl,
+    activeMember?.id,
+    activeMember?.role,
+    needsCloudRestore,
+    cloudRestoreMode,
     connectedGmail.checking,
     connectedGmail.connected,
-    needsCloudRestore,
-    restoreDatabaseBackup,
-    showToast,
-    syncNowToFirestore,
+    runBootCloudRecovery,
   ]);
 
   // Fast O(1) mutation fingerprint over operational & config slices (excludes activeMemberId & appearanceMode)
@@ -3795,6 +5449,33 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       notifications: state.notifications,
       queueOverrides: state.queueOverrides,
       productionAuditLogs: state.productionAuditLogs,
+      cashAccounts: state.cashAccounts,
+      cashTransactions: state.cashTransactions,
+      financialBudgets: state.financialBudgets,
+      budgetRevisions: state.budgetRevisions,
+      techScoreWeights: state.techScoreWeights,
+      capacityConfig: state.capacityConfig,
+      serviceMaterialRecipes: state.serviceMaterialRecipes,
+      materialConsumptionRecords: state.materialConsumptionRecords,
+      sopTemplates: state.sopTemplates,
+      sopExecutionRecords: state.sopExecutionRecords,
+      deliveryJobs: state.deliveryJobs,
+      loyaltyConfig: state.loyaltyConfig,
+      customerMemberships: state.customerMemberships,
+      loyaltyTransactions: state.loyaltyTransactions,
+      customerFeedback: state.customerFeedback,
+      referralRecords: state.referralRecords,
+      anomalyAlerts: state.anomalyAlerts,
+      aiAssessments: state.aiAssessments,
+      marketingResearchJobs: state.marketingResearchJobs,
+      marketingResearchSources: state.marketingResearchSources,
+      marketingReports: state.marketingReports,
+      marketingInsights: state.marketingInsights,
+      marketingRecommendations: state.marketingRecommendations,
+      marketingCampaigns: state.marketingCampaigns,
+      marketingExperiments: state.marketingExperiments,
+      marketingAgentSettings: state.marketingAgentSettings,
+      marketingAgentLogs: state.marketingAgentLogs,
     }),
     [
       state.settings,
@@ -3835,28 +5516,218 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       state.notifications,
       state.queueOverrides,
       state.productionAuditLogs,
+      state.cashAccounts,
+      state.cashTransactions,
+      state.financialBudgets,
+      state.budgetRevisions,
+      state.techScoreWeights,
+      state.capacityConfig,
+      state.serviceMaterialRecipes,
+      state.materialConsumptionRecords,
+      state.sopTemplates,
+      state.sopExecutionRecords,
+      state.deliveryJobs,
+      state.loyaltyConfig,
+      state.customerMemberships,
+      state.loyaltyTransactions,
+      state.customerFeedback,
+      state.referralRecords,
+      state.anomalyAlerts,
+      state.aiAssessments,
+      state.marketingResearchJobs,
+      state.marketingResearchSources,
+      state.marketingReports,
+      state.marketingInsights,
+      state.marketingRecommendations,
+      state.marketingCampaigns,
+      state.marketingExperiments,
+      state.marketingAgentSettings,
+      state.marketingAgentLogs,
     ]
   );
 
-  // Debounced incremental auto-sync to Cloud Firestore (skips when autoSyncFirestore === false or offline or pending restore)
-  useEffect(() => {
-    if (!activeMember || needsCloudRestore || autoRestoreRunningRef.current) return;
-    if ((state.settings.autoSyncFirestore ?? true) === false) return;
-    if (!firebaseAuth.currentUser?.emailVerified) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const flushBackendPersistenceNow = useCallback(
+    (reason: string, keepalive = false) => {
+      const token = authTokenRef.current;
+      const curVer = lastAppliedStateVersionRef.current;
+      if (!token || curVer <= lastFlushedServerVersionRef.current) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      lastFlushedServerVersionRef.current = curVer;
+      void fetch(buildApiUrl('/api/persistence/flush'), {
+        method: 'POST',
+        keepalive,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ reason }),
+      }).catch(() => undefined);
+    },
+    [buildApiUrl]
+  );
 
-    const timer = setTimeout(() => {
-      void syncNowToFirestore(false);
-    }, 2500);
-    return () => clearTimeout(timer);
+  // Debounced incremental auto-sync to Single Source of Truth (IndexedDB Durable Vault + Multi-Device Cloud Store + Google Drive Live + Server SQLite WAL + Cloudflare Edge)
+  useEffect(() => {
+    if (initialFirestoreSyncMountRef.current) {
+      initialFirestoreSyncMountRef.current = false;
+      return;
+    }
+
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let idleCallbackId: number | null = null;
+
+    // Tier 1: Save immediately (300ms debounce) to Browser IndexedDB Durable Vault on every state mutation
+    if (stateRef.current.orders.length > 0 || explicitOperationalClearRef.current) {
+      timers.push(
+        setTimeout(() => {
+          void saveStateToIndexedDbVault({
+            state: stateRef.current,
+            stateVersion: lastAppliedStateVersionRef.current,
+            storageEpoch: lastAppliedStorageEpochRef.current,
+            cloudRevision: lastKnownCloudRevisionRef.current,
+            allowEmptyOverwrite: explicitOperationalClearRef.current,
+          });
+        }, 300)
+      );
+    }
+
+    if (!activeMember || autoRestoreRunningRef.current) {
+      return () => {
+        timers.forEach((t) => clearTimeout(t));
+      };
+    }
+    if (needsCloudRestore && cloudRestoreMode !== 'PARTIAL_TECH') {
+      return () => {
+        timers.forEach((t) => clearTimeout(t));
+      };
+    }
+    const autoSyncEnabled = (state.settings.autoSyncFirestore ?? true) !== false;
+    if (autoSyncEnabled) {
+      firestoreDirtyRef.current = true;
+      firestoreMutationEpochRef.current += 1;
+    }
+
+    if (autoSyncEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+      timers.push(
+        setTimeout(() => {
+          const runSync = () => {
+            void syncNowToFirestore(false);
+          };
+          if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+            idleCallbackId = (
+              window as unknown as {
+                requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
+              }
+            ).requestIdleCallback(runSync, { timeout: 3000 });
+          } else {
+            runSync();
+          }
+        }, 2500)
+      );
+    }
+    // Idle backend WAL + SSOT mirror flush after 20s of inactivity post-mutation
+    if (authTokenRef.current && lastAppliedStateVersionRef.current > lastFlushedServerVersionRef.current) {
+      timers.push(
+        setTimeout(() => {
+          flushBackendPersistenceNow('idle_autosave', false);
+        }, 20_000)
+      );
+    }
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      if (idleCallbackId !== null && typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
+        (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idleCallbackId);
+      }
+    };
   }, [
     activeMember,
+    cloudRestoreMode,
     connectedGmail.connected,
+    flushBackendPersistenceNow,
     needsCloudRestore,
     operationalMutationTick,
     state.settings.autoSyncFirestore,
     syncNowToFirestore,
   ]);
+
+  // 1-Minute (60-Second) Automatic Live Database Backup to IndexedDB + Multi-Device Cloud Store + Google Drive Live Database + Cloudflare Edge + Backend SQLite WAL
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (stateRef.current.orders.length > 0) {
+        void saveStateToIndexedDbVault({
+          state: stateRef.current,
+          stateVersion: lastAppliedStateVersionRef.current,
+          storageEpoch: lastAppliedStorageEpochRef.current,
+          cloudRevision: lastKnownCloudRevisionRef.current,
+          allowEmptyOverwrite: false,
+        });
+      }
+      if (!stateRef.current.activeMemberId || autoRestoreRunningRef.current) return;
+      if (needsCloudRestoreRef.current && cloudRestoreModeRef.current !== 'PARTIAL_TECH') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if ((stateRef.current.settings.autoSyncFirestore ?? true) === false) return;
+
+      if (!cloudSyncInFlightRef.current) {
+        void syncNowToFirestore(false);
+      }
+
+      if (authTokenRef.current && lastAppliedStateVersionRef.current > lastFlushedServerVersionRef.current) {
+        flushBackendPersistenceNow('auto_1min_live_backup', false);
+      }
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [flushBackendPersistenceNow, syncNowToFirestore]);
+
+  // Flush pending IndexedDB, Cloud Store & backend persistence immediately when tab hides, unloads, or wakes back up
+  useEffect(() => {
+    const flushIfDirty = (reason: string, keepalive: boolean) => {
+      if (stateRef.current.orders.length > 0 || explicitOperationalClearRef.current) {
+        void saveStateToIndexedDbVault({
+          state: stateRef.current,
+          stateVersion: lastAppliedStateVersionRef.current,
+          storageEpoch: lastAppliedStorageEpochRef.current,
+          cloudRevision: lastKnownCloudRevisionRef.current,
+          allowEmptyOverwrite: explicitOperationalClearRef.current,
+        });
+      }
+      if (authTokenRef.current && lastAppliedStateVersionRef.current > lastFlushedServerVersionRef.current) {
+        flushBackendPersistenceNow(reason, keepalive);
+      }
+      if (!firestoreDirtyRef.current) return;
+      if (!stateRef.current.activeMemberId || autoRestoreRunningRef.current) return;
+      if (needsCloudRestoreRef.current && cloudRestoreModeRef.current !== 'PARTIAL_TECH') return;
+      if ((stateRef.current.settings.autoSyncFirestore ?? true) === false) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void syncNowToFirestore(false);
+    };
+    const handlePageHide = () => flushIfDirty('pagehide_idle', true);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushIfDirty('visibility_hidden', true);
+      } else if (document.visibilityState === 'visible') {
+        if (
+          firestoreDirtyRef.current &&
+          stateRef.current.activeMemberId &&
+          !autoRestoreRunningRef.current &&
+          (!needsCloudRestoreRef.current || cloudRestoreModeRef.current === 'PARTIAL_TECH') &&
+          (stateRef.current.settings.autoSyncFirestore ?? true) !== false &&
+          (typeof navigator === 'undefined' || navigator.onLine)
+        ) {
+          void syncNowToFirestore(false);
+        }
+      }
+    };
+    const handleOnlineFlush = () => flushIfDirty('online_resume', false);
+
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('online', handleOnlineFlush);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('online', handleOnlineFlush);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [flushBackendPersistenceNow, syncNowToFirestore]);
 
   const getSupabaseBackupStatus = useCallback<ReShoesContextValue['getSupabaseBackupStatus']>(async () => {
     const res = await apiRequest<SupabaseBackupStatusInfo>('/api/backup/supabase/status', { method: 'GET' });
@@ -3901,7 +5772,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal memulihkan database dari Supabase.', 'error');
         return { ok: false, error: res.error };
       }
-      setNeedsCloudRestore(false);
+      updateCloudRestoreState(false, 'NONE');
       showToast(
         res.data?.summary
           ? `Data dipulihkan dari Supabase (${res.data.summary.ordersCount} order, ${res.data.summary.shoesCount} sepatu).`
@@ -3910,7 +5781,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       return { ok: true };
     },
-    [apiRequest, showToast]
+    [apiRequest, showToast, updateCloudRestoreState]
   );
 
   const loadDemoWorkshopData = useCallback(
@@ -3924,13 +5795,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal memuat simulasi antrean workshop.', 'error');
         return;
       }
-      setNeedsCloudRestore(false);
+      updateCloudRestoreState(false, 'NONE');
       if (firebaseAuth.currentUser?.emailVerified && isOwner && (stateRef.current.settings.autoSyncFirestore ?? true)) {
         setTimeout(() => void syncNowToFirestore(true), 250);
       }
       showToast('Skenario produksi FIFO berhasil dimuat (3 order, 5 WO, antrean aktif).', 'success');
     },
-    [apiRequest, isOwner, showToast, syncNowToFirestore]
+    [apiRequest, isOwner, showToast, syncNowToFirestore, updateCloudRestoreState]
   );
 
   const loadFullMonthSimulationData = useCallback(
@@ -3954,7 +5825,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal memuat simulasi data 1 bulan penuh.', 'error');
         return { ok: false, error: res.error };
       }
-      setNeedsCloudRestore(false);
+      updateCloudRestoreState(false, 'NONE');
       if (firebaseAuth.currentUser?.emailVerified && isOwner && (stateRef.current.settings.autoSyncFirestore ?? true)) {
         setTimeout(() => void syncNowToFirestore(true), 250);
       }
@@ -3967,22 +5838,31 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       return { ok: true };
     },
-    [apiRequest, isOwner, showToast, syncNowToFirestore]
+    [apiRequest, isOwner, showToast, syncNowToFirestore, updateCloudRestoreState]
   );
 
   const clearAllOperationalData = useCallback(async () => {
-    const res = await apiRequest('/api/demo/clear', { method: 'POST' });
+    explicitOperationalClearRef.current = true;
+    const res = await apiRequest('/api/demo/clear', { method: 'POST', allowEmptyWipe: true } as Parameters<typeof apiRequest>[1]);
     if (!res.ok) {
+      explicitOperationalClearRef.current = false;
       showToast(res.error || 'Gagal membersihkan data operasional.', 'error');
       return;
     }
-    setNeedsCloudRestore(false);
+    updateCloudRestoreState(false, 'NONE');
     setAiNarrativeState({ status: 'idle' });
-    if (firebaseAuth.currentUser?.emailVerified && isOwner && (stateRef.current.settings.autoSyncFirestore ?? true)) {
+    await saveStateToIndexedDbVault({
+      state: { ...stateRef.current, orders: [], shoes: [], assignments: [] },
+      stateVersion: lastAppliedStateVersionRef.current || 1,
+      storageEpoch: lastAppliedStorageEpochRef.current || 'cleared_epoch',
+      cloudRevision: Math.max(lastKnownCloudRevisionRef.current + 1, 1),
+      allowEmptyOverwrite: true,
+    });
+    if (isOwner && (stateRef.current.settings.autoSyncFirestore ?? true)) {
       setTimeout(() => void syncNowToFirestore(true), 250);
     }
     showToast('Semua data operasional telah dibersihkan (backup pengaman tersimpan otomatis).', 'info');
-  }, [apiRequest, isOwner, showToast, syncNowToFirestore]);
+  }, [apiRequest, isOwner, showToast, syncNowToFirestore, updateCloudRestoreState]);
 
   const value = useMemo<ReShoesContextValue>(
     () => ({
@@ -4009,6 +5889,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       isSyncing,
       firestoreSyncStatus,
       needsCloudRestore,
+      cloudRestoreMode,
+      isResumingSession,
+      cloudRestoringBoot,
+      cloudPreview,
       syncNowToFirestore,
       restoreFromFirestoreCloud,
       refreshFirestoreSummary,
@@ -4110,6 +5994,41 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       lockFinancialSnapshot,
       aiNarrativeState,
       runAiFinancialAnalysis,
+      upsertCashAccount,
+      recordCashTransaction,
+      createFinancialBudget,
+      approveFinancialBudget,
+      reviseFinancialBudget,
+      updateTechScoreWeights,
+      updateCapacityConfig,
+      upsertBomRecipe,
+      deleteBomRecipe,
+      reverseMaterialConsumption,
+      adjustMaterialConsumptionActual,
+      upsertSopTemplate,
+      recordSopExecution,
+      verifySopExecutionQc,
+      createDeliveryJob,
+      updateDeliveryJobStatus,
+      updateLoyaltyConfig,
+      adjustOrRedeemLoyaltyPoints,
+      createCustomerFeedback,
+      moderateCustomerFeedback,
+      createReferralRecord,
+      rewardOrRejectReferral,
+      scanBiAnomalies,
+      updateAnomalyStatus,
+      runOwnerCopilot,
+      runAiShoeAssessment,
+      approveAiShoeAssessment,
+      fetchMarketingOverview,
+      runMarketingResearch,
+      scanMarketingTriggers,
+      verifyMarketingSourceUrl,
+      decideMarketingRecommendation,
+      upsertMarketingCampaign,
+      upsertMarketingExperiment,
+      updateMarketingSettings,
       getDatabasePersistenceInfo,
       createDatabaseBackupCheckpoint,
       exportDatabaseBackup,
@@ -4143,6 +6062,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       isSyncing,
       firestoreSyncStatus,
       needsCloudRestore,
+      cloudRestoreMode,
+      isResumingSession,
+      cloudRestoringBoot,
+      cloudPreview,
       syncNowToFirestore,
       restoreFromFirestoreCloud,
       refreshFirestoreSummary,
@@ -4243,6 +6166,41 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       lockFinancialSnapshot,
       aiNarrativeState,
       runAiFinancialAnalysis,
+      upsertCashAccount,
+      recordCashTransaction,
+      createFinancialBudget,
+      approveFinancialBudget,
+      reviseFinancialBudget,
+      updateTechScoreWeights,
+      updateCapacityConfig,
+      upsertBomRecipe,
+      deleteBomRecipe,
+      reverseMaterialConsumption,
+      adjustMaterialConsumptionActual,
+      upsertSopTemplate,
+      recordSopExecution,
+      verifySopExecutionQc,
+      createDeliveryJob,
+      updateDeliveryJobStatus,
+      updateLoyaltyConfig,
+      adjustOrRedeemLoyaltyPoints,
+      createCustomerFeedback,
+      moderateCustomerFeedback,
+      createReferralRecord,
+      rewardOrRejectReferral,
+      scanBiAnomalies,
+      updateAnomalyStatus,
+      runOwnerCopilot,
+      runAiShoeAssessment,
+      approveAiShoeAssessment,
+      fetchMarketingOverview,
+      runMarketingResearch,
+      scanMarketingTriggers,
+      verifyMarketingSourceUrl,
+      decideMarketingRecommendation,
+      upsertMarketingCampaign,
+      upsertMarketingExperiment,
+      updateMarketingSettings,
       getDatabasePersistenceInfo,
       createDatabaseBackupCheckpoint,
       exportDatabaseBackup,

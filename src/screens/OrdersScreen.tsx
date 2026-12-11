@@ -308,7 +308,17 @@ export const OrdersScreen: React.FC = () => {
   const [editOrderDeliveryFeeRp, setEditOrderDeliveryFeeRp] = useState(0);
   const [editOrderDiscountRp, setEditOrderDiscountRp] = useState(0);
   const [editOrderNotes, setEditOrderNotes] = useState('');
-  const [editOrderShoes, setEditOrderShoes] = useState<Array<ShoeUpdateInput & { shoeCode: string; serviceName: string }>>([]);
+  const [editOrderShoes, setEditOrderShoes] = useState<
+    Array<
+      ShoeUpdateInput & {
+        shoeCode: string;
+        serviceName: string;
+        serviceLines: ShoeServiceLine[];
+        initialServiceSig: string;
+        regenerateStages: boolean;
+      }
+    >
+  >([]);
   const [savingOrderEdit, setSavingOrderEdit] = useState(false);
 
   // Edit Shoe Stages Modal state
@@ -802,27 +812,94 @@ export const OrdersScreen: React.FC = () => {
     setEditOrderDiscountRp(order.discountRp ?? 0);
     setEditOrderNotes(order.notes ?? '');
     setEditOrderShoes(
-      orderShoes.map((s) => ({
-        id: s.id,
-        shoeCode: s.shoeCode,
-        serviceName: s.serviceName,
-        brand: s.brand,
-        model: s.model ?? '',
-        color: s.color ?? '',
-        material: s.material ?? '',
-        initialConditionNotes: s.initialConditionNotes ?? '',
-        posPriceRp: s.posPriceRp,
-        directMaterialCostRp: s.directMaterialCostRp,
-        deadlineMillis: s.deadlineMillis,
-      }))
+      orderShoes.map((s) => {
+        const lines: ShoeServiceLine[] =
+          Array.isArray(s.serviceLines) && s.serviceLines.length > 0
+            ? s.serviceLines.map((l) => ({ ...l }))
+            : [
+                {
+                  serviceCatalogCode: s.serviceCatalogCode || defaultCatalogForServiceCode(s.serviceCode).catalogCode,
+                  catalogDisplayName: s.serviceName || SERVICE_CODE_LABELS[s.serviceCode],
+                  serviceCode: s.serviceCode,
+                  financialCategory: s.financialCategory || 'DEEP_CLEANING',
+                  posPriceRp: s.posPriceRp,
+                  directMaterialCostRp: s.directMaterialCostRp,
+                  inventoryUsageQty: 1,
+                },
+              ];
+        const sig = lines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}`).join('|');
+        return {
+          id: s.id,
+          shoeCode: s.shoeCode,
+          serviceCode: s.serviceCode,
+          serviceName: s.serviceName,
+          serviceCatalogCode: s.serviceCatalogCode,
+          financialCategory: s.financialCategory,
+          serviceLines: lines,
+          initialServiceSig: sig,
+          regenerateStages: true,
+          brand: s.brand,
+          model: s.model ?? '',
+          color: s.color ?? '',
+          material: s.material ?? '',
+          initialConditionNotes: s.initialConditionNotes ?? '',
+          posPriceRp: s.posPriceRp,
+          directMaterialCostRp: s.directMaterialCostRp,
+          deadlineMillis: s.deadlineMillis,
+        };
+      })
     );
   }, [shoesByOrderId]);
+
+  const updateEditShoeServices = useCallback(
+    (shoeIndex: number, nextLines: ShoeServiceLine[]) => {
+      if (nextLines.length === 0) return;
+      const primary = nextLines[0];
+      const nextServiceName =
+        nextLines.length === 1
+          ? primary.catalogDisplayName
+          : `${primary.catalogDisplayName} (+${nextLines.length - 1})`;
+      const nextPosPrice = nextLines.reduce((sum, l) => sum + Math.max(0, Math.round(l.posPriceRp || 0)), 0);
+      const nextDirectMat = nextLines.reduce((sum, l) => sum + Math.max(0, Math.round(l.directMaterialCostRp || 0)), 0);
+      setEditOrderShoes((prev) =>
+        prev.map((row, idx) =>
+          idx !== shoeIndex
+            ? row
+            : {
+                ...row,
+                serviceLines: nextLines,
+                serviceCode: primary.serviceCode,
+                serviceName: nextServiceName,
+                serviceCatalogCode: primary.serviceCatalogCode,
+                financialCategory: primary.financialCategory,
+                posPriceRp: nextPosPrice,
+                directMaterialCostRp: nextDirectMat,
+              }
+        )
+      );
+    },
+    []
+  );
 
   const handleEditOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingOrder || savingOrderEdit) return;
     if (!editOrderCustomerName.trim()) {
       showToast('Nama pelanggan atau mitra wajib diisi.', 'warning');
+      return;
+    }
+    const estimatedTotalBill = Math.max(
+      0,
+      editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
+        editOrderExpressFeeRp +
+        editOrderDeliveryFeeRp -
+        editOrderDiscountRp
+    );
+    if (estimatedTotalBill < (editingOrder.amountPaidRp ?? 0)) {
+      showToast(
+        `Total tagihan baru (${formatRupiah(estimatedTotalBill)}) tidak boleh lebih kecil dari pembayaran tercatat (${formatRupiah(editingOrder.amountPaidRp ?? 0)}).`,
+        'error'
+      );
       return;
     }
     setSavingOrderEdit(true);
@@ -840,17 +917,27 @@ export const OrdersScreen: React.FC = () => {
         expressFeeRp: Math.max(0, editOrderExpressFeeRp),
         deliveryFeeRp: Math.max(0, editOrderDeliveryFeeRp),
         discountRp: Math.max(0, editOrderDiscountRp),
-        shoes: editOrderShoes.map((s) => ({
-          id: s.id,
-          brand: s.brand.trim() || 'Sepatu',
-          model: s.model?.trim() || null,
-          color: s.color?.trim() || null,
-          material: s.material?.trim() || null,
-          initialConditionNotes: s.initialConditionNotes?.trim() || null,
-          posPriceRp: Math.max(0, s.posPriceRp),
-          directMaterialCostRp: Math.max(0, s.directMaterialCostRp),
-          deadlineMillis: parseDeadlineDateInput(editOrderDeadlineDate),
-        })),
+        shoes: editOrderShoes.map((s) => {
+          const currentSig = s.serviceLines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}`).join('|');
+          const servicesChanged = currentSig !== s.initialServiceSig;
+          return {
+            id: s.id,
+            brand: s.brand.trim() || 'Sepatu',
+            model: s.model?.trim() || null,
+            color: s.color?.trim() || null,
+            material: s.material?.trim() || null,
+            initialConditionNotes: s.initialConditionNotes?.trim() || null,
+            serviceCode: s.serviceCode,
+            serviceName: s.serviceName,
+            serviceCatalogCode: s.serviceCatalogCode,
+            financialCategory: s.financialCategory,
+            serviceLines: s.serviceLines,
+            regenerateStages: servicesChanged && s.regenerateStages,
+            posPriceRp: Math.max(0, s.posPriceRp),
+            directMaterialCostRp: Math.max(0, s.directMaterialCostRp),
+            deadlineMillis: parseDeadlineDateInput(editOrderDeadlineDate),
+          };
+        }),
       };
       const res = await updateOrderDetails(editingOrder.id, payload);
       if (res.ok) {
@@ -3242,116 +3329,259 @@ export const OrdersScreen: React.FC = () => {
                 </span>
               </div>
 
-              {editOrderShoes.map((s, idx) => (
-                <div
-                  key={s.id}
-                  className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono-num font-extrabold">
-                      {s.shoeCode} • {s.serviceName}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Merk *</label>
-                      <input
-                        type="text"
-                        required
-                        value={s.brand}
-                        onChange={(e) =>
-                          setEditOrderShoes((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, brand: e.target.value } : row))
-                          )
-                        }
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                      />
+              {editOrderShoes.map((s, idx) => {
+                const editPartnerObj =
+                  editOrderEntityType === 'PARTNER'
+                    ? state.partners.find((p) => p.id === editOrderPartnerId) ?? null
+                    : null;
+                const currentSig = s.serviceLines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}`).join('|');
+                const servicesChanged = currentSig !== s.initialServiceSig;
+                return (
+                  <div
+                    key={s.id}
+                    className="space-y-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono-num font-extrabold">
+                        {s.shoeCode} • {s.serviceName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const def = activeCatalogItems[0] ?? defaultCatalogForServiceCode('DEEP_CLEAN');
+                          const nextLine = makeServiceLineFromCatalog(def, editOrderEntityType, editPartnerObj);
+                          updateEditShoeServices(idx, [...s.serviceLines, nextLine]);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--primary)]/40 bg-[var(--primary-tint)]/30 px-2 py-1 text-[11px] font-bold text-[var(--primary)] hover:opacity-90"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Tambah Layanan
+                      </button>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Model</label>
-                      <input
-                        type="text"
-                        value={s.model ?? ''}
-                        onChange={(e) =>
-                          setEditOrderShoes((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, model: e.target.value } : row))
-                          )
-                        }
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                      />
+
+                    {/* Editable Service Lines inside POS Order */}
+                    <div className="space-y-1.5 rounded-lg border border-[var(--divider-subtle)] bg-[var(--surface-primary)] p-2">
+                      <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                        <span>Layanan POS pada Pasang Ini ({s.serviceLines.length})</span>
+                        {servicesChanged && (
+                          <span className="rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[9px] font-extrabold text-[var(--warning)]">
+                            Layanan Diubah
+                          </span>
+                        )}
+                      </div>
+                      {s.serviceLines.map((line, lineIdx) => (
+                        <div key={`${line.serviceCatalogCode}-${lineIdx}`} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
+                          <div className="sm:col-span-6">
+                            <select
+                              value={line.serviceCatalogCode}
+                              onChange={(e) => {
+                                const cat = state.catalogItems.find((c) => c.catalogCode === e.target.value);
+                                if (!cat) return;
+                                const rebuilt = makeServiceLineFromCatalog(cat, editOrderEntityType, editPartnerObj);
+                                const nextLines = s.serviceLines.map((row, ri) =>
+                                  ri === lineIdx ? { ...rebuilt, id: row.id } : row
+                                );
+                                updateEditShoeServices(idx, nextLines);
+                              }}
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1.5 text-[11px] font-semibold"
+                            >
+                              {activeCatalogItems.map((cat) => (
+                                <option key={cat.catalogCode} value={cat.catalogCode}>
+                                  {cat.displayName} ({SERVICE_CODE_LABELS[cat.workshopServiceCode]}) —{' '}
+                                  {formatRupiah(resolveCatalogPriceForPartner(cat, editOrderEntityType, editPartnerObj))}
+                                </option>
+                              ))}
+                              {!activeCatalogItems.some((cat) => cat.catalogCode === line.serviceCatalogCode) && (
+                                <option value={line.serviceCatalogCode}>
+                                  {line.catalogDisplayName} ({SERVICE_CODE_LABELS[line.serviceCode]})
+                                </option>
+                              )}
+                            </select>
+                          </div>
+                          <div className="sm:col-span-3">
+                            <NumericInput
+                              min={0}
+                              value={line.posPriceRp}
+                              onChange={(val) => {
+                                const nextLines = s.serviceLines.map((row, ri) =>
+                                  ri === lineIdx ? { ...row, posPriceRp: val } : row
+                                );
+                                updateEditShoeServices(idx, nextLines);
+                              }}
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px]"
+                              placeholder="Harga Rp"
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <NumericInput
+                              min={0}
+                              value={line.directMaterialCostRp}
+                              onChange={(val) => {
+                                const nextLines = s.serviceLines.map((row, ri) =>
+                                  ri === lineIdx ? { ...row, directMaterialCostRp: val } : row
+                                );
+                                updateEditShoeServices(idx, nextLines);
+                              }}
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px]"
+                              placeholder="HPP"
+                            />
+                          </div>
+                          <div className="flex justify-end sm:col-span-1">
+                            {s.serviceLines.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextLines = s.serviceLines.filter((_, ri) => ri !== lineIdx);
+                                  updateEditShoeServices(idx, nextLines);
+                                }}
+                                className="rounded-lg p-1 text-[var(--error)] hover:bg-[var(--error-bg)]"
+                                title="Hapus layanan"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+
+                      {servicesChanged && (
+                        <label className="mt-1 flex items-center gap-2 rounded-lg bg-[var(--warning-bg)]/45 px-2 py-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
+                          <input
+                            type="checkbox"
+                            checked={s.regenerateStages}
+                            onChange={(e) =>
+                              setEditOrderShoes((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, regenerateStages: e.target.checked } : row))
+                              )
+                            }
+                            className="h-3.5 w-3.5 rounded"
+                          />
+                          <span>
+                            Perbarui otomatis tahapan antrean yang belum <strong>QC Approved</strong> (tahap yang sudah Approved tetap aman)
+                          </span>
+                        </label>
+                      )}
                     </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Warna</label>
-                      <input
-                        type="text"
-                        value={s.color ?? ''}
-                        onChange={(e) =>
-                          setEditOrderShoes((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, color: e.target.value } : row))
-                          )
-                        }
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Material</label>
-                      <input
-                        type="text"
-                        value={s.material ?? ''}
-                        onChange={(e) =>
-                          setEditOrderShoes((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, material: e.target.value } : row))
-                          )
-                        }
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                      />
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Harga POS (Rp)</label>
-                      <NumericInput
-                        min={0}
-                        value={s.posPriceRp}
-                        onChange={(val) =>
-                          setEditOrderShoes((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, posPriceRp: val } : row))
-                          )
-                        }
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">HPP Bahan (Rp)</label>
-                      <NumericInput
-                        min={0}
-                        value={s.directMaterialCostRp}
-                        onChange={(val) =>
-                          setEditOrderShoes((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, directMaterialCostRp: val } : row))
-                          )
-                        }
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold">Catatan Kondisi Awal</label>
-                      <input
-                        type="text"
-                        value={s.initialConditionNotes ?? ''}
-                        onChange={(e) =>
-                          setEditOrderShoes((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, initialConditionNotes: e.target.value } : row
+
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Merk *</label>
+                        <input
+                          type="text"
+                          required
+                          value={s.brand}
+                          onChange={(e) =>
+                            setEditOrderShoes((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, brand: e.target.value } : row))
                             )
-                          )
-                        }
-                        className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                      />
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Model</label>
+                        <input
+                          type="text"
+                          value={s.model ?? ''}
+                          onChange={(e) =>
+                            setEditOrderShoes((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, model: e.target.value } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Warna</label>
+                        <input
+                          type="text"
+                          value={s.color ?? ''}
+                          onChange={(e) =>
+                            setEditOrderShoes((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, color: e.target.value } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Material</label>
+                        <input
+                          type="text"
+                          value={s.material ?? ''}
+                          onChange={(e) =>
+                            setEditOrderShoes((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, material: e.target.value } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Total Harga POS (Rp)</label>
+                        <NumericInput
+                          min={0}
+                          value={s.posPriceRp}
+                          onChange={(val) =>
+                            setEditOrderShoes((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, posPriceRp: val } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Total HPP Bahan (Rp)</label>
+                        <NumericInput
+                          min={0}
+                          value={s.directMaterialCostRp}
+                          onChange={(val) =>
+                            setEditOrderShoes((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, directMaterialCostRp: val } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Catatan Kondisi Awal</label>
+                        <input
+                          type="text"
+                          value={s.initialConditionNotes ?? ''}
+                          onChange={(e) =>
+                            setEditOrderShoes((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, initialConditionNotes: e.target.value } : row
+                              )
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
+              {(() => {
+                const newBill = Math.max(
+                  0,
+                  editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
+                    editOrderExpressFeeRp +
+                    editOrderDeliveryFeeRp -
+                    editOrderDiscountRp
+                );
+                const alreadyPaid = editingOrder.amountPaidRp ?? 0;
+                if (newBill < alreadyPaid) {
+                  return (
+                    <div className="rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-2 text-[11px] font-bold text-[var(--error)]">
+                      Perhatian: Estimasi tagihan baru ({formatRupiah(newBill)}) lebih kecil daripada dana sudah dibayar ({formatRupiah(alreadyPaid)}).
+                    </div>
+                  );
+                }
+                return null;
+              })()}
             </div>
 
             <div className="flex justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">

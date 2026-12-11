@@ -214,7 +214,22 @@ function formatGoogleSignInError(err: unknown): Error {
   return new Error('Gagal menghubungkan akun Gmail di perangkat.');
 }
 
-export async function getCurrentGmailLoginProof(): Promise<GmailLoginProof | null> {
+function isJwtExpiringSoon(jwt: string, bufferSeconds = 300): boolean {
+  try {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) return true;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(base64);
+    const payload = JSON.parse(json) as { exp?: number };
+    if (!payload.exp || typeof payload.exp !== 'number') return true;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return payload.exp <= nowSec + bufferSeconds;
+  } catch {
+    return true;
+  }
+}
+
+export async function getCurrentGmailLoginProof(forceRefresh = false): Promise<GmailLoginProof | null> {
   if (isAndroidGoogleBridgeAvailable()) {
     const state = readAndroidConnectedAccount();
     if (!state?.connected || !state.email) return null;
@@ -231,9 +246,36 @@ export async function getCurrentGmailLoginProof(): Promise<GmailLoginProof | nul
     };
   }
 
+  try {
+    if (typeof (firebaseAuth as { authStateReady?: () => Promise<void> }).authStateReady === 'function') {
+      await firebaseAuth.authStateReady();
+    }
+  } catch {
+    // Ignore authStateReady errors
+  }
+
   const user = firebaseAuth.currentUser;
   if (!user || !user.email) return null;
-  const idToken = await user.getIdToken(true);
+
+  let idToken: string;
+  try {
+    if (forceRefresh) {
+      idToken = await user.getIdToken(true);
+    } else {
+      idToken = await user.getIdToken(false);
+      if (!idToken || isJwtExpiringSoon(idToken, 300)) {
+        idToken = await user.getIdToken(true);
+      }
+    }
+  } catch {
+    try {
+      idToken = await user.getIdToken(false);
+    } catch {
+      return null;
+    }
+  }
+  if (!idToken) return null;
+
   return {
     email: user.email.trim().toLowerCase(),
     displayName: user.displayName ?? user.email,
@@ -245,7 +287,7 @@ export async function getCurrentGmailLoginProof(): Promise<GmailLoginProof | nul
 
 export async function connectPhoneGmailAccount(forcePrompt = true): Promise<GmailLoginProof> {
   if (!forcePrompt) {
-    const existing = await getCurrentGmailLoginProof();
+    const existing = await getCurrentGmailLoginProof(true);
     if (existing) return existing;
   }
 

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AuditComparisonDiff,
@@ -8,10 +9,19 @@ import type {
 
 function getDataDir(rootDir: string): string {
   const dir = path.join(path.resolve(rootDir), 'audit-engine', 'data');
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.accessSync(dir, fs.constants.W_OK);
+    return dir;
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), 'reshoes_audit_data');
+    if (!fs.existsSync(fallbackDir)) {
+      fs.mkdirSync(fallbackDir, { recursive: true });
+    }
+    return fallbackDir;
   }
-  return dir;
 }
 
 function getHistoryIndexPath(rootDir: string): string {

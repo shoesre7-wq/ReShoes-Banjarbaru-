@@ -1350,6 +1350,7 @@ export type AppScreenId =
   | 'archive'
   | 'audit_profile'
   | 'owner_financial_center'
+  | 'owner_marketing'
   | 'uwsae_audit'
   | 'system_architecture';
 
@@ -1363,6 +1364,13 @@ export interface ShoeUpdateInput {
   posPriceRp: number;
   directMaterialCostRp: number;
   deadlineMillis?: number;
+  // Editable POS service catalog lines on already-created orders
+  serviceCode?: ServiceCode;
+  serviceName?: string;
+  serviceCatalogCode?: string;
+  financialCategory?: FinancialCategory;
+  serviceLines?: ShoeServiceLine[];
+  regenerateStages?: boolean;
 }
 
 export interface OrderUpdateInput {
@@ -1395,6 +1403,426 @@ export interface ShoeStageEditItem {
   requirePhotoBefore: boolean;
   requirePhotoProcess: boolean;
   requirePhotoAfter: boolean;
+}
+
+// =========================================================================
+// OWNER BUSINESS INTELLIGENCE & OPERATIONAL ECOSYSTEM TYPES
+// =========================================================================
+
+export type CashAccountType = 'CASH_DRAWER' | 'BANK_TRANSFER' | 'QRIS_WALLET' | 'RESERVE';
+
+export interface CashAccount {
+  id: string;
+  name: string;
+  accountType: CashAccountType;
+  openingBalanceRp: number;
+  currentBalanceRp: number;
+  active: boolean;
+  notes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CashTransactionDirection = 'INFLOW' | 'OUTFLOW';
+
+export type CashTransactionCategory =
+  | 'ORDER_PAYMENT'
+  | 'ORDER_REFUND'
+  | 'OPEX_PAYMENT'
+  | 'PAYROLL_PAYMENT'
+  | 'MATERIAL_PURCHASE'
+  | 'OWNER_CAPITAL_IN'
+  | 'OWNER_DRAWING'
+  | 'OTHER_INFLOW'
+  | 'OTHER_OUTFLOW';
+
+export interface CashTransaction {
+  id: string;
+  accountId: string;
+  accountName: string;
+  direction: CashTransactionDirection;
+  category: CashTransactionCategory;
+  amountRp: number;
+  transactionDateMillis: number;
+  referenceId?: string | null;
+  notes: string;
+  actorId: string;
+  actorName: string;
+  createdAt: number;
+}
+
+export type BudgetPeriodType = 'MONTHLY' | 'QUARTERLY' | 'YEARLY';
+export type BudgetTargetType = 'EXPENSE' | 'REVENUE' | 'PROFIT';
+export type BudgetStatus = 'DRAFT' | 'APPROVED' | 'LOCKED';
+
+export interface FinancialBudget {
+  id: string;
+  title: string;
+  periodKey: string; // e.g. 2026-12, 2026-Q4, 2026
+  periodType: BudgetPeriodType;
+  targetType: BudgetTargetType;
+  categoryCode: string; // e.g. RENT_UTILITIES, ALL_REVENUE, TOTAL_OPEX, etc.
+  costCenter: string; // e.g. WORKSHOP, MARKETING, ADMIN
+  budgetAmountRp: number;
+  status: BudgetStatus;
+  approvedById?: string | null;
+  approvedByName?: string | null;
+  approvedAt?: number | null;
+  notes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BudgetRevision {
+  id: string;
+  budgetId: string;
+  previousAmountRp: number;
+  newAmountRp: number;
+  reason: string;
+  revisedById: string;
+  revisedByName: string;
+  createdAt: number;
+}
+
+export interface TechScoreWeights {
+  productivityWeight: number; // default 25
+  qualityWeight: number; // default 35
+  onTimeWeight: number; // default 20
+  reworkControlWeight: number; // default 20
+  excludeHoldTime: boolean;
+  excludeExternalDefects: boolean;
+  updatedAt: number;
+}
+
+export interface CapacityConfig {
+  workHoursPerDay: number;
+  workDaysPerWeek: number;
+  utilizationTargetPct: number;
+  maxOvertimePct: number;
+  updatedAt: number;
+}
+
+export type BomConsumptionPolicy = 'ON_STAGE_START' | 'ON_STAGE_COMPLETE' | 'ON_QC_APPROVED';
+
+export interface ServiceMaterialRecipe {
+  id: string;
+  serviceCatalogCode: string;
+  serviceName: string;
+  stageCode?: string | null; // null = applies when first primary stage triggers
+  inventoryItemId: string;
+  inventoryItemName: string;
+  standardQtyPerPair: number;
+  unit: string;
+  consumptionPolicy: BomConsumptionPolicy;
+  active: boolean;
+  updatedAt: number;
+}
+
+export type MaterialConsumptionStatus = 'CONSUMED' | 'REVERSED';
+
+export interface MaterialConsumptionRecord {
+  id: string;
+  recipeId?: string | null;
+  orderId: string;
+  orderNumber: string;
+  shoeId: string;
+  shoeCode: string;
+  assignmentId?: string | null;
+  stageCode?: string | null;
+  inventoryItemId: string;
+  inventoryItemName: string;
+  standardQty: number;
+  actualQty: number;
+  varianceQty: number;
+  unitCostRp: number;
+  totalCostRp: number;
+  isRework: boolean;
+  status: MaterialConsumptionStatus;
+  idempotencyKey: string;
+  adjustmentNotes?: string | null;
+  adjustedAt?: number | null;
+  reversedById?: string | null;
+  reverseReason?: string | null;
+  reversedAt?: number | null;
+  createdAt: number;
+}
+
+export interface SopChecklistItem {
+  id: string;
+  label: string;
+  mandatory: boolean;
+  requiresPhoto: boolean;
+  requiresNote: boolean;
+}
+
+export interface SopTemplate {
+  id: string;
+  serviceCode: ServiceCode;
+  stageCode: string;
+  title: string;
+  version: number;
+  items: SopChecklistItem[];
+  active: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SopExecutionCheckResult {
+  itemId: string;
+  label: string;
+  mandatory: boolean;
+  checked: boolean;
+  note?: string | null;
+  photoAttached?: boolean;
+}
+
+export interface SopExecutionRecord {
+  id: string;
+  templateId: string;
+  templateVersion: number;
+  orderId: string;
+  shoeId: string;
+  shoeCode: string;
+  assignmentId: string;
+  stageCode: string;
+  technicianId: string;
+  technicianName: string;
+  checks: SopExecutionCheckResult[];
+  completed: boolean;
+  completedAt?: number | null;
+  qcVerified: boolean;
+  qcVerifiedById?: string | null;
+  qcVerifiedByName?: string | null;
+  qcVerifiedAt?: number | null;
+  snapshotLocked: boolean;
+  createdAt: number;
+}
+
+export type DeliveryJobStatus =
+  | 'REQUESTED'
+  | 'SCHEDULED'
+  | 'ASSIGNED'
+  | 'PICKUP_IN_PROGRESS'
+  | 'PICKED_UP'
+  | 'IN_TRANSIT_TO_WORKSHOP'
+  | 'AT_WORKSHOP'
+  | 'READY_FOR_DELIVERY'
+  | 'OUT_FOR_DELIVERY'
+  | 'DELIVERED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type DeliveryCourierType = 'INTERNAL_STAFF' | 'THIRD_PARTY_COURIER';
+
+export interface DeliveryStatusHistoryItem {
+  status: DeliveryJobStatus;
+  timestamp: number;
+  actorName: string;
+  notes?: string | null;
+}
+
+export interface DeliveryJob {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  customerId?: string | null;
+  customerName: string;
+  pickupAddress: string;
+  deliveryAddress: string;
+  zoneLabel?: string | null;
+  courierType: DeliveryCourierType;
+  courierName: string;
+  courierPhone?: string | null;
+  trackingCode: string;
+  deliveryFeeRp: number;
+  status: DeliveryJobStatus;
+  statusHistory?: DeliveryStatusHistoryItem[];
+  scheduledAtMillis?: number | null;
+  pickedUpAtMillis?: number | null;
+  deliveredAtMillis?: number | null;
+  proofNotes?: string | null;
+  failureReason?: string | null;
+  updatedByName?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type LoyaltyTierCode = 'REGULAR' | 'SILVER' | 'GOLD' | 'VIP';
+
+export interface LoyaltyConfig {
+  enabled: boolean;
+  pointsPerRp: number; // e.g., 10000 => 1 pt per Rp10.000 paid
+  rpValuePerPoint: number; // e.g., 500 => 1 pt = Rp500 discount
+  minSpendForPointsRp: number;
+  pointExpiryDays: number;
+  silverMinPoints: number;
+  goldMinPoints: number;
+  vipMinPoints: number;
+  excludeDiscountedOrders: boolean;
+  updatedAt: number;
+}
+
+export interface CustomerMembership {
+  customerId: string;
+  customerName: string;
+  tier: LoyaltyTierCode;
+  pointsBalance: number;
+  lifetimePointsEarned: number;
+  lifetimePointsRedeemed: number;
+  lastEarnedAt?: number | null;
+  expiresAt?: number | null;
+  updatedAt: number;
+}
+
+export type LoyaltyTxType = 'EARN_PAID_ORDER' | 'REDEEM' | 'REVERSAL_DEDUCT' | 'EXPIRE' | 'OWNER_ADJUST';
+
+export interface LoyaltyTransaction {
+  id: string;
+  customerId: string;
+  orderId?: string | null;
+  paymentTransactionId?: string | null;
+  txType: LoyaltyTxType;
+  pointsDelta: number;
+  balanceAfter: number;
+  notes: string;
+  idempotencyKey: string;
+  actorName: string;
+  createdAt: number;
+}
+
+export type FeedbackComplaintCategory =
+  | 'NONE'
+  | 'QUALITY'
+  | 'DELAY'
+  | 'COMMUNICATION'
+  | 'DELIVERY'
+  | 'PRICING';
+
+export type FeedbackResolutionStatus = 'NEW' | 'RESPONDED' | 'RESOLVED' | 'ESCALATED' | 'HIDDEN';
+
+export interface CustomerFeedback {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  customerId?: string | null;
+  customerName: string;
+  rating: number; // 1..5
+  reviewText: string;
+  complaintCategory: FeedbackComplaintCategory;
+  status: FeedbackResolutionStatus;
+  adminResponse?: string | null;
+  internalNotes?: string | null;
+  serviceTags?: string[];
+  moderatedByName?: string | null;
+  moderatedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ReferralStatus = 'CREATED' | 'REGISTERED' | 'QUALIFIED' | 'REWARDED' | 'EXPIRED' | 'REJECTED';
+
+export interface ReferralRecord {
+  id: string;
+  referralCode: string;
+  referrerCustomerId: string;
+  referrerName: string;
+  referrerPhone: string;
+  referredCustomerId?: string | null;
+  referredName?: string | null;
+  referredPhone?: string | null;
+  qualifyingOrderId?: string | null;
+  qualifyingOrderNumber?: string | null;
+  minQualifyingOrderRp: number;
+  referrerRewardRp: number;
+  referredRewardRp: number;
+  status: ReferralStatus;
+  rewardIdempotencyKey?: string | null;
+  rejectionReason?: string | null;
+  qualifiedAt?: number | null;
+  rewardedAt?: number | null;
+  expiresAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AnomalySeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+export type AnomalyCategory =
+  | 'REFUND_SPIKE'
+  | 'EXCESSIVE_DISCOUNT'
+  | 'PAYMENT_REVERSAL'
+  | 'MATERIAL_OVERUSE'
+  | 'INVENTORY_ADJUSTMENT'
+  | 'PAYROLL_EDIT'
+  | 'OPEX_SPIKE'
+  | 'MARGIN_DROP';
+export type AnomalyAlertStatus = 'OPEN' | 'INVESTIGATING' | 'CONFIRMED' | 'FALSE_POSITIVE' | 'RESOLVED';
+
+export interface AnomalyAlert {
+  id: string;
+  category: AnomalyCategory;
+  severity: AnomalySeverity;
+  title: string;
+  observation: string;
+  entityType: string;
+  entityId: string;
+  metricValueRpOrPct: number;
+  baselineValueRpOrPct: number;
+  status: AnomalyAlertStatus;
+  investigationNotes?: string | null;
+  reviewedByName?: string | null;
+  reviewedAt?: number | null;
+  detectedAt: number;
+}
+
+export interface AiShoeSuggestedService {
+  serviceCatalogCode: string;
+  serviceName: string;
+  estimatedPriceRp: number;
+  confidencePct: number;
+  rationale: string;
+}
+
+export interface AiShoeAssessment {
+  id: string;
+  orderId?: string | null;
+  shoeId?: string | null;
+  brandHint: string;
+  materialObserved: string;
+  stainSeverity: 'LOW' | 'MODERATE' | 'HIGH';
+  soleSeparationRisk: 'NONE' | 'MILD' | 'SEVERE';
+  discolorationPresent: boolean;
+  structuralNotes: string;
+  confidencePct: number;
+  additionalPhotoRequested: string[];
+  suggestedServices: AiShoeSuggestedService[];
+  modelVersion: string;
+  humanVerified: boolean;
+  pricingApproved: boolean;
+  verifiedByName?: string | null;
+  verifiedAt?: number | null;
+  humanNotes?: string | null;
+  createdAt: number;
+}
+
+export interface BiOutboxEvent {
+  id: string;
+  eventType:
+    | 'PAYMENT_RECEIVED'
+    | 'PAYMENT_REVERSED'
+    | 'ORDER_CREATED'
+    | 'ORDER_UPDATED'
+    | 'ORDER_COMPLETED'
+    | 'PRODUCTION_STARTED'
+    | 'STAGE_COMPLETED'
+    | 'QC_APPROVED'
+    | 'EXPENSE_RECORDED'
+    | 'DELIVERY_COMPLETED';
+  aggregateId: string;
+  idempotencyKey: string;
+  payloadSummary: string;
+  status: 'PENDING' | 'PROCESSED' | 'FAILED';
+  processedAt?: number | null;
+  createdAt: number;
 }
 
 export interface PersistedState {
@@ -1438,5 +1866,274 @@ export interface PersistedState {
   notifications: ProductionNotification[];
   queueOverrides: ProductionQueueOverride[];
   productionAuditLogs: ProductionAuditLog[];
+  // Business Intelligence & Operational Ecosystem (Owner-Controlled)
+  cashAccounts?: CashAccount[];
+  cashTransactions?: CashTransaction[];
+  financialBudgets?: FinancialBudget[];
+  budgetRevisions?: BudgetRevision[];
+  techScoreWeights?: TechScoreWeights;
+  capacityConfig?: CapacityConfig;
+  serviceMaterialRecipes?: ServiceMaterialRecipe[];
+  materialConsumptionRecords?: MaterialConsumptionRecord[];
+  sopTemplates?: SopTemplate[];
+  sopExecutionRecords?: SopExecutionRecord[];
+  deliveryJobs?: DeliveryJob[];
+  loyaltyConfig?: LoyaltyConfig;
+  customerMemberships?: CustomerMembership[];
+  loyaltyTransactions?: LoyaltyTransaction[];
+  customerFeedback?: CustomerFeedback[];
+  referralRecords?: ReferralRecord[];
+  anomalyAlerts?: AnomalyAlert[];
+  aiAssessments?: AiShoeAssessment[];
+  outboxEvents?: BiOutboxEvent[];
+  // AI Marketing Intelligence Agent (Strictly OWNER-Only)
+  marketingResearchJobs?: MarketingResearchJob[];
+  marketingResearchSources?: MarketingResearchSource[];
+  marketingReports?: MarketingReport[];
+  marketingInsights?: MarketingInsight[];
+  marketingRecommendations?: MarketingRecommendation[];
+  marketingCampaigns?: MarketingCampaignDraft[];
+  marketingExperiments?: MarketingExperiment[];
+  marketingAgentSettings?: MarketingAgentSettings;
+  marketingAgentLogs?: MarketingAgentLog[];
 }
+
+// =========================================================================
+// RESHOES AI MARKETING INTELLIGENCE AGENT TYPES (STRICTLY OWNER-ONLY)
+// =========================================================================
+
+export type MarketingJobType =
+  | 'SCHEDULED_DAILY'
+  | 'SCHEDULED_WEEKLY'
+  | 'SCHEDULED_MONTHLY'
+  | 'TRIGGER_ALERT'
+  | 'MANUAL_QUERY';
+
+export type MarketingJobStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'PARTIAL_DATA' | 'FAILED';
+
+export interface MarketingResearchJob {
+  id: string;
+  jobType: MarketingJobType;
+  focusTopic: string;
+  queryText: string;
+  status: MarketingJobStatus;
+  webResearchRequested: boolean;
+  webResearchUsed: boolean;
+  internalConnectorStatus: 'OK' | 'EMPTY_DB';
+  webConnectorStatus: 'OK' | 'DISABLED_BY_OWNER' | 'UNCONFIGURED' | 'NO_RESULTS' | 'ERROR';
+  summary: string;
+  idempotencyKey: string;
+  triggeredById: string;
+  triggeredByName: string;
+  createdAt: number;
+  completedAt?: number | null;
+  errorMessage?: string | null;
+}
+
+export type MarketingSourceType = 'INTERNAL_DB' | 'WEB_SEARCH' | 'WEB_URL';
+export type MarketingSourceVerificationStatus = 'VERIFIED' | 'REACHABLE' | 'UNVERIFIED' | 'BLOCKED_OR_FAILED';
+export type MarketingSourceTrustTier = 'PRIMARY_DATA' | 'OFFICIAL_MARKET' | 'GENERAL_WEB';
+
+export interface MarketingResearchSource {
+  id: string;
+  jobId: string;
+  sourceType: MarketingSourceType;
+  title: string;
+  url?: string | null;
+  domain?: string | null;
+  snippet: string;
+  accessedAt: number;
+  verificationStatus: MarketingSourceVerificationStatus;
+  trustTier: MarketingSourceTrustTier;
+  relevanceNotes?: string | null;
+}
+
+export type MarketingClaimLabel =
+  | 'FACT'
+  | 'INFERENCE'
+  | 'ASSUMPTION'
+  | 'HYPOTHESIS'
+  | 'DATA_NEEDED'
+  | 'NEED_OWNER_APPROVAL';
+
+export type MarketingAnalysisLayer = 'DESCRIPTIVE' | 'DIAGNOSTIC' | 'PREDICTIVE' | 'PRESCRIPTIVE';
+
+export type MarketingInsightCategory =
+  | 'MARKET'
+  | 'CUSTOMER'
+  | 'COMPETITOR'
+  | 'PRICING'
+  | 'FUNNEL'
+  | 'CAPACITY'
+  | 'RETENTION'
+  | 'PROMO';
+
+export interface MarketingInsight {
+  id: string;
+  reportId: string;
+  jobId: string;
+  category: MarketingInsightCategory;
+  claimLabel: MarketingClaimLabel;
+  analysisLayer: MarketingAnalysisLayer;
+  title: string;
+  finding: string;
+  evidenceSummary: string;
+  sourceIds: string[];
+  priorityScore: number;
+  createdAt: number;
+}
+
+export type MarketingReportType = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'ON_DEMAND' | 'TRIGGERED';
+export type MarketingConfidenceLevel = 'HIGH' | 'MEDIUM' | 'LOW';
+export type MarketingPredictiveStatus = 'READY' | 'INSUFFICIENT_HISTORY';
+
+export interface MarketingReportSection {
+  layer: MarketingAnalysisLayer;
+  heading: string;
+  narrative: string;
+}
+
+export interface MarketingReport {
+  id: string;
+  jobId: string;
+  title: string;
+  periodLabel: string;
+  reportType: MarketingReportType;
+  confidenceLevel: MarketingConfidenceLevel;
+  dataCoverageScore: number; // 0..100
+  predictiveStatus: MarketingPredictiveStatus;
+  narrativeMarkdown: string;
+  sections: MarketingReportSection[];
+  metricsSummary: Record<string, string | number | boolean | null>;
+  sourceIds: string[];
+  createdByName: string;
+  createdAt: number;
+}
+
+export type MarketingCostLevel = 'ZERO_COST' | 'LOW' | 'MEDIUM' | 'HIGH';
+export type MarketingUrgencyLevel = 'IMMEDIATE' | 'THIS_WEEK' | 'THIS_MONTH';
+export type MarketingOperationalFeasibility = 'SAFE' | 'MONITOR_CAPACITY' | 'HOLD_UNTIL_CAPACITY_FREE';
+export type MarketingRecommendationStatus =
+  | 'PROPOSED'
+  | 'NEED_OWNER_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'IN_PROGRESS'
+  | 'IMPLEMENTED';
+
+export interface MarketingRecommendation {
+  id: string;
+  reportId: string;
+  insightId?: string | null;
+  title: string;
+  category: MarketingInsightCategory;
+  rationale: string;
+  targetMetrics: string[];
+  impactScore: number; // 1..10
+  confidenceScore: number; // 1..10
+  easeScore: number; // 1..10
+  iceScore: number; // rounded ICE score
+  estimatedCostLevel: MarketingCostLevel;
+  estimatedCostRp: number;
+  urgency: MarketingUrgencyLevel;
+  operationalFeasibility: MarketingOperationalFeasibility;
+  requiresOwnerApproval: boolean;
+  status: MarketingRecommendationStatus;
+  ownerNotes?: string | null;
+  decidedById?: string | null;
+  decidedByName?: string | null;
+  decidedAt?: number | null;
+  implementedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type MarketingChannelType =
+  | 'WHATSAPP'
+  | 'INSTAGRAM'
+  | 'TIKTOK'
+  | 'GOOGLE_MAPS'
+  | 'OFFLINE_POS'
+  | 'REFERRAL'
+  | 'B2B_OUTREACH';
+
+export type MarketingCampaignStatus =
+  | 'DRAFT'
+  | 'PENDING_OWNER_APPROVAL'
+  | 'APPROVED'
+  | 'ACTIVE'
+  | 'PAUSED'
+  | 'COMPLETED'
+  | 'REJECTED';
+
+export interface MarketingCampaignDraft {
+  id: string;
+  recommendationId?: string | null;
+  title: string;
+  channel: MarketingChannelType;
+  targetSegment: string;
+  objective: string;
+  headline: string;
+  copyText: string;
+  ctaText: string;
+  promoOffer?: string | null;
+  budgetRp: number;
+  status: MarketingCampaignStatus;
+  ownerApprovedBy?: string | null;
+  ownerApprovedAt?: number | null;
+  notes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type MarketingExperimentStatus = 'PLANNED' | 'RUNNING' | 'WON' | 'LOST' | 'INCONCLUSIVE';
+
+export interface MarketingExperiment {
+  id: string;
+  campaignId?: string | null;
+  recommendationId?: string | null;
+  title: string;
+  hypothesis: string;
+  metricTarget: string;
+  baselineValue: string;
+  targetValue: string;
+  actualValue?: string | null;
+  sampleSize: number;
+  startDateMillis?: number | null;
+  endDateMillis?: number | null;
+  status: MarketingExperimentStatus;
+  learnings?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MarketingAgentSettings {
+  webResearchEnabled: boolean;
+  searchProvider: 'GEMINI_GOOGLE_SEARCH' | 'DISABLED';
+  allowedSourceDomains: string[];
+  marketRegion: string;
+  scheduleDailyEnabled: boolean;
+  scheduleWeeklyEnabled: boolean;
+  scheduleMonthlyEnabled: boolean;
+  autoTriggerScansEnabled: boolean;
+  minPredictiveDaysCoverage: number;
+  minPredictiveOrdersCount: number;
+  piiMaskingEnabled: boolean;
+  dataRetentionDays: number;
+  updatedById?: string | null;
+  updatedAt: number;
+}
+
+export interface MarketingAgentLog {
+  id: string;
+  jobId?: string | null;
+  actorId: string;
+  actorName: string;
+  action: string;
+  status: 'SUCCESS' | 'PARTIAL' | 'FAILED' | 'BLOCKED';
+  message: string;
+  createdAt: number;
+}
+
+
 

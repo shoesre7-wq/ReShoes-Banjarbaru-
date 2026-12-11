@@ -1,12 +1,14 @@
 import {
   FINANCIAL_CATEGORIES,
   FINANCIAL_CATEGORY_LABELS,
+  OPEX_CATEGORIES,
+} from '../types/models.ts';
+import type {
   FinancialCategory,
   FinancialPeriodFilter,
   InventoryItem,
   MonthlyOrderBatchResetPlan,
   MonthlyOrderBucket,
-  OPEX_CATEGORIES,
   OperatingExpense,
   Order,
   OtherFinancialEntry,
@@ -19,7 +21,7 @@ import {
   TechnicianEarning,
   WorkAssignment,
   WorkPhoto,
-} from '../types/models';
+} from '../types/models.ts';
 import {
   currentPeriodMonth,
   formatMonthYear,
@@ -27,7 +29,7 @@ import {
   formatRupiah,
   formatShortDate,
   getShortDayNameId,
-} from '../utils/formatters';
+} from '../utils/formatters.ts';
 
 export interface PeriodWindow {
   filter: FinancialPeriodFilter;
@@ -849,13 +851,13 @@ export function buildDeterministicNarrative(
 ): NarrativeFinancialReport {
   const completeness: string[] = [];
   if (current.recognizedRevenueRp === 0) {
-    completeness.push(`Pendapatan diakui masih Rp0 pada periode ${window.label} (order baru belum selesai QC akhir atau belum ada order POS).`);
+    completeness.push(`Pendapatan terakui atau recognized revenue masih bernilai Rp0 pada periode ${window.label} karena order baru belum menyelesaikan pemeriksaan quality control akhir atau belum terdapat transaksi kasir POS.`);
   }
   if (current.recognizedRevenueRp > 0 && current.directMaterialCostRp === 0) {
-    completeness.push('Biaya bahan langsung tercatat Rp0 — pastikan biaya bahan per pasang diisi di POS/Order agar Contribution Margin akurat.');
+    completeness.push('Biaya bahan langsung masih tercatat Rp0 sehingga pengisian pemakaian bahan per pasang sepatu di kasir POS perlu dilengkapi agar perhitungan contribution margin benar-benar akurat.');
   }
   if (current.totalOpexRp === 0) {
-    completeness.push('Pengeluaran operasional (OPEX) berstatus Approved masih Rp0 — catat biaya sewa, listrik, marketing & operasional di tab OPEX agar Laba Operasional mencerminkan kondisi riil.');
+    completeness.push('Pengeluaran operasional atau operating expenses berstatus disetujui masih tercatat Rp0 sehingga pencatatan biaya sewa, listrik, pemasaran, dan kebutuhan workshop di modul OPEX perlu dilengkapi agar operating profit mencerminkan kondisi riil.');
   }
 
   const revGrowth = safeGrowthPercent(current.recognizedRevenueRp, previous.recognizedRevenueRp);
@@ -881,131 +883,126 @@ export function buildDeterministicNarrative(
 
   const executiveSummary =
     current.recognizedRevenueRp === 0
-      ? `Pada periode ${window.label}, belum terdapat pendapatan diakui (order selesai QC akhir: ${current.completedPairsCount} pasang, order masuk: ${current.newOrdersCount} order, DP belum diakui: ${formatRupiah(current.unearnedDpRp)}). Total OPEX disetujui tercatat ${formatRupiah(current.totalOpexRp)} sehingga laba operasional sementara ${formatRupiah(current.operatingProfitRp)}.`
-      : `Kinerja keuangan ReShoes pada ${window.label} dinilai ${isHealthy ? 'sehat & sesuai target Owner' : 'memerlukan perhatian margin/OPEX'}. Pendapatan diakui mencapai ${formatRupiah(current.recognizedRevenueRp)} (${formatSignedGrowthOrNa(revGrowth)} vs ${window.prevLabel}), menghasilkan Contribution Profit ${formatRupiah(current.contributionProfitRp)} (${formatPercentOrNa(cmPct)}), Operating Profit ${formatRupiah(current.operatingProfitRp)} (${formatPercentOrNa(opmPct)}), dan Laba Bersih ${formatRupiah(current.netProfitRp)}.`;
+      ? `Pada periode ${window.label}, workshop ReShoes Banjarbaru belum mencatat recognized revenue atau pendapatan terakui dengan jumlah sepatu selesai quality control akhir sebanyak ${current.completedPairsCount} pasang dari ${current.newOrdersCount} order masuk serta uang muka pelanggan yang masih berstatus unearned revenue sebesar ${formatRupiah(current.unearnedDpRp)}. Total pengeluaran operating expenses yang telah disetujui tercatat sebesar ${formatRupiah(current.totalOpexRp)} sehingga posisi operating profit atau laba operasional sementara berada pada angka ${formatRupiah(current.operatingProfitRp)}.`
+      : `Kinerja keuangan ReShoes Banjarbaru pada periode ${window.label} berada dalam kondisi ${isHealthy ? 'sehat dan memenuhi sasaran profitabilitas Owner' : 'membutuhkan penguatan margin dan pengendalian biaya operasional'}. Pendapatan terakui atau recognized revenue mencapai ${formatRupiah(current.recognizedRevenueRp)} dengan pertumbuhan ${formatSignedGrowthOrNa(revGrowth)} dibandingkan periode ${window.prevLabel}, menghasilkan contribution profit sebesar ${formatRupiah(current.contributionProfitRp)} atau contribution margin ${formatPercentOrNa(cmPct)}, operating profit sebesar ${formatRupiah(current.operatingProfitRp)} atau operating margin ${formatPercentOrNa(opmPct)}, serta net profit atau laba bersih sebesar ${formatRupiah(current.netProfitRp)}.`;
 
-  const financialPerformance = [
-    `• Pendapatan Diakui: ${formatRupiah(current.recognizedRevenueRp)} (Target bulanan: ${formatRupiah(target.targetMonthlyRevenueRp)}).`,
-    `• Biaya Langsung: Bahan ${formatRupiah(current.directMaterialCostRp)} + Upah Teknisi QC Approved ${formatRupiah(current.approvedTechnicianWagesRp)} = ${formatRupiah(current.totalDirectCostsRp)}.`,
-    `• Contribution Margin: ${formatPercentOrNa(cmPct)} (Target Owner: ${formatPercentOrNa(target.targetContributionMarginPct)}).`,
-    `• OPEX Approved: ${formatRupiah(current.totalOpexRp)} | Rasio OPEX: ${formatPercentOrNa(opexRatio)} (Batas maks: ${formatPercentOrNa(target.maxOpexRatioPct)}).`,
-  ].join('\n');
+  const financialPerformance = `Dari sisi struktur keuangan, recognized revenue periode ini tercatat sebesar ${formatRupiah(current.recognizedRevenueRp)} dibandingkan sasaran pendapatan bulanan Owner sebesar ${formatRupiah(target.targetMonthlyRevenueRp)}. Total direct cost atau biaya langsung yang terdiri dari pemakaian bahan kimia dan lem sebesar ${formatRupiah(current.directMaterialCostRp)} ditambah upah teknisi yang telah lulus quality control sebesar ${formatRupiah(current.approvedTechnicianWagesRp)} mencapai ${formatRupiah(current.totalDirectCostsRp)}, sehingga menghasilkan contribution margin sebesar ${formatPercentOrNa(cmPct)} terhadap target Owner sebesar ${formatPercentOrNa(target.targetContributionMarginPct)}. Sementara itu, total operating expenses yang disetujui tercatat sebesar ${formatRupiah(current.totalOpexRp)} dengan opex ratio sebesar ${formatPercentOrNa(opexRatio)} dari batas maksimum ${formatPercentOrNa(target.maxOpexRatioPct)}.`;
 
-  let operationalPerformance = `Order baru masuk ${current.newOrdersCount} order (${current.newPairsCount} pasang) dengan ${current.completedPairsCount} pasang selesai QC akhir. `;
+  let operationalPerformance = `Di lantai produksi workshop, arus pekerjaan baru yang masuk tercatat sebanyak ${current.newOrdersCount} order atau ${current.newPairsCount} pasang sepatu dengan ${current.completedPairsCount} pasang sepatu telah tuntas melewati pemeriksaan quality control akhir.`;
   if (current.avgRevenuePerPairRp !== null) {
-    operationalPerformance += `Rata-rata pendapatan/pasang ${formatRupiah(current.avgRevenuePerPairRp)}, biaya bahan/pasang ${formatRupiah(current.materialCostPerPairRp ?? 0)}, upah teknisi/pasang ${formatRupiah(current.laborCostPerPairRp ?? 0)}. `;
+    operationalPerformance += ` Rata-rata unit economics per pasang sepatu menunjukkan pendapatan sebesar ${formatRupiah(current.avgRevenuePerPairRp)} dengan beban bahan langsung sebesar ${formatRupiah(current.materialCostPerPairRp ?? 0)} dan alokasi upah teknisi sebesar ${formatRupiah(current.laborCostPerPairRp ?? 0)}.`;
   }
   if (current.qcPassRatePct !== null) {
-    operationalPerformance += `QC Pass Rate ${formatPercentOrNa(current.qcPassRatePct)} dengan ${current.reworkCount} kasus rework.`;
+    operationalPerformance += ` Tingkat kelulusan pemeriksaan kualitas atau first pass yield berada pada angka ${formatPercentOrNa(current.qcPassRatePct)} dengan catatan ${current.reworkCount} pengerjaan ulang yang perlu dijaga agar ketepatan service level agreement tetap konsisten.`;
   }
 
   const topOpex = [...current.opexByCategory].filter((o) => o.amountRp > 0).sort((a, b) => b.amountRp - a.amountRp)[0];
   const topSvc = [...services].sort((a, b) => b.contributionProfitRp - a.contributionProfitRp)[0];
   const impactParts: string[] = [];
   if (topSvc) {
-    impactParts.push(`Layanan penyumbang kontribusi terbesar adalah ${topSvc.serviceName} (${formatRupiah(topSvc.contributionProfitRp)}, margin ${formatPercentOrNa(topSvc.contributionMarginPct)}).`);
+    impactParts.push(`Layanan yang memberikan dorongan contribution profit terbesar bagi workshop adalah ${topSvc.serviceName} sebesar ${formatRupiah(topSvc.contributionProfitRp)} dengan contribution margin ${formatPercentOrNa(topSvc.contributionMarginPct)}.`);
   }
   if (topOpex) {
-    impactParts.push(`Pos OPEX terbesar adalah ${topOpex.label} sebesar ${formatRupiah(topOpex.amountRp)} (${formatPercentOrNa(topOpex.shareOfTotalPct)} dari total OPEX).`);
+    impactParts.push(`Komponen operating expenses terbesar berasal dari pos ${topOpex.label} sebesar ${formatRupiah(topOpex.amountRp)} yang menyerap ${formatPercentOrNa(topOpex.shareOfTotalPct)} dari keseluruhan biaya operasional.`);
   }
   if (current.unearnedDpRp > 0 || current.posReceivablesRp > 0) {
-    impactParts.push(`Terdapat DP belum diakui ${formatRupiah(current.unearnedDpRp)} (liabilitas pengerjaan) dan piutang POS belum lunas ${formatRupiah(current.posReceivablesRp)}.`);
+    impactParts.push(`Terdapat uang muka pelanggan yang masih menunggu penyelesaian pengerjaan sebesar ${formatRupiah(current.unearnedDpRp)} serta piutang transaksi kasir yang belum lunas sebesar ${formatRupiah(current.posReceivablesRp)} yang akan memperkuat arus kas begitu sepatu selesai dan diambil pelanggan.`);
   }
   const financialImpact =
     impactParts.length > 0
       ? impactParts.join(' ')
-      : 'Dampak margin penuh akan terlihat setelah order POS diselesaikan melalui QC dan OPEX periode dicatat.';
+      : 'Dampak penuh terhadap pertumbuhan contribution margin dan arus kas akan terlihat segera setelah sepatu yang sedang dikerjakan lulus pemeriksaan quality control akhir dan seluruh komponen biaya operasional dicatat.';
 
   const risks: string[] = [];
   if (current.operatingProfitRp < 0) {
-    risks.push(`Defisit Operasional: Laba operasional negatif (${formatRupiah(current.operatingProfitRp)}) karena OPEX melampaui Contribution Profit.`);
+    risks.push(`Terdapat tekanan defisit operasional dimana operating profit berada pada angka ${formatRupiah(current.operatingProfitRp)} karena beban operating expenses melampaui contribution profit yang dihasilkan pada periode berjalan.`);
   }
   if (opexRatio !== null && opexRatio > target.maxOpexRatioPct) {
-    risks.push(`Rasio OPEX Tinggi (${formatPercentOrNa(opexRatio)} > batas ${formatPercentOrNa(target.maxOpexRatioPct)}): berisiko menggerus kas operasional.`);
+    risks.push(`Rasio pengeluaran operasional atau opex ratio berada di angka ${formatPercentOrNa(opexRatio)} yang melewati batas toleransi ${formatPercentOrNa(target.maxOpexRatioPct)} sehingga berisiko menggerus cadangan kas workshop.`);
   }
   if (cmPct !== null && cmPct < target.targetContributionMarginPct) {
-    risks.push(`Tekanan Contribution Margin (${formatPercentOrNa(cmPct)} < target ${formatPercentOrNa(target.targetContributionMarginPct)}): indikasi tarif layanan terlalu rendah atau biaya bahan/upah terlalu tinggi.`);
+    risks.push(`Tingkat contribution margin saat ini sebesar ${formatPercentOrNa(cmPct)} masih berada di bawah target Owner sebesar ${formatPercentOrNa(target.targetContributionMarginPct)} yang menandakan perlunya evaluasi takaran pemakaian bahan kimia atau penyesuaian paket harga layanan.`);
   }
   if (current.reworkCount > 0) {
-    risks.push(`Risiko Kualitas & Kapasitas: ${current.reworkCount} rework QC menunda pengakuan pendapatan dan memakan kapasitas teknisi.`);
+    risks.push(`Tercatat ${current.reworkCount} kasus pengerjaan ulang pada tahap quality control yang berpotensi menunda pengakuan recognized revenue dan menyita kapasitas jam kerja teknisi.`);
   }
   if (current.posReceivablesRp > 0) {
-    risks.push(`Risiko Arus Kas: Piutang POS belum tertagih sebesar ${formatRupiah(current.posReceivablesRp)}.`);
+    risks.push(`Terdapat risiko keterlambatan arus kas masuk dari piutang nota kasir yang belum dilunasi pelanggan sebesar ${formatRupiah(current.posReceivablesRp)}.`);
   }
   if (risks.length === 0) {
-    risks.push('Tidak terdeteksi risiko kritis pada data yang tercatat. Lanjutkan disiplin pencatatan POS, biaya bahan aktual, dan OPEX.');
+    risks.push('Tidak terdeteksi risiko keuangan maupun operasional yang mengkhawatirkan pada periode ini sehingga fokus utama adalah mempertahankan disiplin pencatatan transaksi kasir, pemakaian bahan aktual, dan ketepatan waktu pengerjaan.');
   }
 
   const insightParts: string[] = [];
   const promoteSvc = services.find((s) => s.quadrant === 'PROMOTE_UPSELL');
   const repriceSvc = services.find((s) => s.quadrant === 'OPTIMIZE_PRICE');
   if (promoteSvc) {
-    insightParts.push(`Peluang Upsell: ${promoteSvc.serviceName} memiliki margin kuat (${formatPercentOrNa(promoteSvc.contributionMarginPct)}) — promosikan di counter POS.`);
+    insightParts.push(`Layanan ${promoteSvc.serviceName} memiliki contribution margin yang sangat kuat sebesar ${formatPercentOrNa(promoteSvc.contributionMarginPct)} sehingga sangat layak ditawarkan secara aktif oleh staf kasir sebagai paket tambahan untuk menaikkan average order value.`);
   }
   if (repriceSvc) {
-    insightParts.push(`Peluang Repricing: ${repriceSvc.serviceName} laris namun margin ${formatPercentOrNa(repriceSvc.contributionMarginPct)} — penyesuaian harga selektif akan langsung menaikkan Operating Profit.`);
+    insightParts.push(`Layanan ${repriceSvc.serviceName} memiliki permintaan tinggi namun contribution margin masih berada di angka ${formatPercentOrNa(repriceSvc.contributionMarginPct)} sehingga penyesuaian harga bertahap atau penghematan takaran bahan akan langsung meningkatkan operating profit.`);
   }
   if (dailyReport.peakDay) {
-    insightParts.push(`Pola harian menunjukkan puncak di ${dailyReport.peakDay.dayNameId} (${dailyReport.peakDay.dateLabel}); optimalkan jadwal teknisi pada hari puncak.`);
+    insightParts.push(`Pola kedatangan order harian mencapai titik tertinggi pada hari ${dailyReport.peakDay.dayNameId} tanggal ${dailyReport.peakDay.dateLabel} sehingga penataan jadwal kerja teknisi pada hari puncak akan menjaga utilization tetap seimbang.`);
   }
   const strategicInsight =
     insightParts.length > 0
       ? insightParts.join(' ')
-      : 'Fokus awal: pastikan setiap order POS mencatat harga layanan, biaya bahan langsung, dan status bayar agar analisis profitabilitas layanan berjalan presisi.';
+      : 'Langkah strategis utama saat ini adalah memastikan setiap nota di kasir POS mencatat rincian layanan Reglue maupun Deep Clean beserta estimasi biaya bahan dan status pembayaran agar analisis profitabilitas berjalan akurat.';
 
   const actions: FinancialActionItem[] = [];
   if (current.unearnedDpRp > 0) {
     actions.push({
       priority: 'HIGH',
-      area: 'Produksi & QC',
-      issueOrOpportunity: `DP belum diakui ${formatRupiah(current.unearnedDpRp)} tertahan di order berjalan`,
-      action: 'Prioritaskan penyelesaian tahap akhir & inspeksi QC untuk order mendekati deadline',
-      expectedImpact: 'Mempercepat pengakuan pendapatan akrual di Laporan Laba Rugi',
+      area: 'Produksi dan Quality Control',
+      issueOrOpportunity: `Uang muka pelanggan sebesar ${formatRupiah(current.unearnedDpRp)} masih tertahan pada sepatu yang belum selesai diperiksa`,
+      action: 'Prioritaskan penyelesaian pengerjaan tahap akhir dan pemeriksaan quality control untuk sepatu yang mendekati batas waktu serah terima',
+      expectedImpact: 'Mempercepat konversi uang muka menjadi recognized revenue di laporan laba rugi',
     });
   }
   if (opexRatio !== null && opexRatio > target.maxOpexRatioPct && topOpex) {
     actions.push({
       priority: 'HIGH',
-      area: 'Kontrol OPEX',
-      issueOrOpportunity: `OPEX Ratio ${formatPercentOrNa(opexRatio)} melewati batas ${formatPercentOrNa(target.maxOpexRatioPct)}`,
-      action: `Audit pos terbesar (${topOpex.label}: ${formatRupiah(topOpex.amountRp)}) & pangkas pengeluaran non-esensial`,
-      expectedImpact: `Mengembalikan Operating Profit Margin menuju target ${formatPercentOrNa(target.targetOperatingProfitMarginPct)}`,
+      area: 'Pengendalian OPEX',
+      issueOrOpportunity: `Rasio biaya operasional sebesar ${formatPercentOrNa(opexRatio)} melampaui batas ideal ${formatPercentOrNa(target.maxOpexRatioPct)}`,
+      action: `Evaluasi pengeluaran terbesar pada pos ${topOpex.label} sebesar ${formatRupiah(topOpex.amountRp)} dan tunda belanja non-esensial`,
+      expectedImpact: `Mengembalikan operating profit margin mendekati sasaran Owner sebesar ${formatPercentOrNa(target.targetOperatingProfitMarginPct)}`,
     });
   }
   if (current.posReceivablesRp > 0) {
     actions.push({
       priority: 'MEDIUM',
-      area: 'Arus Kas POS',
-      issueOrOpportunity: `Piutang POS belum lunas ${formatRupiah(current.posReceivablesRp)}`,
-      action: 'Tagih pelunasan saat serah terima sepatu & catat pembayaran pada layar Order',
-      expectedImpact: 'Meningkatkan likuiditas kas untuk menutup payroll & OPEX bulanan',
+      area: 'Penagihan Kasir POS',
+      issueOrOpportunity: `Piutang pelanggan pada nota kasir yang belum lunas mencapai ${formatRupiah(current.posReceivablesRp)}`,
+      action: 'Kirimkan pengingat pengambilan sepatu melalui WhatsApp dan pastikan pelunasan dicatat saat serah terima di konter',
+      expectedImpact: 'Memperkuat likuiditas kas tunai untuk membiayai upah teknisi dan pengadaan bahan baku',
     });
   }
   if (repriceSvc) {
     actions.push({
       priority: 'MEDIUM',
-      area: 'Pricing & Margin',
-      issueOrOpportunity: `${repriceSvc.serviceName} margin ${formatPercentOrNa(repriceSvc.contributionMarginPct)} di bawah rata-rata`,
-      action: 'Simulasikan kenaikan harga 5–10% atau evaluasi takaran chemical/bahan',
-      expectedImpact: 'Meningkatkan Contribution Profit per pasang tanpa menurunkan permintaan inti',
+      area: 'Optimalisasi Harga dan Margin',
+      issueOrOpportunity: `Layanan ${repriceSvc.serviceName} mencatat contribution margin ${formatPercentOrNa(repriceSvc.contributionMarginPct)} di bawah rata-rata workshop`,
+      action: 'Lakukan simulasi penyesuaian tarif layanan sebesar lima hingga sepuluh persen atau standarisasi takaran pemakaian lem dan sabun pembersih',
+      expectedImpact: 'Menaikkan contribution profit per pasang sepatu tanpa menurunkan minat pelanggan setia',
     });
   }
   if (current.totalOpexRp === 0) {
     actions.push({
       priority: 'MEDIUM',
-      area: 'Kelengkapan Data',
-      issueOrOpportunity: `Belum ada OPEX disetujui pada periode ${window.label}`,
-      action: 'Input biaya rutin (sewa, listrik, gaji admin, marketing) pada modul OPEX',
-      expectedImpact: 'Menjamin akurasi Operating Profit dan Laba Bersih',
+      area: 'Kelengkapan Pencatatan Keuangan',
+      issueOrOpportunity: `Belum terdapat pengeluaran operating expenses yang disetujui pada periode ${window.label}`,
+      action: 'Catat biaya operasional rutin seperti sewa tempat, listrik, internet, dan promosi pemasaran pada modul OPEX',
+      expectedImpact: 'Memastikan perhitungan break even point dan net profit mencerminkan beban usaha yang sebenarnya',
     });
   }
   if (actions.length === 0) {
     actions.push({
       priority: 'LOW',
-      area: 'Ekspansi Layanan',
-      issueOrOpportunity: `Struktur margin stabil pada periode ${window.label}`,
-      action: 'Dorong upsell layanan add-on (Water Repellent, Sole Protector) & Express Fee di POS',
-      expectedImpact: 'Menaikkan Average Revenue per Order tanpa menambah OPEX tetap',
+      area: 'Pertumbuhan Average Order Value',
+      issueOrOpportunity: `Struktur contribution margin dan biaya operasional terjaga stabil pada periode ${window.label}`,
+      action: 'Tawarkan paket bundling dua pasang sepatu atau kombinasi Reglue dan Deep Clean saat pelanggan menyerahkan sepatu di kasir',
+      expectedImpact: 'Meningkatkan average order value dan recognized revenue tanpa menambah beban biaya tetap',
     });
   }
 
@@ -1014,9 +1011,11 @@ export function buildDeterministicNarrative(
     financialPerformance,
     operationalPerformance,
     financialImpact,
-    businessRisk: risks.map((r) => `• ${r}`).join('\n'),
+    businessRisk: risks.join(' '),
     strategicInsight,
-    recommendedActions: actions.map((a) => `[${PRIORITY_LEVEL_LABELS[a.priority]}] ${a.area}: ${a.action} (${a.expectedImpact})`),
+    recommendedActions: actions.map(
+      (a) => `Prioritas ${PRIORITY_LEVEL_LABELS[a.priority]} pada area ${a.area} yaitu ${a.action.toLowerCase()} guna ${a.expectedImpact.toLowerCase()}.`
+    ),
     priorityLevel: priority,
     dataCompletenessNotes: completeness,
     actionPlan: actions,
