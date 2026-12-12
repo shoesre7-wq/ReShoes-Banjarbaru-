@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ServerStateSnapshot } from './queueEngine.ts';
+import {
+  countCustomizedMemberEmails,
+  hasCustomizedMemberDirectory,
+} from '../src/data/masterData.ts';
 
 export interface SsotLiveStorageStatus {
   providerLabel: string;
@@ -51,31 +55,12 @@ function getConfiguredRemoteUrl(snapshot?: ServerStateSnapshot): {
   return { url: null, type: 'DRIVE_OAUTH_AND_LOCAL_WAL' };
 }
 
-const DEFAULT_BOOTSTRAP_EMAILS = new Set([
-  'shoesre7@gmail.com',
-  'admin.reshoes@gmail.com',
-  'qc.reshoes@gmail.com',
-  'agus.reshoes@gmail.com',
-  'budi.reshoes@gmail.com',
-  'citra.reshoes@gmail.com',
-]);
-
 export function hasMirrorDurableStaffOrData(snapshot?: Partial<ServerStateSnapshot> | null): boolean {
   if (!snapshot || typeof snapshot !== 'object') return false;
   if (Array.isArray(snapshot.orders) && snapshot.orders.length > 0) return true;
   if (Array.isArray(snapshot.invites) && snapshot.invites.length > 0) return true;
   if (Array.isArray(snapshot.customers) && snapshot.customers.length > 0) return true;
-  if (Array.isArray(snapshot.members)) {
-    const hasCustomMember = snapshot.members.some((m) => {
-      const em = typeof m?.email === 'string' ? m.email.trim().toLowerCase() : '';
-      return Boolean(
-        (em && !DEFAULT_BOOTSTRAP_EMAILS.has(em)) ||
-          m?.hasPin ||
-          (typeof m?.firebaseUid === 'string' && m.firebaseUid.trim().length > 0)
-      );
-    });
-    if (hasCustomMember) return true;
-  }
+  if (hasCustomizedMemberDirectory(snapshot.members)) return true;
   return false;
 }
 
@@ -183,10 +168,15 @@ export function readLocalSsotMirror(): {
         shoesCount: snap.shoes.length,
         snapshot: snap,
       };
+      const entryCustomEmails = countCustomizedMemberEmails(snap.members);
+      const bestCustomEmails = countCustomizedMemberEmails(best.snapshot?.members);
       if (
         !best.found ||
         entry.ordersCount > best.ordersCount ||
-        (entry.ordersCount === best.ordersCount && entry.stateVersion > best.stateVersion)
+        (entry.ordersCount === best.ordersCount && entryCustomEmails > bestCustomEmails) ||
+        (entry.ordersCount === best.ordersCount &&
+          entryCustomEmails === bestCustomEmails &&
+          entry.stateVersion > best.stateVersion)
       ) {
         best = entry;
       }
@@ -206,7 +196,7 @@ export async function pushSsotToRemoteEndpoint(
     return { pushed: false, endpointType: remote.type, error: null };
   }
   const isExplicitClear = reason === 'operational:cleared' || reason === 'demo:cleared';
-  if (snapshot.orders.length === 0 && !isExplicitClear) {
+  if (snapshot.orders.length === 0 && !hasMirrorDurableStaffOrData(snapshot) && !isExplicitClear) {
     return { pushed: false, endpointType: remote.type, error: null };
   }
 

@@ -9,6 +9,8 @@ import {
 } from './MarketingOverviewAndResearchPanel';
 import { MarketingStrategyAndExecutionPanel } from './MarketingStrategyAndExecutionPanel';
 import { MarketingSourcesAndSettingsPanel } from './MarketingSourcesAndSettingsPanel';
+import { MarketingEconomicAndFrameworkPanel } from './MarketingEconomicAndFrameworkPanel';
+import { SubModuleSystemInfoCard } from '../../components/VisionMissionSystemShowcase';
 
 const SUBMENUS: Array<{ id: MarketingSubmenuId; label: string }> = [
   { id: 'OVERVIEW', label: '1. Overview' },
@@ -23,6 +25,7 @@ const SUBMENUS: Array<{ id: MarketingSubmenuId; label: string }> = [
   { id: 'KPI', label: '10. KPI Funnel' },
   { id: 'SOURCES', label: '11. Sources URL' },
   { id: 'SETTINGS', label: '12. Settings & Logs' },
+  { id: 'ECONOMIC_FRAMEWORK', label: '13. Riset Ekonomi & 7P' },
 ];
 
 const PERIOD_OPTIONS: FinancialPeriodFilter[] = [
@@ -263,6 +266,9 @@ export const OwnerMarketingScreen: React.FC = () => {
         </div>
       </ReShoesCard>
 
+      {/* Contextual System Information for Active Marketing Sub-Module */}
+      <SubModuleSystemInfoCard subModuleKey={`mkt_sub_${activeTab}`} />
+
       {loadError && !liveOverview ? (
         <ReShoesCard>
           <div className="text-xs font-bold text-[var(--error)]">{loadError}</div>
@@ -339,6 +345,10 @@ export const OwnerMarketingScreen: React.FC = () => {
                 await loadData();
               }}
             />
+          )}
+
+          {activeTab === 'ECONOMIC_FRAMEWORK' && (
+            <MarketingEconomicAndFrameworkPanel periodFilter={periodFilter} />
           )}
         </>
       )}

@@ -7,7 +7,11 @@ import {
   createDefaultTechnicians,
   createDefaultWhatsAppTemplates,
   createDefaultWorkshopMembers,
+  countCustomizedMemberEmails,
   DEFAULT_INVENTORY_ITEMS,
+  hasCustomizedMemberDirectory,
+  isPlaceholderStaffEmail,
+  mergePreservingCustomMemberEmails,
   RESHOES_MASTER_CATALOG,
 } from '../data/masterData';
 import {
@@ -105,7 +109,9 @@ import {
   MarketingAgentSettings,
   MarketingCampaignDraft,
   MarketingCampaignStatus,
+  AiGeneratedCustomVisual,
   MarketingChannelType,
+  MarketingEconomicFrameworkReport,
   MarketingExperiment,
   MarketingExperimentStatus,
   MarketingInsight,
@@ -135,6 +141,7 @@ import {
   syncLiveDatabaseToGoogleDrive,
 } from '../services/googleWorkspace';
 import {
+  deleteMemberDocFromFirestore,
   fetchWorkshopCloudMeta,
   loadBackupPayloadFromFirestore,
   PinRecordEntry,
@@ -426,6 +433,7 @@ function createDefaultBiFields() {
       updatedAt: now,
     } satisfies MarketingAgentSettings,
     marketingAgentLogs: [] as MarketingAgentLog[],
+    marketingEconomicAnalyses: [] as MarketingEconomicFrameworkReport[],
   };
 }
 
@@ -1100,6 +1108,30 @@ interface ReShoesContextValue {
     webStatus?: MarketingWebStatusInfo;
     error?: string;
   }>;
+  fetchMarketingEconomicAnalyses: () => Promise<{
+    ok: boolean;
+    reports?: MarketingEconomicFrameworkReport[];
+    error?: string;
+  }>;
+  runMarketingEconomicFrameworkResearch: (params: {
+    periodFilter?: FinancialPeriodFilter;
+    regionFocus?: string;
+    economicFocus?: string;
+    customBrief?: string;
+  }) => Promise<{
+    ok: boolean;
+    report?: MarketingEconomicFrameworkReport;
+    error?: string;
+  }>;
+  generateMarketingAiVisual: (params: {
+    reportId: string;
+    visualType: AiGeneratedCustomVisual['visualType'];
+    customBrief?: string;
+  }) => Promise<{
+    ok: boolean;
+    visual?: AiGeneratedCustomVisual;
+    error?: string;
+  }>;
   scanMarketingTriggers: (periodFilter?: FinancialPeriodFilter) => Promise<{
     ok: boolean;
     triggers?: MarketingTriggerSignalItem[];
@@ -1443,11 +1475,26 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             ? mergeById(prev.orderPhotos, snapshot.addedOrderPhotos, { prepend: true })
             : snapshot.orderPhotos ?? prev.orderPhotos;
 
+        const nextMembers = snapshot.members
+          ? hasCustomizedMemberDirectory(snapshot.members) || !hasCustomizedMemberDirectory(prev.members)
+            ? snapshot.members
+            : mergePreservingCustomMemberEmails(snapshot.members, prev.members)
+          : prev.members;
+        const nextInvites =
+          snapshot.invites !== undefined
+            ? snapshot.invites.length === 0 &&
+              prev.invites.length > 0 &&
+              snapshot.members &&
+              !hasCustomizedMemberDirectory(snapshot.members)
+              ? prev.invites
+              : snapshot.invites
+            : prev.invites;
+
         return {
           ...prev,
           settings: snapshot.settings ?? prev.settings,
-          members: snapshot.members ?? prev.members,
-          invites: snapshot.invites ?? prev.invites,
+          members: nextMembers,
+          invites: nextInvites,
           technicians: snapshot.technicians ?? prev.technicians,
           templates: snapshot.templates ?? prev.templates,
           catalogItems: snapshot.catalogItems ?? prev.catalogItems,
@@ -1511,6 +1558,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           marketingExperiments: snapshot.marketingExperiments ?? prev.marketingExperiments,
           marketingAgentSettings: snapshot.marketingAgentSettings ?? prev.marketingAgentSettings,
           marketingAgentLogs: snapshot.marketingAgentLogs ?? prev.marketingAgentLogs,
+          marketingEconomicAnalyses: snapshot.marketingEconomicAnalyses ?? prev.marketingEconomicAnalyses,
         };
       });
       setLastSyncedAt(snapshot.serverTimestamp ?? Date.now());
@@ -2325,13 +2373,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const collectClientAuthDirectory = useCallback(async () => {
-    const memberMap = new Map<string, WorkshopMember>();
+    let mergedMembers: WorkshopMember[] = [...(stateRef.current.members ?? [])];
     const inviteMap = new Map<string, WorkshopInvite>();
     const pinMap = new Map<string, PinRecordEntry>();
 
-    for (const m of stateRef.current.members ?? []) {
-      if (m?.id && m?.email) memberMap.set(m.id, m);
-    }
     for (const inv of stateRef.current.invites ?? []) {
       if (inv?.id && inv?.email) inviteMap.set(inv.id, inv);
     }
@@ -2342,8 +2387,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     try {
       const vault = await loadStateFromIndexedDbVault();
       if (vault?.snapshot) {
-        for (const m of vault.snapshot.members ?? []) {
-          if (m?.id && m?.email) memberMap.set(m.id, m);
+        if (Array.isArray(vault.snapshot.members) && vault.snapshot.members.length > 0) {
+          // Vault real emails always override fresh-tab default placeholders
+          mergedMembers = mergePreservingCustomMemberEmails(mergedMembers, vault.snapshot.members);
+          mergedMembers = mergePreservingCustomMemberEmails(vault.snapshot.members, mergedMembers);
         }
         for (const inv of vault.snapshot.invites ?? []) {
           if (inv?.id && inv?.email) inviteMap.set(inv.id, inv);
@@ -2356,8 +2403,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // Non-fatal vault directory lookup
     }
 
+    // NEVER transmit factory placeholder staff emails (@reshoes.id / legacy seeds) from fresh tabs
+    const realClientMembers = mergedMembers.filter(
+      (m) => Boolean(m?.id && m?.email && !isPlaceholderStaffEmail(m.email))
+    );
+
     return {
-      clientMembers: Array.from(memberMap.values()),
+      clientMembers: realClientMembers,
       clientInvites: Array.from(inviteMap.values()),
       clientPinRecords: Array.from(pinMap.values()),
     };
@@ -2660,7 +2712,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal menyimpan akun workshop.', 'error');
         return { ok: false, error: res.error };
       }
-      showToast(`Akun ${payload.displayName} (${payload.email}) berhasil disimpan.`, 'success');
+      setTimeout(() => void syncNowToFirestoreRef.current?.(false), 150);
+      showToast(`Akun ${payload.displayName} (${payload.email}) berhasil disimpan permanen.`, 'success');
       return { ok: true };
     },
     [apiRequest, showToast]
@@ -2676,6 +2729,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal mengirim undangan email.', 'error');
         return { ok: false, error: res.error };
       }
+      setTimeout(() => void syncNowToFirestoreRef.current?.(false), 150);
       showToast(
         payload.activateImmediately
           ? `Akun ${payload.displayName} (${payload.email}) langsung diaktifkan & siap login.`
@@ -2696,6 +2750,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal membatalkan undangan email.', 'error');
         return { ok: false, error: res.error };
       }
+      setTimeout(() => void syncNowToFirestoreRef.current?.(false), 150);
       showToast('Undangan email dibatalkan.', 'info');
       return { ok: true };
     },
@@ -2736,6 +2791,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal mengubah status aktif akun.', 'error');
         return { ok: false, error: res.error };
       }
+      setTimeout(() => void syncNowToFirestoreRef.current?.(false), 150);
       showToast(`Status akun ${target.displayName} diperbarui.`, 'success');
       return { ok: true };
     },
@@ -2770,6 +2826,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           details: 'Hapus akun slot workshop',
         }
       );
+      if (firebaseAuth.currentUser?.emailVerified) {
+        void deleteMemberDocFromFirestore(memberId).catch(() => {});
+      }
+      setTimeout(() => void syncNowToFirestoreRef.current?.(false), 200);
     },
     [activeMember, makeAudit, showToast, syncKvPatchToServer]
   );
@@ -4445,6 +4505,67 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiRequest, applyServerSnapshot, isOwner, showToast]
   );
 
+  const fetchMarketingEconomicAnalyses = useCallback<ReShoesContextValue['fetchMarketingEconomicAnalyses']>(
+    async () => {
+      if (!isOwner) return { ok: false, error: 'Akses riset ekonomi khusus untuk Owner.' };
+      const res = await apiRequest<{ reports: MarketingEconomicFrameworkReport[] }>(
+        '/api/owner/marketing/economic-framework/latest',
+        { method: 'GET' }
+      );
+      if (!res.ok || !res.data) {
+        return { ok: false, error: res.error || 'Gagal memuat laporan riset ekonomi & 7P.' };
+      }
+      return { ok: true, reports: res.data.reports };
+    },
+    [apiRequest, isOwner]
+  );
+
+  const runMarketingEconomicFrameworkResearch = useCallback<
+    ReShoesContextValue['runMarketingEconomicFrameworkResearch']
+  >(
+    async (params) => {
+      if (!isOwner) return { ok: false, error: 'Akses riset ekonomi khusus untuk Owner.' };
+      const res = await apiRequest<{
+        report: MarketingEconomicFrameworkReport;
+        snapshot: DeltaSnapshotPayload;
+      }>('/api/owner/marketing/economic-framework/run', {
+        method: 'POST',
+        body: params,
+        timeoutMs: 120_000,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal menjalankan riset ekonomi & framework 7P.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (res.data.snapshot) applyServerSnapshot(res.data.snapshot);
+      showToast('Riset Ekonomi, Strategic Insight & Framework 7P selesai disusun AI.', 'success');
+      return { ok: true, report: res.data.report };
+    },
+    [apiRequest, applyServerSnapshot, isOwner, showToast]
+  );
+
+  const generateMarketingAiVisual = useCallback<ReShoesContextValue['generateMarketingAiVisual']>(
+    async (params) => {
+      if (!isOwner) return { ok: false, error: 'Akses generator visual AI khusus untuk Owner.' };
+      const res = await apiRequest<{
+        visual: AiGeneratedCustomVisual;
+        snapshot: DeltaSnapshotPayload;
+      }>('/api/owner/marketing/economic-framework/generate-visual', {
+        method: 'POST',
+        body: params,
+        timeoutMs: 90_000,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal membuat visualisasi infografis AI.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (res.data.snapshot) applyServerSnapshot(res.data.snapshot);
+      showToast('Visualisasi infografis & grafik bisnis AI berhasil dibuat.', 'success');
+      return { ok: true, visual: res.data.visual };
+    },
+    [apiRequest, applyServerSnapshot, isOwner, showToast]
+  );
+
   const scanMarketingTriggers = useCallback<ReShoesContextValue['scanMarketingTriggers']>(
     async (periodFilter = 'THIS_MONTH') => {
       if (!isOwner) return { ok: false, error: 'Khusus Owner.' };
@@ -4678,10 +4799,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: 'Sinkronisasi Single Source of Truth (SSOT) sedang berjalan.' };
       }
 
-      // ANTI-EMPTY-OVERWRITE GUARD: Never overwrite populated backups with an empty state when a container just reset
-      if (stateRef.current.orders.length === 0 && !explicitOperationalClearRef.current) {
+      // ANTI-EMPTY-OVERWRITE GUARD: Never overwrite populated backups (orders OR custom user emails) with an empty cold-boot state
+      if (
+        stateRef.current.orders.length === 0 &&
+        !hasDurableMembersOrData(stateRef.current) &&
+        !explicitOperationalClearRef.current
+      ) {
         const vault = await loadStateFromIndexedDbVault();
-        if (vault && vault.ordersCount > 0) {
+        if (vault && (vault.ordersCount > 0 || hasDurableMembersOrData(vault.snapshot))) {
           const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
           if (currentMember && runBootCloudRecoveryRef.current) {
             cloudRestoreAttemptedKeyRef.current = null;
@@ -4761,10 +4886,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           };
         }
 
-        // Tier 3: Zero-Popup Multi-Device Cloud Sharded Backup (runs silently in background when Gmail is signed in)
+        // Tier 3: Zero-Popup Multi-Device Cloud Sharded Backup (runs whenever orders OR custom user emails/invites exist)
         if (
           firebaseAuth.currentUser?.emailVerified &&
-          (stateRef.current.orders.length > 0 || explicitOperationalClearRef.current)
+          (stateRef.current.orders.length > 0 ||
+            hasDurableMembersOrData(stateRef.current) ||
+            explicitOperationalClearRef.current)
         ) {
           try {
             const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
@@ -4950,11 +5077,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         // Fallback to Cloud Sharded Store / IndexedDB Vault / Server SSOT Mirror
       }
 
-      // 2. Check Zero-Popup Cloud Sharded Store
+      // 2. Check Zero-Popup Cloud Sharded Store (includes custom user emails & invites even at 0 orders)
       if (!payload && firebaseAuth.currentUser?.emailVerified) {
         try {
           const cloudPayload = await loadBackupPayloadFromFirestore();
-          if (cloudPayload && Array.isArray(cloudPayload.snapshot?.orders) && cloudPayload.snapshot.orders.length > 0) {
+          if (
+            cloudPayload &&
+            ((Array.isArray(cloudPayload.snapshot?.orders) && cloudPayload.snapshot.orders.length > 0) ||
+              hasDurableMembersOrData(cloudPayload.snapshot))
+          ) {
             payload = cloudPayload as unknown as SsotBackupPayloadShape;
           }
         } catch {
@@ -4962,10 +5093,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
 
-      // 3. Check Browser IndexedDB Durable Vault
+      // 3. Check Browser IndexedDB Durable Vault (orders OR custom user emails)
       if (!payload) {
         const vault = await loadStateFromIndexedDbVault();
-        if (vault && vault.ordersCount > 0) {
+        if (vault && (vault.ordersCount > 0 || hasDurableMembersOrData(vault.snapshot))) {
           payload = vault as unknown as SsotBackupPayloadShape;
         }
       }
@@ -5049,7 +5180,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         autoRestoreRunningRef.current = true;
         setCloudRestoringBoot(true);
         try {
-          const candidates: Array<{ ordersCount: number; cloudRevision: number; payload: SsotBackupPayloadShape }> = [];
+          const candidates: Array<{
+            ordersCount: number;
+            customEmailsCount: number;
+            cloudRevision: number;
+            payload: SsotBackupPayloadShape;
+          }> = [];
           let anyTierHadDummySimulation = false;
 
           const pushScrubbedCandidate = (
@@ -5066,10 +5202,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             const cleanOrders = Array.isArray((scrubbed as { orders?: unknown[] }).orders)
               ? ((scrubbed as { orders?: unknown[] }).orders as unknown[]).length
               : 0;
-            const hasDurableStaff = hasDurableMembersOrData(scrubbed as Partial<PersistedState>);
+            const scrubbedPartial = scrubbed as Partial<PersistedState>;
+            const hasDurableStaff = hasDurableMembersOrData(scrubbedPartial);
+            const customEmailsCount = countCustomizedMemberEmails(scrubbedPartial.members);
             if (cleanOrders > 0 || hasDurableStaff) {
               candidates.push({
                 ordersCount: cleanOrders,
+                customEmailsCount,
                 cloudRevision: Math.max(
                   Number(rawPayload.cloudRevision || rawPayload.stateVersion || fallbackRevision || 1),
                   1
@@ -5165,13 +5304,35 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             // Non-fatal
           }
 
-          // Sort candidates: prefer highest ordersCount first, then highest cloudRevision
+          // Sort candidates: prefer highest ordersCount, then highest custom user emails count, then cloudRevision
           candidates.sort((a, b) => {
             if (b.ordersCount !== a.ordersCount) return b.ordersCount - a.ordersCount;
+            if (b.customEmailsCount !== a.customEmailsCount) return b.customEmailsCount - a.customEmailsCount;
             return b.cloudRevision - a.cloudRevision;
           });
 
           const best = candidates[0];
+          // Merge custom user emails from ALL recovery tiers into `best` so no user's email is ever lost
+          if (best && candidates.length > 1) {
+            let bestMembers = Array.isArray((best.payload.snapshot as Partial<PersistedState>).members)
+              ? [...((best.payload.snapshot as Partial<PersistedState>).members as WorkshopMember[])]
+              : [];
+            for (let i = 1; i < candidates.length; i++) {
+              const otherMembers = (candidates[i].payload.snapshot as Partial<PersistedState>).members;
+              if (Array.isArray(otherMembers) && otherMembers.length > 0) {
+                bestMembers = mergePreservingCustomMemberEmails(bestMembers, otherMembers);
+              }
+            }
+            if (bestMembers.length > 0) {
+              best.payload = {
+                ...best.payload,
+                snapshot: {
+                  ...best.payload.snapshot,
+                  members: bestMembers,
+                },
+              };
+            }
+          }
           if (
             best &&
             (best.ordersCount > 0 || hasDurableMembersOrData(best.payload.snapshot as Partial<PersistedState>))
@@ -5476,6 +5637,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       marketingExperiments: state.marketingExperiments,
       marketingAgentSettings: state.marketingAgentSettings,
       marketingAgentLogs: state.marketingAgentLogs,
+      marketingEconomicAnalyses: state.marketingEconomicAnalyses,
     }),
     [
       state.settings,
@@ -5543,6 +5705,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       state.marketingExperiments,
       state.marketingAgentSettings,
       state.marketingAgentLogs,
+      state.marketingEconomicAnalyses,
     ]
   );
 
@@ -6023,6 +6186,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       approveAiShoeAssessment,
       fetchMarketingOverview,
       runMarketingResearch,
+      fetchMarketingEconomicAnalyses,
+      runMarketingEconomicFrameworkResearch,
+      generateMarketingAiVisual,
       scanMarketingTriggers,
       verifyMarketingSourceUrl,
       decideMarketingRecommendation,
@@ -6195,6 +6361,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       approveAiShoeAssessment,
       fetchMarketingOverview,
       runMarketingResearch,
+      fetchMarketingEconomicAnalyses,
+      runMarketingEconomicFrameworkResearch,
+      generateMarketingAiVisual,
       scanMarketingTriggers,
       verifyMarketingSourceUrl,
       decideMarketingRecommendation,

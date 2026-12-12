@@ -8,6 +8,7 @@ import {
   Globe,
   Layers,
   Lock,
+  Palette,
   RefreshCw,
   Server,
   ShieldCheck,
@@ -15,7 +16,18 @@ import {
   Workflow,
 } from 'lucide-react';
 import { SystemArchitectureDiagrams } from '../components/SystemArchitectureDiagrams';
+import {
+  SubModuleSystemInfoCard,
+  VisionMissionSystemShowcase,
+} from '../components/VisionMissionSystemShowcase';
 import { useReShoes } from '../store/ReShoesContext';
+
+type ArchitectureSubModuleId =
+  | 'ALL'
+  | 'MODERN_DIAGRAM'
+  | 'DESIGN_TOKENS'
+  | 'MODULE_DIRECTORY'
+  | 'AI_SYNTHESIS';
 
 interface ArchitectureResearchSourceItem {
   title: string;
@@ -68,6 +80,7 @@ const FOCUS_AREA_OPTIONS: Array<{ id: string; label: string }> = [
 
 export const SystemArchitectureScreen: React.FC = () => {
   const { state, setCurrentScreen } = useReShoes();
+  const [activeSubModule, setActiveSubModule] = useState<ArchitectureSubModuleId>('ALL');
   const [selectedFocusArea, setSelectedFocusArea] = useState<string>('FULL_ARCHITECTURE');
   const [aiResearch, setAiResearch] = useState<SystemArchitectureAiResearchResult | null>(null);
   const [isLoadingResearch, setIsLoadingResearch] = useState<boolean>(false);
@@ -209,6 +222,21 @@ export const SystemArchitectureScreen: React.FC = () => {
   const activeSources =
     aiResearch && aiResearch.sources.length > 0 ? aiResearch.sources : fallbackSources;
 
+  const activeSubModuleInfoKey = useMemo(() => {
+    switch (activeSubModule) {
+      case 'MODERN_DIAGRAM':
+        return 'arch_sub_modern_diagram';
+      case 'DESIGN_TOKENS':
+        return 'arch_sub_design_tokens';
+      case 'MODULE_DIRECTORY':
+        return 'arch_sub_module_catalog';
+      case 'AI_SYNTHESIS':
+        return 'arch_sub_ai_synthesis';
+      default:
+        return 'arch_sub_modern_diagram';
+    }
+  }, [activeSubModule]);
+
   return (
     <div className="space-y-5 pb-10">
       {/* Top Executive Header */}
@@ -217,13 +245,13 @@ export const SystemArchitectureScreen: React.FC = () => {
           <div className="max-w-3xl">
             <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--brand-gold)]">
               <Workflow className="h-3.5 w-3.5" />
-              <span>Blueprint Sistem &amp; Riset Arsitektur Multi Sumber Berbantuan AI</span>
+              <span>Workflow, Diagram Arsitektur Sistem &amp; Standar Design Token</span>
             </div>
             <h1 className="mt-1.5 text-xl font-extrabold tracking-tight text-[var(--text-primary)] sm:text-2xl">
-              Modul Workflow &amp; Arsitektur Sistem ReShoes Terkini
+              Modul Workflow, Arsitektur Sistem &amp; Design Token Aplikasi
             </h1>
             <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)] sm:text-sm">
-              Dokumentasi hidup yang secara otomatis menyelaraskan diagram alur kerja, topologi penyimpanan Single Source of Truth berkapasitas ratusan megabyte, mesin antrean FIFO lima pasang, dan ekosistem AI terpadu bersama hasil sintesis riset arsitektur multi sumber dalam paragraf bahasa Indonesia yang mengalir jernih.
+              Dokumentasi teknis yang menyajikan diagram visual arsitektur empat lapis standar Design Token antarmuka informasi sistem seluruh modul serta hasil sintesis riset arsitektur multi sumber berbantuan AI dalam bahasa Indonesia yang sederhana persuasif dan mengalir.
             </p>
           </div>
 
@@ -291,14 +319,60 @@ export const SystemArchitectureScreen: React.FC = () => {
           </div>
           <div className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2">
             <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              Performa Antarmuka
+              Sistem Design Token
             </div>
             <div className="mt-0.5 font-mono-num text-sm font-extrabold text-[var(--success)]">
-              Idle Sync &amp; Cache Aktif
+              10 Token · 22 Modul Aktif
             </div>
           </div>
         </div>
+
+        {/* Sub-Module Switcher Tabs */}
+        <div className="mt-4 flex flex-wrap gap-2 border-t border-[var(--border-default)] pt-4">
+          {[
+            { id: 'ALL' as const, label: 'Semua Sub-Modul Teknis', icon: <Sparkles className="h-3.5 w-3.5" /> },
+            { id: 'MODERN_DIAGRAM' as const, label: '1. Diagram Visual Arsitektur Modern', icon: <Workflow className="h-3.5 w-3.5" /> },
+            { id: 'DESIGN_TOKENS' as const, label: '2. Design Token & Identitas Visual', icon: <Palette className="h-3.5 w-3.5" /> },
+            { id: 'MODULE_DIRECTORY' as const, label: '3. Informasi Sistem Tiap Modul & Sub-Modul', icon: <Layers className="h-3.5 w-3.5" /> },
+            { id: 'AI_SYNTHESIS' as const, label: '4. Sintesis AI & Riset Multi Sumber', icon: <Bot className="h-3.5 w-3.5" /> },
+          ].map((tab) => {
+            const active = activeSubModule === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveSubModule(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                  active
+                    ? 'border-[var(--brand-gold)] bg-[var(--brand-gold)] text-[#031827]'
+                    : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
+
+      {/* Contextual Sub-Module System Info Card */}
+      <SubModuleSystemInfoCard subModuleKey={activeSubModuleInfoKey} />
+
+      {/* Diagram Visual Modern, Design Token & Direktori Informasi Sistem Modul */}
+      {activeSubModule !== 'AI_SYNTHESIS' && (
+        <VisionMissionSystemShowcase
+          initialSection={
+            activeSubModule === 'ALL'
+              ? 'ALL'
+              : activeSubModule === 'MODERN_DIAGRAM'
+                ? 'MODERN_DIAGRAM'
+                : activeSubModule === 'DESIGN_TOKENS'
+                  ? 'DESIGN_TOKENS'
+                  : 'MODULE_DIRECTORY'
+          }
+        />
+      )}
 
       {/* Live AI Multi-Source Workflow & Architecture Synthesis Panel */}
       <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5">

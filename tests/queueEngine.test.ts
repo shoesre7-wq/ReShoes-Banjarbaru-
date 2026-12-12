@@ -1014,3 +1014,78 @@ test('TEST 28: QUEUE_DELTA emits tiny row-level patches on claim/start/photo/com
     engine.close();
   }
 });
+
+test('TEST 29: User emails never reset across fresh-tab login sync, default-seed backup restore, or operational clear', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    // 1. Fresh DB with factory placeholder @reshoes.id emails must NOT falsely claim durable data
+    assert.equal(
+      engine.hasDurableWorkshopData(),
+      false,
+      'Fresh DB with only factory placeholder @reshoes.id emails must return hasDurableWorkshopData() === false'
+    );
+
+    // 2. Owner customizes real Gmail addresses for Admin & Technicians
+    engine.upsertWorkshopMember('acc_owner', {
+      id: 'acc_admin',
+      email: 'admin.asli@gmail.com',
+      displayName: 'Admin Asli',
+      role: 'ADMIN',
+      slotCode: 'ADMIN',
+      active: true,
+    });
+    engine.upsertWorkshopMember('acc_owner', {
+      id: 'acc_tek_01',
+      email: 'andi.real@gmail.com',
+      displayName: 'Andi Teknisi',
+      role: 'TECHNICIAN',
+      slotCode: 'TEK-01',
+      linkedTechnicianId: 'tech_01',
+      active: true,
+    });
+    assert.equal(
+      engine.hasDurableWorkshopData(),
+      true,
+      'Custom user emails must be recognized as durable data even at 0 orders'
+    );
+
+    // 3. Fresh browser tab sends factory placeholder emails during login -> MUST NOT overwrite real emails!
+    const freshDefaults = engine.getFullSnapshot().members.map((m) =>
+      m.id === 'acc_admin'
+        ? { ...m, email: 'admin@reshoes.id', updatedAt: Date.now() + 60_000 }
+        : m.id === 'acc_tek_01'
+          ? { ...m, email: 'andi@reshoes.id', updatedAt: Date.now() + 60_000 }
+          : m
+    );
+    engine.syncVerifiedClientDirectory({
+      verifiedEmail: 'andi.real@gmail.com',
+      verifiedUid: 'fb_uid_andi',
+      clientMembers: freshDefaults,
+    });
+    const afterFreshTab = engine.getFullSnapshot().members;
+    assert.equal(afterFreshTab.find((m) => m.id === 'acc_admin')?.email, 'admin.asli@gmail.com');
+    assert.equal(afterFreshTab.find((m) => m.id === 'acc_tek_01')?.email, 'andi.real@gmail.com');
+
+    // 4. Backup restore containing factory placeholder emails MUST preserve existing real custom emails
+    engine.restorePortableBackupWithSession('acc_owner', {
+      snapshot: {
+        orders: [],
+        shoes: [],
+        assignments: [],
+        members: freshDefaults,
+      },
+    });
+    const afterRestore = engine.getFullSnapshot().members;
+    assert.equal(afterRestore.find((m) => m.id === 'acc_admin')?.email, 'admin.asli@gmail.com');
+    assert.equal(afterRestore.find((m) => m.id === 'acc_tek_01')?.email, 'andi.real@gmail.com');
+
+    // 5. Operational data clear MUST keep all customized user emails intact
+    engine.clearAllOperationalData('acc_owner');
+    const afterClear = engine.getFullSnapshot().members;
+    assert.equal(afterClear.find((m) => m.id === 'acc_admin')?.email, 'admin.asli@gmail.com');
+    assert.equal(afterClear.find((m) => m.id === 'acc_tek_01')?.email, 'andi.real@gmail.com');
+  } finally {
+    engine.close();
+  }
+});
+

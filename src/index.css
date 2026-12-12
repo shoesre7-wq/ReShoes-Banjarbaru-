@@ -31,6 +31,10 @@
   --info-bg: #E0F2FE;
   --accent-purple: #6D28D9;
   --accent-purple-bg: #EFEAFA;
+  --font-sans: "Poppins", system-ui, -apple-system, sans-serif;
+  --font-mono-num: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --radius-card: 0.75rem;
+  --space-grid: 0.875rem;
 }
 
 .dark {

@@ -13,6 +13,9 @@ import {
   createDefaultWorkshopMembers,
   DEFAULT_INVENTORY_ITEMS,
   DEFAULT_TECHNICIAN_LEVEL_RATES_RP,
+  hasCustomizedMemberDirectory,
+  isPlaceholderStaffEmail,
+  mergePreservingCustomMemberEmails,
   RESHOES_MASTER_CATALOG,
   WORKSHOP_CLOUD_CONSTANTS,
 } from '../src/data/masterData.ts';
@@ -62,6 +65,7 @@ import type {
   MarketingCampaignDraft,
   MarketingCampaignStatus,
   MarketingChannelType,
+  MarketingEconomicFrameworkReport,
   MarketingExperiment,
   MarketingExperimentStatus,
   MarketingInsight,
@@ -201,6 +205,7 @@ export interface ServerStateSnapshot {
   marketingExperiments: MarketingExperiment[];
   marketingAgentSettings: MarketingAgentSettings;
   marketingAgentLogs: MarketingAgentLog[];
+  marketingEconomicAnalyses: MarketingEconomicFrameworkReport[];
   serverTimestamp: number;
   stateVersion?: number;
   storageEpoch?: string;
@@ -1861,6 +1866,7 @@ export class ProductionQueueEngine {
       marketingExperiments: this.getKv('marketingExperiments', []),
       marketingAgentSettings: this.getKv('marketingAgentSettings', this.defaultMarketingAgentSettings(now)),
       marketingAgentLogs: this.getKv('marketingAgentLogs', []),
+      marketingEconomicAnalyses: this.getKv('marketingEconomicAnalyses', []),
       serverTimestamp: now,
       stateVersion: this.stateVersion,
       storageEpoch: this.storageEpoch,
@@ -2002,14 +2008,33 @@ export class ProductionQueueEngine {
           continue;
         }
 
-        const existingIdx = mergedMembers.findIndex(
-          (m) => m.id === candId || m.email.trim().toLowerCase() === candEmail
+        const existingById = mergedMembers.findIndex((m) => m.id === candId);
+        const existingByEmail = mergedMembers.findIndex(
+          (m) => m.email.trim().toLowerCase() === candEmail
         );
+        const existingIdx = existingByEmail >= 0 ? existingByEmail : existingById;
         const existing = existingIdx >= 0 ? mergedMembers[existingIdx] : undefined;
+
+        // CRITICAL EMAIL-PRESERVATION GUARD:
+        // Never allow factory placeholder emails (@reshoes.id / legacy seeds) from fresh tabs
+        // to overwrite or insert over existing real user emails.
+        if (isPlaceholderStaffEmail(candEmail)) {
+          continue;
+        }
 
         // Protect active Owner record from being overwritten with a different email
         if (existing && existing.role === 'OWNER' && candEmail !== existing.email.trim().toLowerCase()) {
           continue;
+        }
+
+        // Never allow an unauthenticated login payload to overwrite an existing REAL custom email
+        // with a different email just because member.id matched (e.g. acc_admin / acc_tek_01).
+        if (existing) {
+          const existingEmailLower = existing.email.trim().toLowerCase();
+          const existingIsReal = existingEmailLower.length > 0 && !isPlaceholderStaffEmail(existingEmailLower);
+          if (existingIsReal && existingEmailLower !== candEmail) {
+            continue;
+          }
         }
 
         const defaultSlot =
@@ -2741,6 +2766,7 @@ export class ProductionQueueEngine {
       'marketingExperiments',
       'marketingAgentSettings',
       'marketingAgentLogs',
+      'marketingEconomicAnalyses',
     ];
     this.runTx(() => {
       const now = Date.now();
@@ -7083,6 +7109,7 @@ export class ProductionQueueEngine {
       }
 
       const preExistingMembers = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
+      const preExistingInvites = this.getKv<WorkshopInvite[]>('invites', []);
       this.kvCache.clear();
       this.storageEpoch = generateId('ssot_epoch');
       this.db.exec(`
@@ -7165,6 +7192,7 @@ export class ProductionQueueEngine {
         'marketingCampaigns',
         'marketingExperiments',
         'marketingAgentLogs',
+        'marketingEconomicAnalyses',
       ];
       arrayKvKeys.forEach((k) => {
         const val = s[k];
@@ -7198,9 +7226,22 @@ export class ProductionQueueEngine {
         this.setKv('auditLogs', mergeUniqueById(this.getKv<AuditLog[]>('auditLogs', []), localAuditLogs).slice(0, 500), now);
       }
 
-      // Preserve/restore members cleanly and guarantee active Owner continuity
+      // Preserve/restore members cleanly: NEVER let factory placeholder emails overwrite real custom user emails
       let nextMembers: WorkshopMember[] =
-        Array.isArray(s.members) && s.members.length > 0 ? [...s.members] : [...preExistingMembers];
+        Array.isArray(s.members) && s.members.length > 0
+          ? mergePreservingCustomMemberEmails([...s.members], preExistingMembers)
+          : [...preExistingMembers];
+
+      // Preserve existing invites if incoming backup omitted invites while containing only default placeholder members
+      const restoredInvites = this.getKv<WorkshopInvite[]>('invites', []);
+      if (
+        restoredInvites.length === 0 &&
+        preExistingInvites.length > 0 &&
+        !hasCustomizedMemberDirectory(s.members)
+      ) {
+        this.setKv('invites', preExistingInvites, now);
+      }
+
       let sessionMember: WorkshopMember =
         actor ?? nextMembers.find((m) => m.role === 'OWNER' && m.active) ?? createDefaultWorkshopMembers(now)[0];
 
@@ -7601,6 +7642,7 @@ export class ProductionQueueEngine {
         'marketingCampaigns',
         'marketingExperiments',
         'marketingAgentLogs',
+        'marketingEconomicAnalyses',
       ];
 
       for (const k of arrayKvKeys) {
@@ -7860,22 +7902,7 @@ export class ProductionQueueEngine {
       const invites = this.getKv<WorkshopInvite[]>('invites', []);
       if (invites.length > 0) return true;
       const members = this.getKv<WorkshopMember[]>('members', []);
-      const defaultEmails = new Set([
-        'shoesre7@gmail.com',
-        'admin.reshoes@gmail.com',
-        'qc.reshoes@gmail.com',
-        'agus.reshoes@gmail.com',
-        'budi.reshoes@gmail.com',
-        'citra.reshoes@gmail.com',
-      ]);
-      const hasCustomMember = members.some((m) => {
-        const em = typeof m?.email === 'string' ? m.email.trim().toLowerCase() : '';
-        return Boolean(
-          (em && !defaultEmails.has(em)) ||
-            (typeof m?.firebaseUid === 'string' && m.firebaseUid.trim().length > 0)
-        );
-      });
-      if (hasCustomMember) return true;
+      if (hasCustomizedMemberDirectory(members)) return true;
       const customers = this.getKv<Customer[]>('customers', []);
       const opex = this.getKv<OperatingExpense[]>('operatingExpenses', []);
       const cashTx = this.getKv<CashTransaction[]>('cashTransactions', []);
@@ -9597,6 +9624,49 @@ export class ProductionQueueEngine {
         createdAt: now,
       };
       this.setKv('marketingAgentLogs', [item, ...logs].slice(0, 150), now);
+      return this.getFullSnapshot();
+    });
+  }
+
+  getMarketingEconomicAnalyses(actorId: string | undefined): MarketingEconomicFrameworkReport[] {
+    this.requireOwner(actorId);
+    return this.getKv<MarketingEconomicFrameworkReport[]>('marketingEconomicAnalyses', []);
+  }
+
+  saveMarketingEconomicAnalysis(
+    actorId: string | undefined,
+    report: MarketingEconomicFrameworkReport
+  ): ServerStateSnapshot {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const existing = this.getKv<MarketingEconomicFrameworkReport[]>('marketingEconomicAnalyses', []);
+      const idx = existing.findIndex((r) => r.id === report.id);
+      const next =
+        idx >= 0
+          ? existing.map((r, i) => (i === idx ? report : r))
+          : [report, ...existing].slice(0, 12);
+      this.setKv('marketingEconomicAnalyses', next, now);
+
+      const logs = this.getKv<MarketingAgentLog[]>('marketingAgentLogs', []);
+      const logItem: MarketingAgentLog = {
+        id: generateId('mlog'),
+        jobId: report.id,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        action: 'MKT_ECONOMIC_FRAMEWORK_RUN',
+        status: 'SUCCESS',
+        message: `Riset Ekonomi & Framework 7P (${report.regionFocus} • ${report.periodLabel}) tersimpan dengan ${report.economicIndicators.length} indikator ekonomi dan ${report.strategicInsights.length} strategic insights.`,
+        createdAt: now,
+      };
+      this.setKv('marketingAgentLogs', [logItem, ...logs].slice(0, 150), now);
+      this.insertAuditLog(
+        actor,
+        'MKT_ECONOMIC_FRAMEWORK_RUN',
+        'MarketingEconomicFrameworkReport',
+        report.id,
+        `${report.regionFocus} (${report.periodLabel})`
+      );
       return this.getFullSnapshot();
     });
   }

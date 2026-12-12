@@ -1,3 +1,7 @@
+import {
+  hasCustomizedMemberDirectory,
+  mergePreservingCustomMemberEmails,
+} from '../data/masterData';
 import type { PersistedState } from '../types/models';
 import { scrubDummySimulationFromSnapshot } from '../utils/formatters';
 import type { PinRecordEntry } from './firestoreSync';
@@ -43,31 +47,12 @@ function openVaultDb(): Promise<IDBDatabase | null> {
   });
 }
 
-const DEFAULT_BOOTSTRAP_EMAILS = new Set([
-  'shoesre7@gmail.com',
-  'admin.reshoes@gmail.com',
-  'qc.reshoes@gmail.com',
-  'agus.reshoes@gmail.com',
-  'budi.reshoes@gmail.com',
-  'citra.reshoes@gmail.com',
-]);
-
 export function hasDurableMembersOrData(snapshot?: Partial<PersistedState> | null): boolean {
   if (!snapshot || typeof snapshot !== 'object') return false;
   if (Array.isArray(snapshot.orders) && snapshot.orders.length > 0) return true;
   if (Array.isArray(snapshot.invites) && snapshot.invites.length > 0) return true;
   if (Array.isArray(snapshot.customers) && snapshot.customers.length > 0) return true;
-  if (Array.isArray(snapshot.members)) {
-    const hasCustomMember = snapshot.members.some((m) => {
-      const em = typeof m?.email === 'string' ? m.email.trim().toLowerCase() : '';
-      return Boolean(
-        (em && !DEFAULT_BOOTSTRAP_EMAILS.has(em)) ||
-          m?.hasPin ||
-          (typeof m?.firebaseUid === 'string' && m.firebaseUid.trim().length > 0)
-      );
-    });
-    if (hasCustomMember) return true;
-  }
+  if (hasCustomizedMemberDirectory(snapshot.members)) return true;
   return false;
 }
 
@@ -92,25 +77,46 @@ export async function saveStateToIndexedDbVault(params: {
   const allowEmpty = Boolean(params.allowEmptyOverwrite || hadDummyRecords);
 
   try {
+    const existing = await loadStateFromIndexedDbVault();
     if (!hasDurableContent && !allowEmpty) {
-      const existing = await loadStateFromIndexedDbVault();
       if (existing && (existing.ordersCount > 0 || hasDurableMembersOrData(existing.snapshot))) {
         db.close();
         return false;
       }
     }
 
+    // Never allow factory placeholder emails (@reshoes.id) to downgrade existing real user emails in the browser Vault
+    const protectedMembers =
+      existing?.snapshot?.members && Array.isArray(cleanState.members)
+        ? mergePreservingCustomMemberEmails(cleanState.members, existing.snapshot.members)
+        : cleanState.members;
+    const protectedInvites =
+      Array.isArray(cleanState.invites) &&
+      cleanState.invites.length === 0 &&
+      Array.isArray(existing?.snapshot?.invites) &&
+      existing.snapshot.invites.length > 0 &&
+      !hasCustomizedMemberDirectory(cleanState.members)
+        ? existing.snapshot.invites
+        : cleanState.invites;
+    const finalState: PersistedState = {
+      ...cleanState,
+      members: protectedMembers,
+      invites: protectedInvites,
+    };
+    const finalHasDurable =
+      ordersCount > 0 || hasDurableMembersOrData(finalState) || (params.pinRecords?.length ?? 0) > 0;
+
     const payload: DurableVaultPayload = {
       backupFormat: 'RESHOES_FULL_DB_V2',
       version: 2,
       savedAt: Date.now(),
-      workshopName: cleanState.settings?.shopName || 'ReShoes Banjarbaru',
+      workshopName: finalState.settings?.shopName || 'ReShoes Banjarbaru',
       stateVersion: params.stateVersion,
       storageEpoch: params.storageEpoch,
       cloudRevision: params.cloudRevision,
       ordersCount,
       shoesCount,
-      snapshot: cleanState,
+      snapshot: finalState,
       pinRecords: params.pinRecords ?? [],
     };
 
@@ -118,7 +124,7 @@ export async function saveStateToIndexedDbVault(params: {
       const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
       const store = tx.objectStore(IDB_STORE_NAME);
       store.put(payload, IDB_PRIMARY_KEY);
-      if (hasDurableContent) {
+      if (finalHasDurable) {
         store.put(payload, IDB_LAST_GOOD_KEY);
       } else if (allowEmpty) {
         store.delete(IDB_LAST_GOOD_KEY);

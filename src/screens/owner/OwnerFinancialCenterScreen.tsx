@@ -76,6 +76,7 @@ import { CommandCenterFinancialPanel } from './CommandCenterFinancialPanel';
 import { CommandCenterOperationalPanel } from './CommandCenterOperationalPanel';
 import { CommandCenterCustomerAiPanel } from './CommandCenterCustomerAiPanel';
 import { OwnerMarketingScreen } from './OwnerMarketingScreen';
+import { SubModuleSystemInfoCard } from '../../components/VisionMissionSystemShowcase';
 
 export type OwnerCommandSection =
   | 'OVERVIEW'
@@ -589,6 +590,18 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
     { id: 'MARKETING', label: '8. Marketing AI Agent', icon: <Megaphone className="h-3.5 w-3.5" />, badge: pendingMarketingCount },
   ];
 
+  const ownerSubModuleKeyMap: Record<OwnerCommandSection, string> = {
+    OVERVIEW: 'owner_sub_overview',
+    FINANCIAL: 'owner_sub_financial',
+    OPERATIONAL: 'owner_sub_operational',
+    CUSTOMER: 'owner_sub_customer',
+    AI: 'owner_sub_ai',
+    REPORTS: 'owner_sub_reports',
+    SETTINGS: 'owner_sub_settings',
+    MARKETING: 'owner_sub_marketing',
+  };
+  const activeOwnerSubModuleInfoKey = ownerSubModuleKeyMap[activeSection] ?? 'owner_sub_overview';
+
   const handleExportCashFlowCsv = () => {
     downloadCsvFile(
       `reshoes_cashflow_${formatDateInput(Date.now())}.csv`,
@@ -765,6 +778,11 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
           );
         })}
       </div>
+
+      {/* Contextual System Information for Active Technical/BI Sub-Module (intentionally excluded on pure-business Visi & Misi tab) */}
+      {activeOwnerSubModuleInfoKey && (
+        <SubModuleSystemInfoCard subModuleKey={activeOwnerSubModuleInfoKey} />
+      )}
 
       {/* SECTION 1: EXECUTIVE OVERVIEW */}
       {activeSection === 'OVERVIEW' && (

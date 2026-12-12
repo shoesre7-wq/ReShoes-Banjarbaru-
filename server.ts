@@ -41,6 +41,10 @@ import {
 import { collectInternalMarketingData } from './server/marketing/internalDataConnector.ts';
 import { defaultWebResearchProvider } from './server/marketing/webResearchConnector.ts';
 import { runMarketingResearchAnalysis } from './server/marketing/marketingAnalysisEngine.ts';
+import {
+  generateCustomAiVisualBlueprint,
+  runEconomicAndFrameworkResearch,
+} from './server/marketing/economicAndFrameworkEngine.ts';
 import { generateId } from './src/utils/formatters.ts';
 import { computeFullAnalytics } from './src/domain/financialEngine.ts';
 import {
@@ -943,6 +947,7 @@ app.post('/api/members', (req, res) => {
   try {
     const snapshot = queueEngine.upsertWorkshopMember(ownerOrActorIdFromReq(req), req.body);
     broadcastSnapshot('member:saved', snapshot);
+    void flushBackendPersistence('member_email_saved', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -953,6 +958,7 @@ app.post('/api/invites', (req, res) => {
   try {
     const snapshot = queueEngine.createEmailInvite(ownerOrActorIdFromReq(req), req.body);
     broadcastSnapshot('invite:created', snapshot);
+    void flushBackendPersistence('invite_email_saved', { pushSupabase: true });
     res.status(201).json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -963,6 +969,7 @@ app.delete('/api/invites/:id', (req, res) => {
   try {
     const snapshot = queueEngine.revokeEmailInvite(ownerOrActorIdFromReq(req), req.params.id);
     broadcastSnapshot('invite:revoked', snapshot);
+    void flushBackendPersistence('invite_revoked', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -974,6 +981,7 @@ app.patch('/api/members/:id/pin', (req, res) => {
     const { pin } = (req.body as { pin?: string }) ?? {};
     const snapshot = queueEngine.setMemberPin(ownerOrActorIdFromReq(req), req.params.id, String(pin ?? ''));
     broadcastSnapshot('member:pin_updated', snapshot);
+    void flushBackendPersistence('member_pin_saved', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2888,6 +2896,84 @@ app.put('/api/owner/marketing/settings', (req, res) => {
   }
 });
 
+app.get('/api/owner/marketing/economic-framework/latest', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const reports = queueEngine.getMarketingEconomicAnalyses(session.memberId);
+    res.json({ reports });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/marketing/economic-framework/run', async (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  if (!checkAiRateLimit(session.memberId, res)) return;
+  try {
+    const body = (req.body || {}) as {
+      periodFilter?: FinancialPeriodFilter;
+      regionFocus?: string;
+      economicFocus?: string;
+      customBrief?: string;
+    };
+    const snap = queueEngine.getFullSnapshot();
+    const actor = snap.members.find((m) => m.id === session.memberId);
+    const result = await runEconomicAndFrameworkResearch({
+      engine: queueEngine,
+      actorId: session.memberId,
+      actorName: actor?.displayName || 'Owner ReShoes',
+      periodFilter: parsePeriodFilterParam(body.periodFilter),
+      regionFocus: typeof body.regionFocus === 'string' ? body.regionFocus.slice(0, 140) : undefined,
+      economicFocus: typeof body.economicFocus === 'string' ? body.economicFocus.slice(0, 320) : undefined,
+      customBrief: typeof body.customBrief === 'string' ? body.customBrief.slice(0, 600) : undefined,
+    });
+    broadcastSnapshot('marketing:economic_framework_completed', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/marketing/economic-framework/generate-visual', async (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  if (!checkAiRateLimit(session.memberId, res)) return;
+  try {
+    const body = (req.body || {}) as {
+      reportId?: string;
+      visualType?:
+        | '7P_RADAR_BLUEPRINT'
+        | 'ECONOMIC_IMPACT_MATRIX'
+        | 'SWOT_TOWS_MAP'
+        | 'GROWTH_SCENARIO_CHART'
+        | 'CUSTOMER_AIDA_FUNNEL';
+      customBrief?: string;
+    };
+    const allowedTypes = new Set([
+      '7P_RADAR_BLUEPRINT',
+      'ECONOMIC_IMPACT_MATRIX',
+      'SWOT_TOWS_MAP',
+      'GROWTH_SCENARIO_CHART',
+      'CUSTOMER_AIDA_FUNNEL',
+    ]);
+    const visualType =
+      body.visualType && allowedTypes.has(body.visualType) ? body.visualType : '7P_RADAR_BLUEPRINT';
+    const result = await generateCustomAiVisualBlueprint({
+      engine: queueEngine,
+      actorId: session.memberId,
+      reportId: String(body.reportId || ''),
+      visualType,
+      customBrief: typeof body.customBrief === 'string' ? body.customBrief.slice(0, 400) : undefined,
+    });
+    broadcastSnapshot('marketing:economic_visual_generated', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
 app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   if (!req.path.startsWith('/api')) {
     next(err);
@@ -2952,7 +3038,12 @@ async function runSupabaseStartupLifecycle(): Promise<void> {
     if (!isSupabaseBackupConfigured()) return;
     if (queueEngine.freshDatabaseOnBoot || !queueEngine.hasDurableWorkshopData()) {
       const latest = await fetchLatestPopulatedSupabaseBackup(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID);
-      if (latest && (latest.payload.snapshot.orders.length > 0 || (latest.payload.pinRecords?.length ?? 0) > 0)) {
+      if (
+        latest &&
+        (latest.payload.snapshot.orders.length > 0 ||
+          (latest.payload.pinRecords?.length ?? 0) > 0 ||
+          hasMirrorDurableStaffOrData(latest.payload.snapshot))
+      ) {
         queueEngine.restoreSystemBackupPayload(
           latest.payload,
           `Auto-restore Supabase pasca update (${latest.summary.backupLabel})`

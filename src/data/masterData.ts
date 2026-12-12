@@ -790,6 +790,148 @@ export function createDefaultWorkshopMembers(now = Date.now()): WorkshopMember[]
   ];
 }
 
+/**
+ * Canonical set of factory-seeded placeholder staff emails (current & legacy).
+ * Used everywhere (server SQLite, local SSOT mirror, IndexedDB Vault, Firestore sync)
+ * to distinguish untouched factory placeholders from real user emails configured by Owner.
+ */
+export const DEFAULT_PLACEHOLDER_STAFF_EMAILS: ReadonlySet<string> = new Set([
+  'admin@reshoes.id',
+  'andi@reshoes.id',
+  'budi@reshoes.id',
+  'citra@reshoes.id',
+  'dimas@reshoes.id',
+  // Legacy factory placeholder seeds
+  'admin.reshoes@gmail.com',
+  'qc.reshoes@gmail.com',
+  'agus.reshoes@gmail.com',
+  'budi.reshoes@gmail.com',
+  'citra.reshoes@gmail.com',
+]);
+
+export const DEFAULT_BOOTSTRAP_MEMBER_EMAILS: ReadonlySet<string> = new Set([
+  WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL.toLowerCase(),
+  ...DEFAULT_PLACEHOLDER_STAFF_EMAILS,
+]);
+
+export function isPlaceholderStaffEmail(email: string | null | undefined): boolean {
+  const clean = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  return clean.length > 0 && DEFAULT_PLACEHOLDER_STAFF_EMAILS.has(clean);
+}
+
+export function isDefaultBootstrapEmail(email: string | null | undefined): boolean {
+  const clean = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  return clean.length > 0 && DEFAULT_BOOTSTRAP_MEMBER_EMAILS.has(clean);
+}
+
+export function hasCustomizedMemberDirectory(
+  members: Array<Partial<WorkshopMember>> | null | undefined
+): boolean {
+  if (!Array.isArray(members) || members.length === 0) return false;
+  return members.some((m) => {
+    if (!m || typeof m !== 'object') return false;
+    const em = typeof m.email === 'string' ? m.email.trim().toLowerCase() : '';
+    return Boolean(
+      (em && !isDefaultBootstrapEmail(em)) ||
+        m.hasPin ||
+        (typeof m.firebaseUid === 'string' && m.firebaseUid.trim().length > 0)
+    );
+  });
+}
+
+export function countCustomizedMemberEmails(
+  members: Array<Partial<WorkshopMember>> | null | undefined
+): number {
+  if (!Array.isArray(members) || members.length === 0) return 0;
+  let count = 0;
+  for (const m of members) {
+    if (!m || typeof m !== 'object') continue;
+    const em = typeof m.email === 'string' ? m.email.trim().toLowerCase() : '';
+    if (em && !isDefaultBootstrapEmail(em)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Merges incoming member list against existing members so factory placeholder emails
+ * (@reshoes.id / legacy seeds) NEVER downgrade or reset real custom user emails.
+ */
+export function mergePreservingCustomMemberEmails(
+  incoming: WorkshopMember[],
+  existing: WorkshopMember[]
+): WorkshopMember[] {
+  if (!Array.isArray(existing) || existing.length === 0) {
+    return Array.isArray(incoming) ? [...incoming] : [];
+  }
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return [...existing];
+  }
+
+  const existingById = new Map<string, WorkshopMember>();
+  for (const m of existing) {
+    if (m?.id) existingById.set(m.id, m);
+  }
+
+  const incomingHasCustom = hasCustomizedMemberDirectory(incoming);
+  const existingHasCustom = hasCustomizedMemberDirectory(existing);
+
+  const merged: WorkshopMember[] = incoming.map((inc) => {
+    const prev = existingById.get(inc.id);
+    if (!prev) return inc;
+
+    const prevEmail = (prev.email ?? '').trim().toLowerCase();
+    const incEmail = (inc.email ?? '').trim().toLowerCase();
+    const prevIsReal = prevEmail.length > 0 && !isPlaceholderStaffEmail(prevEmail);
+    const incIsPlaceholder = isPlaceholderStaffEmail(incEmail);
+
+    // Never allow a factory placeholder email to overwrite a real customized user email
+    if (prevIsReal && incIsPlaceholder) {
+      return {
+        ...inc,
+        email: prev.email,
+        displayName: prev.displayName || inc.displayName,
+        firebaseUid: prev.firebaseUid ?? inc.firebaseUid ?? null,
+        hasPin: prev.hasPin || inc.hasPin,
+        pinUpdatedAt: prev.pinUpdatedAt ?? inc.pinUpdatedAt ?? null,
+        updatedAt: Math.max(prev.updatedAt ?? 0, inc.updatedAt ?? 0),
+      };
+    }
+
+    // Preserve linked firebaseUid if incoming record omitted it for the same email
+    if (prevEmail === incEmail && prev.firebaseUid && !inc.firebaseUid) {
+      return {
+        ...inc,
+        firebaseUid: prev.firebaseUid,
+      };
+    }
+    return inc;
+  });
+
+  // If incoming is purely factory defaults while existing already has extra custom-email users, preserve them
+  if (!incomingHasCustom && existingHasCustom) {
+    const mergedIds = new Set(merged.map((m) => m.id));
+    const mergedEmails = new Set(merged.map((m) => (m.email ?? '').trim().toLowerCase()));
+    for (const prev of existing) {
+      const prevEmail = (prev.email ?? '').trim().toLowerCase();
+      if (
+        prev.id &&
+        !mergedIds.has(prev.id) &&
+        prevEmail &&
+        !isPlaceholderStaffEmail(prevEmail) &&
+        !mergedEmails.has(prevEmail)
+      ) {
+        merged.push(prev);
+        mergedIds.add(prev.id);
+        mergedEmails.add(prevEmail);
+      }
+    }
+  }
+
+  return merged;
+}
+
 export function createDefaultOwnerTarget(now = Date.now()): OwnerFinancialTarget {
   return {
     id: 'target_default',

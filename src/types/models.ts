@@ -1352,7 +1352,8 @@ export type AppScreenId =
   | 'owner_financial_center'
   | 'owner_marketing'
   | 'uwsae_audit'
-  | 'system_architecture';
+  | 'system_architecture'
+  | 'company_vision_mission';
 
 export interface ShoeUpdateInput {
   id: string;
@@ -1896,6 +1897,7 @@ export interface PersistedState {
   marketingExperiments?: MarketingExperiment[];
   marketingAgentSettings?: MarketingAgentSettings;
   marketingAgentLogs?: MarketingAgentLog[];
+  marketingEconomicAnalyses?: MarketingEconomicFrameworkReport[];
 }
 
 // =========================================================================
@@ -2134,6 +2136,137 @@ export interface MarketingAgentLog {
   message: string;
   createdAt: number;
 }
+
+export type EconomicImpactDirection = 'PELUANG' | 'RISIKO' | 'NETRAL';
+
+export interface EconomicIndicatorInsight {
+  id: string;
+  indicatorName: string;
+  category: string;
+  currentCondition: string;
+  direction: EconomicImpactDirection;
+  economicPressureScore: number;
+  businessImpactScore: number;
+  businessLinkageNarrative: string;
+  recommendedResponse: string;
+}
+
+export interface EconomicStrategicInsight {
+  id: string;
+  title: string;
+  horizon: 'JANGKA_PENDEK' | 'JANGKA_MENENGAH' | 'JANGKA_PANJANG';
+  horizonLabel: string;
+  priorityScore: number;
+  economicDriver: string;
+  strategicRationale: string;
+  concreteAction: string;
+  expectedImpactMetric: string;
+}
+
+export interface Marketing7PItem {
+  pillar: 'Product' | 'Price' | 'Place' | 'Promotion' | 'People' | 'Process' | 'Physical Evidence';
+  indonesianLabel: string;
+  currentScore: number;
+  targetScore: number;
+  liveContextMetric: string;
+  currentDiagnosisNarrative: string;
+  actionPlanNarrative: string;
+}
+
+export interface MarketingStpFramework {
+  segmentation: string;
+  targeting: string;
+  positioning: string;
+  valuePropositionNarrative: string;
+}
+
+export interface MarketingSwotTows {
+  strengths: string[];
+  weaknesses: string[];
+  opportunities: string[];
+  threats: string[];
+  soStrategy: string;
+  stStrategy: string;
+  woStrategy: string;
+  wtStrategy: string;
+}
+
+export interface MarketingAidaStage {
+  stage: 'Awareness' | 'Interest' | 'Desire' | 'Action' | 'Retention';
+  indonesianLabel: string;
+  currentHealthScore: number;
+  bottleneck: string;
+  tacticalPlay: string;
+  targetKpi: string;
+}
+
+export interface AiScenarioProjectionPoint {
+  scenario: 'Konservatif' | 'Moderat' | 'Ekspansif';
+  projectedOrders: number;
+  projectedRevenueRp: number;
+  projectedMarginPct: number;
+  keyAssumption: string;
+}
+
+export interface AiVisualFlowNode {
+  stage: 'EKONOMI' | 'KONDISI_BISNIS' | 'FRAMEWORK_7P' | 'DAMPAK_STRATEGIS';
+  title: string;
+  metricBadge: string;
+  summary: string;
+}
+
+export interface AiGeneratedCustomVisual {
+  id: string;
+  visualType: '7P_RADAR_BLUEPRINT' | 'ECONOMIC_IMPACT_MATRIX' | 'SWOT_TOWS_MAP' | 'GROWTH_SCENARIO_CHART' | 'CUSTOMER_AIDA_FUNNEL';
+  headline: string;
+  subtitle: string;
+  executiveCallout: string;
+  keyMetrics: Array<{ label: string; value: string; tone: 'gold' | 'success' | 'info' | 'warning' }>;
+  chartBars: Array<{ label: string; currentVal: number; targetVal: number; note: string }>;
+  strategicTakeaways: string[];
+  generatedAt: number;
+}
+
+export interface EconomicGroundedSource {
+  title: string;
+  url: string;
+  domain: string;
+}
+
+export interface MarketingEconomicFrameworkReport {
+  id: string;
+  periodFilter: FinancialPeriodFilter;
+  periodLabel: string;
+  regionFocus: string;
+  economicFocus: string;
+  generatedAt: number;
+  modelUsed: string;
+  liveBusinessSnapshot: {
+    ordersCount: number;
+    shoesCount: number;
+    recognizedRevenueRp: number;
+    averageOrderValueRp: number;
+    contributionMarginPct: number | null;
+    repeatRatePct: number | null;
+    utilizationPct: number;
+    reworkRatePct: number;
+    activeTechniciansCount: number;
+    topServiceName: string;
+  };
+  executiveEconomicSummary: string;
+  businessConnectionSynthesis: string;
+  economicIndicators: EconomicIndicatorInsight[];
+  strategicInsights: EconomicStrategicInsight[];
+  marketingMix7P: Marketing7PItem[];
+  stpFramework: MarketingStpFramework;
+  swotTows: MarketingSwotTows;
+  aidaJourney: MarketingAidaStage[];
+  aiVisualFlowNodes: AiVisualFlowNode[];
+  scenarioProjections: AiScenarioProjectionPoint[];
+  customVisuals: AiGeneratedCustomVisual[];
+  groundedSources: EconomicGroundedSource[];
+}
+
 
 
 

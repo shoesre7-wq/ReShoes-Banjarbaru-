@@ -23,7 +23,7 @@ import {
   QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
+import { isPlaceholderStaffEmail, WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
 import type {
   AppRole,
   ArchiveBatch,
@@ -1267,6 +1267,7 @@ export function reassembleLedgerShards(
 
 const knownDocPaths = new Set<string>();
 const knownArchivedPaths = new Set<string>();
+const knownCloudMemberEmails = new Map<string, string>();
 const syncedDigests = new Map<string, string>();
 let hydratedSessionKey: string | null = null;
 let cloudRevisionCounter = 0;
@@ -1274,6 +1275,7 @@ let cloudRevisionCounter = 0;
 export function resetFirestoreSyncCache(): void {
   knownDocPaths.clear();
   knownArchivedPaths.clear();
+  knownCloudMemberEmails.clear();
   syncedDigests.clear();
   hydratedSessionKey = null;
 }
@@ -1894,6 +1896,9 @@ function computeHydratedUpdateDigest(
 
 function recordHydratedDoc(subCollection: string, path: string, data: Record<string, unknown>, role: AppRole): void {
   knownDocPaths.add(path);
+  if (subCollection === 'members' && typeof data.email === 'string') {
+    knownCloudMemberEmails.set(path, data.email.trim().toLowerCase());
+  }
   if (data.status === 'ARCHIVED') {
     knownArchivedPaths.add(path);
   } else {
@@ -2142,6 +2147,16 @@ export async function syncWorkshopStateToFirestore(
 
       const memberFields = buildMemberRecordFields(member, workshopId, uid);
       const memberPath = `workshops/${workshopId}/members/${memberFields.id}`;
+      const incomingEmailStr = String(memberFields.email ?? '').trim().toLowerCase();
+      const existingCloudEmail = knownCloudMemberEmails.get(memberPath);
+      const cloudHasRealEmail =
+        Boolean(existingCloudEmail) && !isPlaceholderStaffEmail(existingCloudEmail);
+      // CRITICAL GUARD: Never overwrite a real custom email already saved in Firestore with a factory placeholder email
+      if (cloudHasRealEmail && isPlaceholderStaffEmail(incomingEmailStr)) {
+        desiredPaths.add(memberPath);
+        continue;
+      }
+      knownCloudMemberEmails.set(memberPath, incomingEmailStr);
       enqueueRecord(memberPath, memberFields, {
         uid: memberFields.uid,
         email: memberFields.email,
@@ -2818,7 +2833,7 @@ export async function syncWorkshopStateToFirestore(
     }
   }
 
-  // 6. On forceFull or delete by OWNER: prune stale documents removed locally (orders, shoes, assignments, photos, customers, ledgerRecords, members)
+  // 6. On forceFull or delete by OWNER: prune stale operational docs (NEVER auto-delete members/emails!)
   let deletedCount = 0;
   if (role === 'OWNER' && params.forceFull) {
     const deletablePrefixes = [
@@ -2828,7 +2843,6 @@ export async function syncWorkshopStateToFirestore(
       `workshops/${workshopId}/photos/`,
       `workshops/${workshopId}/customers/`,
       `workshops/${workshopId}/ledgerRecords/`,
-      `workshops/${workshopId}/members/`,
     ];
     for (const existingPath of Array.from(knownDocPaths)) {
       if (deletablePrefixes.some((pfx) => existingPath.startsWith(pfx)) && !desiredPaths.has(existingPath)) {
@@ -2898,12 +2912,25 @@ export async function deleteOrderDocsFromFirestore(
   await commitWriteOps(ops);
 }
 
+export async function deleteMemberDocFromFirestore(
+  memberId: string,
+  workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): Promise<void> {
+  const access = await resolveVerifiedRoleForCurrentUser(workshopId);
+  if (access.effectiveRole !== 'OWNER') return;
+  const safeId = toSafeFirestoreId(memberId, 'acc');
+  const mPath = `workshops/${workshopId}/members/${safeId}`;
+  await deleteSingleDocFromFirestore(mPath);
+  knownCloudMemberEmails.delete(mPath);
+}
+
 export async function deleteSingleDocFromFirestore(path: string): Promise<void> {
   const segments = path.split('/');
   if (segments.length < 2) return;
   try {
     await deleteDoc(doc(db, segments[0], ...segments.slice(1)));
     knownDocPaths.delete(path);
+    knownCloudMemberEmails.delete(path);
     syncedDigests.delete(path);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);

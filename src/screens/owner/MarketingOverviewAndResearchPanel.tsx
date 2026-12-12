@@ -31,7 +31,8 @@ export type MarketingSubmenuId =
   | 'EXPERIMENTS'
   | 'KPI'
   | 'SOURCES'
-  | 'SETTINGS';
+  | 'SETTINGS'
+  | 'ECONOMIC_FRAMEWORK';
 
 const CLAIM_META: Record<MarketingClaimLabel, { label: string; tone: 'success' | 'info' | 'warning' | 'error' | 'neutral' }> = {
   FACT: { label: 'Fakta Terverifikasi', tone: 'success' },

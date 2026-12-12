@@ -9,6 +9,7 @@ import {
   CheckCheck,
   CheckCircle2,
   ClipboardList,
+  Compass,
   Crown,
   DollarSign,
   FileText,
@@ -42,6 +43,7 @@ import {
   ProductionNotification,
 } from '../types/models';
 import { formatCompactNotificationTime } from '../utils/formatters';
+import { ModuleSystemInfoBanner } from './VisionMissionSystemShowcase';
 
 interface NavEntry {
   id: AppScreenId;
@@ -103,6 +105,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       pos_crm: true,
       catalog_team: false,
       owner_bi: true,
+      company_profile: true,
       reports_sys: false,
     };
   });
@@ -220,6 +223,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         ],
       },
       {
+        key: 'company_profile',
+        label: 'Profil & Visi Misi Usaha',
+        defaultOpen: true,
+        items: [
+          {
+            id: 'company_vision_mission',
+            label: 'Visi & Misi Perusahaan',
+            icon: <Compass className="h-4 w-4 text-[var(--brand-gold)]" />,
+          },
+        ],
+      },
+      {
         key: 'reports_sys',
         label: 'Laporan, Arsip & Sistem',
         defaultOpen: false,
@@ -228,7 +243,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           { id: 'reports', label: 'Laporan Operasional', icon: <FileText className="h-4 w-4" />, managerOnly: true },
           { id: 'archive', label: 'Arsip & Reset Bulanan', icon: <Archive className="h-4 w-4" />, managerOnly: true },
           { id: 'uwsae_audit', label: 'UWSAE Audit Engine', icon: <Activity className="h-4 w-4" />, managerOnly: true },
-          { id: 'system_architecture', label: 'Workflow & Framework', icon: <GitBranch className="h-4 w-4" /> },
+          { id: 'system_architecture', label: 'Workflow & Arsitektur Sistem', icon: <GitBranch className="h-4 w-4" /> },
           { id: 'audit_profile', label: 'Akun, Tema & Audit', icon: <ShieldCheck className="h-4 w-4" /> },
         ],
       },
@@ -778,6 +793,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           )}
 
           <main className="mx-auto w-full max-w-7xl flex-1 px-2.5 pb-20 pt-2.5 sm:px-4 sm:pt-4 lg:px-6 lg:pb-8 lg:pt-5">
+            {currentScreen !== 'company_vision_mission' && (
+              <ModuleSystemInfoBanner
+                screenId={currentScreen}
+                onOpenSystemArchitecture={() => navigate('system_architecture')}
+              />
+            )}
             {children}
           </main>
 

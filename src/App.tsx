@@ -48,6 +48,9 @@ const SystemAuditEngineScreen = lazy(() =>
 const SystemArchitectureScreen = lazy(() =>
   import('./screens/SystemArchitectureScreen').then((m) => ({ default: m.SystemArchitectureScreen }))
 );
+const CompanyVisionMissionScreen = lazy(() =>
+  import('./screens/CompanyVisionMissionScreen').then((m) => ({ default: m.CompanyVisionMissionScreen }))
+);
 
 const ScreenLoader: React.FC = () => (
   <div className="flex min-h-[240px] items-center justify-center p-6">
@@ -218,6 +221,8 @@ const ReShoesRouter: React.FC = () => {
         return <SystemAuditEngineScreen />;
       case 'system_architecture':
         return <SystemArchitectureScreen />;
+      case 'company_vision_mission':
+        return <CompanyVisionMissionScreen />;
       default:
         return <DashboardScreen />;
     }
