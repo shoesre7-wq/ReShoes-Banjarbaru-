@@ -47,12 +47,38 @@ function openVaultDb(): Promise<IDBDatabase | null> {
   });
 }
 
+const DEFAULT_CASH_ACCOUNT_IDS = new Set(['cash_acc_drawer', 'cash_acc_bank', 'cash_acc_qris']);
+
+function hasCustomizedCashAccounts(cashAccounts?: PersistedState['cashAccounts']): boolean {
+  if (!Array.isArray(cashAccounts) || cashAccounts.length === 0) return false;
+  if (cashAccounts.length > 3) return true;
+  return cashAccounts.some(
+    (acc) =>
+      Boolean(acc?.id && !DEFAULT_CASH_ACCOUNT_IDS.has(acc.id)) ||
+      Math.round(Number(acc?.openingBalanceRp ?? 0)) > 0
+  );
+}
+
 export function hasDurableMembersOrData(snapshot?: Partial<PersistedState> | null): boolean {
   if (!snapshot || typeof snapshot !== 'object') return false;
   if (Array.isArray(snapshot.orders) && snapshot.orders.length > 0) return true;
   if (Array.isArray(snapshot.invites) && snapshot.invites.length > 0) return true;
   if (Array.isArray(snapshot.customers) && snapshot.customers.length > 0) return true;
   if (Array.isArray(snapshot.sopDocuments) && snapshot.sopDocuments.length > 0) return true;
+  if (Array.isArray(snapshot.operatingExpenses) && snapshot.operatingExpenses.length > 0) return true;
+  if (Array.isArray(snapshot.otherFinancialEntries) && snapshot.otherFinancialEntries.length > 0) return true;
+  if (Array.isArray(snapshot.cashTransactions) && snapshot.cashTransactions.length > 0) return true;
+  if (Array.isArray(snapshot.financialBudgets) && snapshot.financialBudgets.length > 0) return true;
+  if (Array.isArray(snapshot.budgetRevisions) && snapshot.budgetRevisions.length > 0) return true;
+  if (Array.isArray(snapshot.financialSnapshots) && snapshot.financialSnapshots.length > 0) return true;
+  if (Array.isArray(snapshot.inventoryMovements) && snapshot.inventoryMovements.length > 0) return true;
+  if (Array.isArray(snapshot.pairInventoryUsage) && snapshot.pairInventoryUsage.length > 0) return true;
+  if (Array.isArray(snapshot.materialConsumptionRecords) && snapshot.materialConsumptionRecords.length > 0) return true;
+  if (Array.isArray(snapshot.payrolls) && snapshot.payrolls.length > 0) return true;
+  if (Array.isArray(snapshot.payrollPayments) && snapshot.payrollPayments.length > 0) return true;
+  if (Array.isArray(snapshot.adjustments) && snapshot.adjustments.length > 0) return true;
+  if (Array.isArray(snapshot.paymentTransactions) && snapshot.paymentTransactions.length > 0) return true;
+  if (hasCustomizedCashAccounts(snapshot.cashAccounts)) return true;
   if (hasCustomizedMemberDirectory(snapshot.members)) return true;
   return false;
 }
@@ -75,7 +101,7 @@ export async function saveStateToIndexedDbVault(params: {
   const ordersCount = Array.isArray(cleanState.orders) ? cleanState.orders.length : 0;
   const shoesCount = Array.isArray(cleanState.shoes) ? cleanState.shoes.length : 0;
   const hasDurableContent = ordersCount > 0 || hasDurableMembersOrData(cleanState) || (params.pinRecords?.length ?? 0) > 0;
-  const allowEmpty = Boolean(params.allowEmptyOverwrite || hadDummyRecords);
+  const allowEmpty = Boolean(params.allowEmptyOverwrite || (hadDummyRecords && !hasDurableContent));
 
   try {
     const existing = await loadStateFromIndexedDbVault();

@@ -516,7 +516,7 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
     }
   };
 
-  const handleSaveOpex = (e: React.FormEvent) => {
+  const handleSaveOpex = async (e: React.FormEvent) => {
     e.preventDefault();
     const amt = opexAmount;
     if (!opexTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
@@ -524,7 +524,7 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
       return;
     }
     const cat = OPEX_CATEGORIES.find((c) => c.code === opexCatCode) ?? OPEX_CATEGORIES[0];
-    saveOpex({
+    const res = await saveOpex({
       expenseDateMillis: parseDateInput(opexDateStr),
       categoryCode: cat.code,
       categoryName: cat.label,
@@ -536,6 +536,7 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
       receiptImageDataUrl: opexReceiptUrl,
       status: opexStatus,
     });
+    if (!res.ok) return;
     setOpexTitle('');
     setOpexDesc('');
     setOpexAmount(0);
@@ -544,20 +545,21 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
     setOpexModalOpen(false);
   };
 
-  const handleSaveOtherEntry = (e: React.FormEvent) => {
+  const handleSaveOtherEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     const amt = otherAmount;
     if (!otherTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
       showToast('Judul & nominal > Rp0 wajib diisi.', 'warning');
       return;
     }
-    saveOtherFinancialEntry({
+    const res = await saveOtherFinancialEntry({
       entryDateMillis: parseDateInput(otherDateStr),
       entryType: otherType,
       title: otherTitle.trim(),
       notes: otherNotes.trim() || null,
       amountRp: Math.round(amt),
     });
+    if (!res.ok) return;
     setOtherTitle('');
     setOtherAmount(0);
     setOtherNotes('');

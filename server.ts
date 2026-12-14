@@ -325,7 +325,9 @@ async function flushBackendPersistence(
       hasPendingSsotChanges(currentVersion) ||
       reason === 'shutdown' ||
       reason === 'client_flush' ||
-      reason === 'live_1min_autobackup'
+      reason === 'live_1min_autobackup' ||
+      reason === 'demo:cleared' ||
+      reason === 'operational:cleared'
     ) {
       const cp = queueEngine.checkpointDatabase();
       if (cp.ok) {
@@ -1010,6 +1012,7 @@ app.post('/api/state/sync', (req, res) => {
     }) ?? {};
     const snapshot = queueEngine.syncNonQueueCollections(actorIdFromReq(req), body.patch ?? {}, body.auditEntry);
     broadcastSnapshot('state:patch', snapshot);
+    void flushBackendPersistence('kv_patch_synced', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1137,6 +1140,7 @@ app.patch('/api/shoes/:id/financials', (req, res) => {
     const { posPriceRp, directMaterialCostRp } = req.body as { posPriceRp: number; directMaterialCostRp: number };
     const snapshot = queueEngine.updateShoeFinancials(actorIdFromReq(req), req.params.id, Number(posPriceRp), Number(directMaterialCostRp));
     broadcastSnapshot('shoe:financials', snapshot);
+    void flushBackendPersistence('shoe_financials_updated', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1179,6 +1183,7 @@ app.post('/api/shoes/:id/inventory', (req, res) => {
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('shoe:inventory', snapshot);
+    void flushBackendPersistence('shoe_inventory_added', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1196,6 +1201,7 @@ app.patch('/api/inventory-usage/:id/status', (req, res) => {
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('inventory_usage:status', snapshot);
+    void flushBackendPersistence('inventory_usage_status_updated', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1541,6 +1547,7 @@ app.post('/api/demo/clear', (req, res) => {
   try {
     const snapshot = queueEngine.clearAllOperationalData(actorIdFromReq(req));
     broadcastSnapshot('demo:cleared', snapshot);
+    void flushBackendPersistence('demo:cleared', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1797,7 +1804,7 @@ app.post('/api/ssot/pull-remote', async (req, res) => {
     }
 
     const localMirror = readLocalSsotMirror();
-    if (localMirror.found && localMirror.snapshot && localMirror.ordersCount > 0) {
+    if (localMirror.found && localMirror.snapshot && (localMirror.ordersCount > 0 || hasMirrorDurableStaffOrData(localMirror.snapshot))) {
       const restored = queueEngine.restorePortableBackup(actorIdFromReq(req), {
         snapshot: localMirror.snapshot,
       });
@@ -1826,6 +1833,7 @@ app.post('/api/payroll/generate', (req, res) => {
     const { periodMonth } = req.body as { periodMonth: string };
     const result = queueEngine.generateMonthlyPayroll(actorIdFromReq(req), periodMonth);
     broadcastSnapshot('payroll:generated', result.snapshot);
+    void flushBackendPersistence('payroll_generated', { pushSupabase: true });
     res.json(result);
   } catch (err) {
     handleRouteError(res, err);
@@ -1836,6 +1844,7 @@ app.post('/api/payroll/payment', (req, res) => {
   try {
     const snapshot = queueEngine.recordPayrollPayment(actorIdFromReq(req), req.body);
     broadcastSnapshot('payroll:payment', snapshot);
+    void flushBackendPersistence('payroll_payment_recorded', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1847,6 +1856,7 @@ app.post('/api/payroll/reset-period', (req, res) => {
     const { periodMonth } = (req.body as { periodMonth?: string }) ?? {};
     const snapshot = queueEngine.resetPeriodPayroll(actorIdFromReq(req), String(periodMonth ?? ''));
     broadcastSnapshot('payroll:period_reset', snapshot);
+    void flushBackendPersistence('payroll_period_reset', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1863,6 +1873,7 @@ app.patch('/api/payroll/earning/:id', (req, res) => {
       reason
     );
     broadcastSnapshot('payroll:earning_updated', snapshot);
+    void flushBackendPersistence('payroll_earning_updated', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1881,6 +1892,7 @@ app.patch('/api/payroll/:id', (req, res) => {
     }) ?? {};
     const snapshot = queueEngine.updatePayroll(actorIdFromReq(req), req.params.id, body);
     broadcastSnapshot('payroll:updated', snapshot);
+    void flushBackendPersistence('payroll_updated', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1893,6 +1905,7 @@ app.post('/api/payroll/:id/reset', (req, res) => {
     const safeMode = mode === 'DELETE' ? 'DELETE' : 'RECALCULATE';
     const snapshot = queueEngine.resetPayroll(actorIdFromReq(req), req.params.id, safeMode);
     broadcastSnapshot('payroll:reset', snapshot);
+    void flushBackendPersistence('payroll_reset', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2130,11 +2143,69 @@ app.get('/api/owner/bi/overview', (req, res) => {
   }
 });
 
+// Atomic OPEX & Non-Operational Financial Endpoints (Owner / Admin / QC Managers)
+app.post('/api/owner/opex', (req, res) => {
+  try {
+    const result = queueEngine.upsertOperatingExpense(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('opex:saved', result.snapshot);
+    void flushBackendPersistence('opex_saved', { pushSupabase: true });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/owner/opex/:id/status', (req, res) => {
+  try {
+    const { status } = (req.body ?? {}) as { status: import('./src/types/models').OpexStatus };
+    const snapshot = queueEngine.updateOperatingExpenseStatus(actorIdFromReq(req), req.params.id, status);
+    broadcastSnapshot('opex:status_updated', snapshot);
+    void flushBackendPersistence('opex_status_updated', { pushSupabase: true });
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/owner/opex/:id', (req, res) => {
+  try {
+    const result = queueEngine.deleteOperatingExpense(actorIdFromReq(req), req.params.id);
+    broadcastSnapshot('opex:deleted', result.snapshot);
+    void flushBackendPersistence('opex_deleted', { pushSupabase: true });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/owner/other-financial', (req, res) => {
+  try {
+    const result = queueEngine.upsertOtherFinancialEntry(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('other_fin:saved', result.snapshot);
+    void flushBackendPersistence('other_fin_saved', { pushSupabase: true });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/owner/other-financial/:id', (req, res) => {
+  try {
+    const result = queueEngine.deleteOtherFinancialEntry(actorIdFromReq(req), req.params.id);
+    broadcastSnapshot('other_fin:deleted', result.snapshot);
+    void flushBackendPersistence('other_fin_deleted', { pushSupabase: true });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
 app.post('/api/owner/bi/cash-accounts', (req, res) => {
   if (!requireOwnerSession(req, res)) return;
   try {
     const snapshot = queueEngine.upsertCashAccount(actorIdFromReq(req), req.body);
     broadcastSnapshot('bi:cash_account', snapshot);
+    void flushBackendPersistence('bi_cash_account_saved', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2146,6 +2217,7 @@ app.post('/api/owner/bi/cash-transactions', (req, res) => {
   try {
     const snapshot = queueEngine.recordCashTransaction(actorIdFromReq(req), req.body);
     broadcastSnapshot('bi:cash_tx', snapshot);
+    void flushBackendPersistence('bi_cash_tx_saved', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2157,6 +2229,7 @@ app.post('/api/owner/bi/budgets', (req, res) => {
   try {
     const snapshot = queueEngine.createFinancialBudget(actorIdFromReq(req), req.body);
     broadcastSnapshot('bi:budget_created', snapshot);
+    void flushBackendPersistence('bi_budget_created', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2169,6 +2242,7 @@ app.post('/api/owner/bi/budgets/:id/approve', (req, res) => {
     const { lock } = (req.body || {}) as { lock?: boolean };
     const snapshot = queueEngine.approveFinancialBudget(actorIdFromReq(req), req.params.id, lock !== false);
     broadcastSnapshot('bi:budget_approved', snapshot);
+    void flushBackendPersistence('bi_budget_approved', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2180,6 +2254,7 @@ app.post('/api/owner/bi/budgets/:id/revise', (req, res) => {
   try {
     const snapshot = queueEngine.reviseFinancialBudget(actorIdFromReq(req), req.params.id, req.body);
     broadcastSnapshot('bi:budget_revised', snapshot);
+    void flushBackendPersistence('bi_budget_revised', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2236,6 +2311,7 @@ app.post('/api/owner/bi/material-consumption/:id/reverse', (req, res) => {
     const { reason } = (req.body || {}) as { reason: string };
     const snapshot = queueEngine.reverseMaterialConsumption(actorIdFromReq(req), req.params.id, reason);
     broadcastSnapshot('bi:bom_reversed', snapshot);
+    void flushBackendPersistence('bi_bom_reversed', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2251,6 +2327,7 @@ app.patch('/api/owner/bi/material-consumption/:id/actual', (req, res) => {
       notes,
     });
     broadcastSnapshot('bi:bom_actual_adjusted', snapshot);
+    void flushBackendPersistence('bi_bom_actual_adjusted', { pushSupabase: true });
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);

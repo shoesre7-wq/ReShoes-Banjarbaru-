@@ -993,7 +993,7 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                   tone={analytics.narrative.priorityLevel === 'HIGH' ? 'error' : analytics.narrative.priorityLevel === 'MEDIUM' ? 'warning' : 'success'}
                 />
               </div>
-              <p className="leading-relaxed text-[var(--text-secondary)]">{analytics.narrative.executiveSummary}</p>
+              <p className="whitespace-pre-line leading-relaxed text-[var(--text-secondary)]">{analytics.narrative.executiveSummary}</p>
             </ReShoesCard>
             <ReShoesCard className="space-y-2 text-xs">
               <h4 className="font-extrabold">2. Financial Performance</h4>
@@ -1001,7 +1001,7 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
             </ReShoesCard>
             <ReShoesCard className="space-y-2 text-xs">
               <h4 className="font-extrabold">3. Operational Performance</h4>
-              <p className="leading-relaxed text-[var(--text-secondary)]">{analytics.narrative.operationalPerformance}</p>
+              <p className="whitespace-pre-line leading-relaxed text-[var(--text-secondary)]">{analytics.narrative.operationalPerformance}</p>
             </ReShoesCard>
             <ReShoesCard className="space-y-2 text-xs">
               <h4 className="font-extrabold">4. Business Risk</h4>

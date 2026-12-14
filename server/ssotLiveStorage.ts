@@ -55,12 +55,38 @@ function getConfiguredRemoteUrl(snapshot?: ServerStateSnapshot): {
   return { url: null, type: 'DRIVE_OAUTH_AND_LOCAL_WAL' };
 }
 
+const DEFAULT_MIRROR_CASH_ACCOUNT_IDS = new Set(['cash_acc_drawer', 'cash_acc_bank', 'cash_acc_qris']);
+
+function hasMirrorCustomizedCashAccounts(cashAccounts?: ServerStateSnapshot['cashAccounts']): boolean {
+  if (!Array.isArray(cashAccounts) || cashAccounts.length === 0) return false;
+  if (cashAccounts.length > 3) return true;
+  return cashAccounts.some(
+    (acc) =>
+      Boolean(acc?.id && !DEFAULT_MIRROR_CASH_ACCOUNT_IDS.has(acc.id)) ||
+      Math.round(Number(acc?.openingBalanceRp ?? 0)) > 0
+  );
+}
+
 export function hasMirrorDurableStaffOrData(snapshot?: Partial<ServerStateSnapshot> | null): boolean {
   if (!snapshot || typeof snapshot !== 'object') return false;
   if (Array.isArray(snapshot.orders) && snapshot.orders.length > 0) return true;
   if (Array.isArray(snapshot.invites) && snapshot.invites.length > 0) return true;
   if (Array.isArray(snapshot.customers) && snapshot.customers.length > 0) return true;
   if (Array.isArray(snapshot.sopDocuments) && snapshot.sopDocuments.length > 0) return true;
+  if (Array.isArray(snapshot.operatingExpenses) && snapshot.operatingExpenses.length > 0) return true;
+  if (Array.isArray(snapshot.otherFinancialEntries) && snapshot.otherFinancialEntries.length > 0) return true;
+  if (Array.isArray(snapshot.cashTransactions) && snapshot.cashTransactions.length > 0) return true;
+  if (Array.isArray(snapshot.financialBudgets) && snapshot.financialBudgets.length > 0) return true;
+  if (Array.isArray(snapshot.budgetRevisions) && snapshot.budgetRevisions.length > 0) return true;
+  if (Array.isArray(snapshot.financialSnapshots) && snapshot.financialSnapshots.length > 0) return true;
+  if (Array.isArray(snapshot.inventoryMovements) && snapshot.inventoryMovements.length > 0) return true;
+  if (Array.isArray(snapshot.pairInventoryUsage) && snapshot.pairInventoryUsage.length > 0) return true;
+  if (Array.isArray(snapshot.materialConsumptionRecords) && snapshot.materialConsumptionRecords.length > 0) return true;
+  if (Array.isArray(snapshot.payrolls) && snapshot.payrolls.length > 0) return true;
+  if (Array.isArray(snapshot.payrollPayments) && snapshot.payrollPayments.length > 0) return true;
+  if (Array.isArray(snapshot.adjustments) && snapshot.adjustments.length > 0) return true;
+  if (Array.isArray(snapshot.paymentTransactions) && snapshot.paymentTransactions.length > 0) return true;
+  if (hasMirrorCustomizedCashAccounts(snapshot.cashAccounts)) return true;
   if (hasCustomizedMemberDirectory(snapshot.members)) return true;
   return false;
 }

@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { MAX_OPEN_QUEUE_PAIRS, ProductionQueueEngine, QueueEngineError } from '../server/queueEngine.ts';
+import { hasMirrorDurableStaffOrData } from '../server/ssotLiveStorage.ts';
 import { DEFAULT_TECHNICIAN_LEVEL_RATES_RP } from '../src/data/masterData.ts';
+import { hasDurableMembersOrData } from '../src/services/indexedDbVault.ts';
 import type { NewShoeInput, PosOrderBillingInput } from '../src/types/models.ts';
 
 const SAMPLE_PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -1162,5 +1167,106 @@ test('TEST 30: All roles (Technician, Admin, QC, Owner) can create, read, edit, 
     assert.equal(engine.listSopLibraryDocuments('acc_owner').length, 0);
   } finally {
     engine.close();
+  }
+});
+
+test('TEST 31: OPEX & Biaya persist durably at 0 orders across restarts, mirror/vault guards, and partial non-Owner restores', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes_opex_persist_'));
+  const dbPath = path.join(tmpDir, 'workshop.sqlite');
+  let engine: ProductionQueueEngine | null = new ProductionQueueEngine(dbPath);
+  try {
+    // 0. Fresh DB has no durable workshop data
+    assert.equal(engine.hasDurableWorkshopData(), false);
+    assert.equal(hasDurableMembersOrData(engine.getFullSnapshot()), false);
+    assert.equal(hasMirrorDurableStaffOrData(engine.getFullSnapshot()), false);
+
+    // 1. Atomic OPEX create & status update + atomic Other Financial Entry create & edit (0 orders!)
+    const opex1 = engine.upsertOperatingExpense('acc_owner', {
+      expenseDateMillis: Date.UTC(2026, 11, 13, 12, 0, 0),
+      categoryCode: 'RENT_UTILITIES',
+      title: 'Token Listrik Workshop',
+      amountRp: 350_000,
+      paymentMethod: 'Transfer Bank',
+      vendorName: 'PLN',
+      status: 'DRAFT',
+    });
+    assert.equal(opex1.snapshot.operatingExpenses.length, 1);
+    assert.equal(opex1.expense.status, 'DRAFT');
+
+    const opexUpdated = engine.updateOperatingExpenseStatus('acc_owner', opex1.expense.id, 'APPROVED');
+    assert.equal(opexUpdated.operatingExpenses[0]?.status, 'APPROVED');
+
+    const other1 = engine.upsertOtherFinancialEntry('acc_owner', {
+      entryDateMillis: Date.UTC(2026, 11, 13, 12, 0, 0),
+      entryType: 'TAX_EXPENSE',
+      title: 'PPh Final UMKM Desember',
+      amountRp: 125_000,
+    });
+    assert.equal(other1.snapshot.otherFinancialEntries.length, 1);
+
+    // Edit existing Other Financial Entry by id (must update in place, not duplicate!)
+    const otherEdited = engine.upsertOtherFinancialEntry('acc_owner', {
+      id: other1.entry.id,
+      entryDateMillis: Date.UTC(2026, 11, 13, 12, 0, 0),
+      entryType: 'TAX_EXPENSE',
+      title: 'PPh Final UMKM Desember (Revisi)',
+      amountRp: 145_000,
+    });
+    assert.equal(otherEdited.snapshot.otherFinancialEntries.length, 1);
+    assert.equal(otherEdited.entry.amountRp, 145_000);
+
+    // All three durability detectors MUST return true even with 0 orders
+    const snapBeforeRestart = engine.getFullSnapshot();
+    assert.equal(snapBeforeRestart.orders.length, 0);
+    assert.equal(engine.hasDurableWorkshopData(), true);
+    assert.equal(hasDurableMembersOrData(snapBeforeRestart), true);
+    assert.equal(hasMirrorDurableStaffOrData(snapBeforeRestart), true);
+
+    // Also verify durability checks detect otherFinancialEntries alone
+    assert.equal(
+      hasDurableMembersOrData({ orders: [], otherFinancialEntries: [otherEdited.entry] }),
+      true
+    );
+    assert.equal(
+      hasMirrorDurableStaffOrData({ orders: [], otherFinancialEntries: [otherEdited.entry] }),
+      true
+    );
+
+    // 2. Simulate container restart / SQLite WAL reopen from disk
+    engine.checkpointDatabase();
+    engine.closeGracefully();
+    engine = new ProductionQueueEngine(dbPath);
+    const snapAfterRestart = engine.getFullSnapshot();
+    assert.equal(snapAfterRestart.operatingExpenses.length, 1);
+    assert.equal(snapAfterRestart.operatingExpenses[0]?.title, 'Token Listrik Workshop');
+    assert.equal(snapAfterRestart.operatingExpenses[0]?.amountRp, 350_000);
+    assert.equal(snapAfterRestart.operatingExpenses[0]?.status, 'APPROVED');
+    assert.equal(snapAfterRestart.otherFinancialEntries.length, 1);
+    assert.equal(snapAfterRestart.otherFinancialEntries[0]?.title, 'PPh Final UMKM Desember (Revisi)');
+    assert.equal(snapAfterRestart.otherFinancialEntries[0]?.amountRp, 145_000);
+
+    // 3. Partial / non-Owner backup restore (omitting Owner-only BI/OPEX fields) MUST preserve OPEX & Biaya
+    const partialRestoreSnap = engine.restorePortableBackup('acc_owner', {
+      snapshot: {
+        orders: [],
+        shoes: [],
+        assignments: [],
+      },
+    });
+    assert.equal(partialRestoreSnap.operatingExpenses.length, 1);
+    assert.equal(partialRestoreSnap.otherFinancialEntries.length, 1);
+
+    // 4. Atomic delete removes only the targeted entry
+    const delOpex = engine.deleteOperatingExpense('acc_owner', opex1.expense.id);
+    assert.equal(delOpex.deletedId, opex1.expense.id);
+    assert.equal(delOpex.snapshot.operatingExpenses.length, 0);
+    assert.equal(delOpex.snapshot.otherFinancialEntries.length, 1);
+
+    const delOther = engine.deleteOtherFinancialEntry('acc_owner', other1.entry.id);
+    assert.equal(delOther.deletedId, other1.entry.id);
+    assert.equal(delOther.snapshot.otherFinancialEntries.length, 0);
+  } finally {
+    engine?.closeGracefully();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

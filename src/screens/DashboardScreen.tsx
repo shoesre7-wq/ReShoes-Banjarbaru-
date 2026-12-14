@@ -466,18 +466,55 @@ export const DashboardScreen: React.FC = () => {
     state.technicians,
   ]);
 
-  // Flowing Indonesian Executive Pulse Narrative without unnecessary punctuation
-  const executivePulseParagraph = useMemo(() => {
+  // Structured 4-stage Data Storytelling in simple, persuasive, flowing Indonesian with accurate technical terms
+  const executiveDataStory = useMemo(() => {
     const reglueLine = fifoPipelineMetrics.find((m) => m.code === 'REGLUE');
     const reglueOpen = reglueLine?.openSlots ?? 0;
     const reglueWait = reglueLine?.waitingCount ?? 0;
-    return `Operasional workshop ReShoes Banjarbaru saat ini mengelola ${nonArchivedOrders.length} order aktif dan selesai dengan ${activeShoes.length} pasang sepatu berada pada jalur restorasi serta tingkat kepatuhan tenggat waktu SLA sebesar ${operationalGauges.slaHealthPct} persen. Pada mesin antrean produksi lima jalur terisolasi, layanan unggulan Reglue mengisi ${reglueOpen} dari lima slot FIFO window aktif dengan ${reglueWait} pasang sepatu berada di dalam waiting list, sementara tingkat kelulusan Quality Control first pass yield tercatat pada angka ${operationalGauges.qcYieldPct} persen. Seluruh mutasi transaksi di kasir, progres tahapan teknisi, dan perhitungan upah tetap dua puluh ribu rupiah per pasang sepatu tersinkronisasi secara otomatis melalui arsitektur Single Source of Truth berkapasitas ratusan megabyte tanpa menghambat kelancaran antarmuka pengguna.`;
+    const totalOpenFifo = fifoPipelineMetrics.reduce((sum, item) => sum + item.openSlots, 0);
+    const totalWaitingFifo = fifoPipelineMetrics.reduce((sum, item) => sum + item.waitingCount, 0);
+    const busiestLine = [...fifoPipelineMetrics].sort(
+      (a, b) => b.openSlots + b.waitingCount - (a.openSlots + a.waitingCount)
+    )[0];
+
+    const contextLead =
+      nonArchivedOrders.length > 0
+        ? `Saat ini ReShoes Banjarbaru sedang mengawal ${nonArchivedOrders.length} order (${activeOrders.length} berjalan dan ${completedReadyOrders.length} siap serah terima) dengan ${activeShoes.length} pasang sepatu aktif di meja restorasi. Menariknya, di tengah pergerakan order tersebut, tingkat kepatuhan tenggat waktu SLA tetap terjaga di angka ${operationalGauges.slaHealthPct}%—bukti bahwa komitmen ketepatan waktu ke pelanggan berjalan solid.`
+        : `Meja produksi ReShoes Banjarbaru saat ini dalam kondisi bersih dan siap menyambut order baru, didukung ${operationalGauges.activeTechsCount} teknisi aktif dengan tingkat kesiapan SLA 100%. Setiap pasang sepatu yang masuk dari kasir POS langsung dipetakan secara terukur agar pelanggan merasakan pelayanan cepat dan transparan sejak menit pertama.`;
+
+    const insightBeat = `Di lantai produksi, mesin antrean 5 jalur layanan terisolasi menjaga fokus tim lewat batas maksimal 5 slot FIFO window per jalur (saat ini terisi ${totalOpenFifo}/25 slot aktif dengan ${totalWaitingFifo} pasang berada di waiting list untuk promosi otomatis). Layanan unggulan Reglue sendiri mengisi ${reglueOpen}/5 slot FIFO dengan ${reglueWait} pasang di daftar tunggu${busiestLine && busiestLine.code !== 'REGLUE' && busiestLine.openSlots + busiestLine.waitingCount > 0 ? `, sementara jalur ${busiestLine.label} juga aktif menyerap ${busiestLine.openSlots + busiestLine.waitingCount} antrean` : ''}. Di garis akhir, gerbang Quality Control mencatat first-pass yield sebesar ${operationalGauges.qcYieldPct}% dari ${operationalGauges.totalQc} inspeksi${pendingQcStages.length > 0 ? ` dengan ${pendingQcStages.length} tahap menunggu verifikasi QC` : ''}, menunjukkan kecepatan kerja berjalan seiring dengan ketelitian hasil.`;
+
+    const mechanismBeat = `Konsistensi mutu dan arus kas tersebut ditopang oleh aturan sequential stage lock yang mengunci urutan tahapan teknisi hingga mendapat persetujuan QC berbasis bukti foto, sedangkan hak upah tetap Rp20.000 per pasang dibukukan otomatis hanya saat lulus QC tanpa risiko penggandaan. Seluruh mutasi kasir POS, stok bahan, biaya operasional, hingga progres bengkel tersimpan terpadu dalam arsitektur Single Source of Truth (SQLite WAL, cermin lokal IndexedDB, dan auto-sync Google Drive Live Database) sehingga data tetap utuh lintas perangkat dan bebas lag.`;
+
+    let actionTakeaway: string;
+    if (deadlineAlerts.overdue > 0 || operationalGauges.slaHealthPct < 90) {
+      actionTakeaway = `Prioritas terbaik saat ini adalah menuntaskan ${deadlineAlerts.overdue} sepatu yang melewati tenggat serta mempercepat verifikasi ${pendingQcStages.length} antrean QC agar slot FIFO window segera terbuka kembali dan reputasi ketepatan waktu tetap terjaga.`;
+    } else if (totalWaitingFifo >= 5 || operationalGauges.techUtilizationPct >= 80 || lowStockCount > 0) {
+      actionTakeaway = `Dengan utilisasi teknisi di level ${operationalGauges.techUtilizationPct}%${lowStockCount > 0 ? ` dan ${lowStockCount} SKU bahan mendekati batas reorder` : ''}, langkah paling bijak adalah menjaga kelancaran promosi waiting list, mengamankan stok material inti, dan memaksimalkan layanan bernilai tinggi seperti Reglue Specialist tanpa perlu perang diskon.`;
+    } else {
+      actionTakeaway = `Karena kapasitas FIFO window masih leluasa (utilisasi teknisi ${operationalGauges.techUtilizationPct}%) dan first-pass yield QC berada di ${operationalGauges.qcYieldPct}%, ini adalah momentum terbaik untuk mendorong penjualan paket layanan spesialis seperti Reglue dan Deep Clean guna memperbesar kontribusi laba workshop.`;
+    }
+
+    return {
+      contextLead,
+      insightBeat,
+      mechanismBeat,
+      actionTakeaway,
+    };
   }, [
+    activeOrders.length,
     activeShoes.length,
+    completedReadyOrders.length,
+    deadlineAlerts.overdue,
     fifoPipelineMetrics,
+    lowStockCount,
     nonArchivedOrders.length,
+    operationalGauges.activeTechsCount,
     operationalGauges.qcYieldPct,
     operationalGauges.slaHealthPct,
+    operationalGauges.techUtilizationPct,
+    operationalGauges.totalQc,
+    pendingQcStages.length,
   ]);
 
   return (
@@ -715,11 +752,11 @@ export const DashboardScreen: React.FC = () => {
               }))}
             />
 
-            {/* Flowing Indonesian Executive Narrative inside the Visual Analytics card */}
+            {/* Data Storytelling Executive Narrative inside the Visual Analytics card */}
             <div className="mt-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
-                  Ringkasan Eksekutif Operasional &amp; Arsitektur
+                  Data Storytelling · Operasional &amp; Arsitektur
                 </span>
                 <button
                   type="button"
@@ -729,8 +766,21 @@ export const DashboardScreen: React.FC = () => {
                   Buka Riset Arsitektur AI
                 </button>
               </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-primary)]">
-                {executivePulseParagraph}
+              <p className="mt-2 text-xs leading-relaxed text-[var(--text-primary)]">
+                <strong className="font-bold text-[var(--brand-gold)]">1. Situasi Lapangan — </strong>
+                {executiveDataStory.contextLead}
+              </p>
+              <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                <strong className="font-bold text-[var(--text-primary)]">2. Temuan Produksi &amp; Mutu — </strong>
+                {executiveDataStory.insightBeat}
+              </p>
+              <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                <strong className="font-bold text-[var(--text-primary)]">3. Mekanisme Teknis Sistem — </strong>
+                {executiveDataStory.mechanismBeat}
+              </p>
+              <p className="mt-2 border-t border-[var(--border-default)] pt-2 text-xs leading-relaxed text-[var(--text-primary)]">
+                <strong className="font-bold text-[var(--success)]">4. Langkah Strategis — </strong>
+                {executiveDataStory.actionTakeaway}
               </p>
             </div>
           </div>

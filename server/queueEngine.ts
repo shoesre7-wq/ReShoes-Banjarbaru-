@@ -22,7 +22,7 @@ import {
 import { detectFinancialAnomalies } from '../src/domain/biFinancialServices.ts';
 import { resolveLoyaltyTier } from '../src/domain/biCustomerAiServices.ts';
 import { parseAndValidateGoogleDriveUrl } from '../src/utils/googleDriveSop.ts';
-import { APP_ROLE_LABELS } from '../src/types/models.ts';
+import { APP_ROLE_LABELS, OPEX_CATEGORIES } from '../src/types/models.ts';
 import type {
   AiShoeAssessment,
   AnomalyAlert,
@@ -80,6 +80,8 @@ import type {
   MaterialConsumptionRecord,
   NewShoeInput,
   OperatingExpense,
+  OpexCategoryCode,
+  OpexStatus,
   Order,
   OrderEntityType,
   OrderPaymentStatus,
@@ -88,6 +90,7 @@ import type {
   OrderStatus,
   OrderUpdateInput,
   OtherFinancialEntry,
+  OtherFinancialType,
   OwnerFinancialTarget,
   PairInventoryUsage,
   PairInventoryUsageStatus,
@@ -7117,6 +7120,29 @@ export class ProductionQueueEngine {
 
       const preExistingMembers = this.getKv<WorkshopMember[]>('members', createDefaultWorkshopMembers(now));
       const preExistingInvites = this.getKv<WorkshopInvite[]>('invites', []);
+      const preservableFinancialKeys: Array<keyof ServerStateSnapshot> = [
+        'operatingExpenses',
+        'otherFinancialEntries',
+        'financialSnapshots',
+        'cashAccounts',
+        'cashTransactions',
+        'financialBudgets',
+        'budgetRevisions',
+        'materialConsumptionRecords',
+        'payrolls',
+        'payrollPayments',
+        'adjustments',
+        'paymentTransactions',
+        'pairInventoryUsage',
+        'inventoryMovements',
+      ];
+      const preExistingFinancialMap = new Map<keyof ServerStateSnapshot, unknown[]>();
+      for (const fk of preservableFinancialKeys) {
+        const curArr = this.getKv<unknown[]>(fk, []);
+        if (Array.isArray(curArr) && curArr.length > 0) {
+          preExistingFinancialMap.set(fk, curArr);
+        }
+      }
       this.kvCache.clear();
       this.storageEpoch = generateId('ssot_epoch');
       this.db.exec(`
@@ -7208,6 +7234,12 @@ export class ProductionQueueEngine {
           this.setKv(k, val, now);
         }
       });
+      // Protect Owner-only & financial/cost tables if incoming snapshot omitted them (e.g. non-Owner partial Firestore backup)
+      for (const [fk, preservedRows] of preExistingFinancialMap.entries()) {
+        if (!Array.isArray(s[fk]) && preservedRows.length > 0) {
+          this.setKv(fk, preservedRows, now);
+        }
+      }
       if (s.techScoreWeights && typeof s.techScoreWeights === 'object') {
         this.setKv('techScoreWeights', { ...this.defaultTechScoreWeights(now), ...s.techScoreWeights }, now);
       }
@@ -7914,14 +7946,44 @@ export class ProductionQueueEngine {
       if (hasCustomizedMemberDirectory(members)) return true;
       const customers = this.getKv<Customer[]>('customers', []);
       const opex = this.getKv<OperatingExpense[]>('operatingExpenses', []);
+      const otherFin = this.getKv<OtherFinancialEntry[]>('otherFinancialEntries', []);
       const cashTx = this.getKv<CashTransaction[]>('cashTransactions', []);
       const budgets = this.getKv<FinancialBudget[]>('financialBudgets', []);
+      const budgetRevs = this.getKv<BudgetRevision[]>('budgetRevisions', []);
+      const finSnapshots = this.getKv<FinancialPeriodSnapshot[]>('financialSnapshots', []);
+      const invMovements = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+      const pairUsage = this.getKv<PairInventoryUsage[]>('pairInventoryUsage', []);
+      const matConsumption = this.getKv<MaterialConsumptionRecord[]>('materialConsumptionRecords', []);
+      const payrolls = this.getKv<Payroll[]>('payrolls', []);
+      const payrollPayments = this.getKv<PayrollPayment[]>('payrollPayments', []);
+      const adjustments = this.getKv<FinancialAdjustment[]>('adjustments', []);
+      const paymentTxs = this.getKv<PaymentTransaction[]>('paymentTransactions', []);
+      const cashAccounts = this.getKv<CashAccount[]>('cashAccounts', []);
+      const defaultCashAccountIds = new Set(['cash_acc_drawer', 'cash_acc_bank', 'cash_acc_qris']);
+      const hasCustomCashAcc =
+        cashAccounts.length > 3 ||
+        cashAccounts.some(
+          (acc) =>
+            Boolean(acc?.id && !defaultCashAccountIds.has(acc.id)) ||
+            Math.round(Number(acc?.openingBalanceRp ?? 0)) > 0
+        );
       const sopDocs = this.getKv<SopLibraryDocument[]>('sopDocuments', []);
       return (
         customers.length > 0 ||
         opex.length > 0 ||
+        otherFin.length > 0 ||
         cashTx.length > 0 ||
         budgets.length > 0 ||
+        budgetRevs.length > 0 ||
+        finSnapshots.length > 0 ||
+        invMovements.length > 0 ||
+        pairUsage.length > 0 ||
+        matConsumption.length > 0 ||
+        payrolls.length > 0 ||
+        payrollPayments.length > 0 ||
+        adjustments.length > 0 ||
+        paymentTxs.length > 0 ||
+        hasCustomCashAcc ||
         sopDocs.length > 0
       );
     } catch {
@@ -9836,6 +9898,250 @@ export class ProductionQueueEngine {
       );
       return {
         deletedId: target.id,
+        snapshot: this.getFullSnapshot(),
+      };
+    });
+  }
+
+  // =========================================================================
+  // ATOMIC OPERATING EXPENSES (OPEX) & NON-OPERATIONAL FINANCIAL ENTRIES
+  // =========================================================================
+
+  upsertOperatingExpense(
+    actorId: string | undefined,
+    input: {
+      id?: string;
+      expenseDateMillis: number;
+      categoryCode: OpexCategoryCode;
+      categoryName?: string;
+      title: string;
+      description?: string | null;
+      amountRp: number;
+      paymentMethod?: string;
+      vendorName?: string | null;
+      paymentAccount?: string | null;
+      receiptImageDataUrl?: string | null;
+      status?: OpexStatus;
+    }
+  ): { expense: OperatingExpense; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    const title = String(input.title ?? '').trim().slice(0, 180);
+    if (!title) {
+      throw new QueueEngineError(400, 'OPEX_TITLE_REQUIRED', 'Judul biaya operasional (OPEX) wajib diisi.');
+    }
+    const amountRp = Math.round(Number(input.amountRp ?? 0));
+    if (!Number.isFinite(amountRp) || amountRp <= 0) {
+      throw new QueueEngineError(400, 'OPEX_AMOUNT_INVALID', 'Nominal OPEX wajib lebih besar dari Rp0.');
+    }
+    const validCat = OPEX_CATEGORIES.find((c) => c.code === input.categoryCode) ?? OPEX_CATEGORIES[0];
+    const validStatus: OpexStatus =
+      input.status === 'DRAFT' || input.status === 'REJECTED' ? input.status : 'APPROVED';
+    const expenseDateMillis =
+      Number.isFinite(Number(input.expenseDateMillis)) && Number(input.expenseDateMillis) > 0
+        ? Math.round(Number(input.expenseDateMillis))
+        : Date.now();
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const existingList = this.getKv<OperatingExpense[]>('operatingExpenses', []);
+      const existing = input.id ? existingList.find((x) => x.id === input.id) : undefined;
+      const saved: OperatingExpense = {
+        id: existing ? existing.id : (input.id?.trim() || generateId('opex')),
+        expenseDateMillis,
+        categoryCode: validCat.code,
+        categoryName: String(input.categoryName ?? '').trim() || validCat.label,
+        title,
+        description: input.description ? String(input.description).trim().slice(0, 800) || null : null,
+        amountRp,
+        paymentMethod: String(input.paymentMethod ?? '').trim() || 'Transfer Bank',
+        vendorName: input.vendorName ? String(input.vendorName).trim().slice(0, 140) || null : null,
+        paymentAccount: input.paymentAccount ? String(input.paymentAccount).trim().slice(0, 140) || null : null,
+        receiptImageDataUrl:
+          input.receiptImageDataUrl !== undefined
+            ? input.receiptImageDataUrl ?? null
+            : existing?.receiptImageDataUrl ?? null,
+        status: validStatus,
+        createdById: existing ? existing.createdById : actor.id,
+        createdByName: existing ? existing.createdByName : actor.displayName,
+        approvedById:
+          validStatus === 'APPROVED'
+            ? (existing?.approvedById ?? actor.id)
+            : (existing?.approvedById ?? null),
+        createdAt: existing ? existing.createdAt : now,
+        updatedAt: now,
+      };
+      const nextList = existing
+        ? existingList.map((x) => (x.id === existing.id ? saved : x))
+        : [saved, ...existingList];
+      this.setKv('operatingExpenses', nextList, now);
+      this.insertAuditLog(
+        actor,
+        existing ? 'UPDATE_OPEX' : 'SAVE_OPEX',
+        'OperatingExpense',
+        saved.id,
+        `OPEX "${saved.title}" Rp${saved.amountRp.toLocaleString('id-ID')} (${saved.status})`
+      );
+      return {
+        expense: saved,
+        snapshot: this.getFullSnapshot(),
+      };
+    });
+  }
+
+  updateOperatingExpenseStatus(
+    actorId: string | undefined,
+    opexId: string,
+    status: OpexStatus
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    if (status !== 'DRAFT' && status !== 'APPROVED' && status !== 'REJECTED') {
+      throw new QueueEngineError(400, 'OPEX_STATUS_INVALID', 'Status OPEX tidak valid.');
+    }
+    const cleanId = String(opexId ?? '').trim();
+    return this.runTx(() => {
+      const now = Date.now();
+      const existingList = this.getKv<OperatingExpense[]>('operatingExpenses', []);
+      const target = existingList.find((x) => x.id === cleanId);
+      if (!target) {
+        throw new QueueEngineError(404, 'OPEX_NOT_FOUND', 'Data OPEX tidak ditemukan.');
+      }
+      const nextList = existingList.map((x) =>
+        x.id === cleanId
+          ? {
+              ...x,
+              status,
+              approvedById: status === 'APPROVED' ? actor.id : x.approvedById,
+              updatedAt: now,
+            }
+          : x
+      );
+      this.setKv('operatingExpenses', nextList, now);
+      this.insertAuditLog(
+        actor,
+        'UPDATE_OPEX_STATUS',
+        'OperatingExpense',
+        cleanId,
+        `Status OPEX "${target.title}" -> ${status}`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  deleteOperatingExpense(
+    actorId: string | undefined,
+    opexId: string
+  ): { deletedId: string; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    const cleanId = String(opexId ?? '').trim();
+    return this.runTx(() => {
+      const now = Date.now();
+      const existingList = this.getKv<OperatingExpense[]>('operatingExpenses', []);
+      const target = existingList.find((x) => x.id === cleanId);
+      if (!target) {
+        throw new QueueEngineError(404, 'OPEX_NOT_FOUND', 'Catatan OPEX tidak ditemukan.');
+      }
+      const nextList = existingList.filter((x) => x.id !== cleanId);
+      this.setKv('operatingExpenses', nextList, now);
+      this.insertAuditLog(
+        actor,
+        'DELETE_OPEX',
+        'OperatingExpense',
+        cleanId,
+        `Hapus OPEX "${target.title}" Rp${target.amountRp.toLocaleString('id-ID')}`
+      );
+      return {
+        deletedId: cleanId,
+        snapshot: this.getFullSnapshot(),
+      };
+    });
+  }
+
+  upsertOtherFinancialEntry(
+    actorId: string | undefined,
+    input: {
+      id?: string;
+      entryDateMillis: number;
+      entryType: OtherFinancialType;
+      title: string;
+      notes?: string | null;
+      amountRp: number;
+    }
+  ): { entry: OtherFinancialEntry; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    const title = String(input.title ?? '').trim().slice(0, 180);
+    if (!title) {
+      throw new QueueEngineError(400, 'OTHER_FIN_TITLE_REQUIRED', 'Keterangan/judul pos non-operasional wajib diisi.');
+    }
+    const amountRp = Math.round(Number(input.amountRp ?? 0));
+    if (!Number.isFinite(amountRp) || amountRp <= 0) {
+      throw new QueueEngineError(400, 'OTHER_FIN_AMOUNT_INVALID', 'Nominal pos non-operasional wajib > Rp0.');
+    }
+    const entryType: OtherFinancialType =
+      input.entryType === 'OTHER_INCOME' || input.entryType === 'TAX_EXPENSE'
+        ? input.entryType
+        : 'OTHER_EXPENSE';
+    const entryDateMillis =
+      Number.isFinite(Number(input.entryDateMillis)) && Number(input.entryDateMillis) > 0
+        ? Math.round(Number(input.entryDateMillis))
+        : Date.now();
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const existingList = this.getKv<OtherFinancialEntry[]>('otherFinancialEntries', []);
+      const existing = input.id ? existingList.find((x) => x.id === input.id) : undefined;
+      const saved: OtherFinancialEntry = {
+        id: existing ? existing.id : (input.id?.trim() || generateId('oth')),
+        entryDateMillis,
+        entryType,
+        title,
+        notes: input.notes ? String(input.notes).trim().slice(0, 800) || null : null,
+        amountRp,
+        createdById: existing ? existing.createdById : actor.id,
+        createdByName: existing ? existing.createdByName : actor.displayName,
+        createdAt: existing ? existing.createdAt : now,
+      };
+      const nextList = existing
+        ? existingList.map((x) => (x.id === existing.id ? saved : x))
+        : [saved, ...existingList];
+      this.setKv('otherFinancialEntries', nextList, now);
+      this.insertAuditLog(
+        actor,
+        existing ? 'UPDATE_OTHER_FINANCIAL' : 'SAVE_OTHER_FINANCIAL',
+        'OtherFinancialEntry',
+        saved.id,
+        `${saved.entryType} "${saved.title}" Rp${saved.amountRp.toLocaleString('id-ID')}`
+      );
+      return {
+        entry: saved,
+        snapshot: this.getFullSnapshot(),
+      };
+    });
+  }
+
+  deleteOtherFinancialEntry(
+    actorId: string | undefined,
+    entryId: string
+  ): { deletedId: string; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    const cleanId = String(entryId ?? '').trim();
+    return this.runTx(() => {
+      const now = Date.now();
+      const existingList = this.getKv<OtherFinancialEntry[]>('otherFinancialEntries', []);
+      const target = existingList.find((x) => x.id === cleanId);
+      if (!target) {
+        throw new QueueEngineError(404, 'OTHER_FIN_NOT_FOUND', 'Pos non-operasional tidak ditemukan.');
+      }
+      const nextList = existingList.filter((x) => x.id !== cleanId);
+      this.setKv('otherFinancialEntries', nextList, now);
+      this.insertAuditLog(
+        actor,
+        'DELETE_OTHER_FINANCIAL',
+        'OtherFinancialEntry',
+        cleanId,
+        `Hapus pos non-operasional "${target.title}"`
+      );
+      return {
+        deletedId: cleanId,
         snapshot: this.getFullSnapshot(),
       };
     });

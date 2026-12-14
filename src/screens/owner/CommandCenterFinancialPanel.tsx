@@ -83,11 +83,11 @@ interface FinancialPanelProps {
   operatingExpenses: OperatingExpense[];
   otherFinancialEntries: OtherFinancialEntry[];
   onOpenOpexModal: () => void;
-  onUpdateOpexStatus: (id: string, status: OpexStatus) => void;
-  onDeleteOpex: (id: string) => void;
+  onUpdateOpexStatus: (id: string, status: OpexStatus) => void | Promise<unknown>;
+  onDeleteOpex: (id: string) => void | Promise<unknown>;
   onPreviewOpexReceipt: (url: string) => void;
   onOpenOtherModal: () => void;
-  onDeleteOtherEntry: (id: string) => void;
+  onDeleteOtherEntry: (id: string) => void | Promise<unknown>;
   onUpsertCashAccount: (input: {
     id?: string;
     name: string;
@@ -1023,7 +1023,11 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
             <ReShoesCard className="space-y-2.5 text-xs">
               <h3 className="text-sm font-extrabold">Pos Non-Operasional &amp; Pajak ({periodOtherList.length})</h3>
               {periodOtherList.length === 0 ? (
-                <p className="text-[var(--text-muted)]">Belum ada catatan pendapatan/beban lain atau pajak pada periode ini.</p>
+                <p className="text-[var(--text-muted)]">
+                  {otherFinancialEntries.length > 0
+                    ? `Belum ada catatan pada periode "${win.label}" (${otherFinancialEntries.length} catatan tersimpan di periode lain).`
+                    : 'Belum ada catatan pendapatan/beban lain atau pajak pada periode ini.'}
+                </p>
               ) : (
                 <div className="space-y-2">
                   {periodOtherList.map((e) => (
@@ -1087,8 +1091,16 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
           {periodOpexList.length === 0 ? (
             <EmptyStateCard
               icon={<DollarSign className="h-6 w-6" />}
-              title="Belum Ada Catatan OPEX"
-              subtitle="Tambahkan biaya sewa, listrik, gaji admin, marketing, atau perlengkapan operasional."
+              title={
+                operatingExpenses.length > 0
+                  ? `Tidak Ada OPEX di Periode "${win.label}"`
+                  : 'Belum Ada Catatan OPEX'
+              }
+              subtitle={
+                operatingExpenses.length > 0
+                  ? `Tersimpan ${operatingExpenses.length} catatan OPEX pada tanggal/periode lain. Ubah filter periode di atas untuk melihat semuanya.`
+                  : 'Tambahkan biaya sewa, listrik, gaji admin, marketing, atau perlengkapan operasional.'
+              }
             />
           ) : (
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">

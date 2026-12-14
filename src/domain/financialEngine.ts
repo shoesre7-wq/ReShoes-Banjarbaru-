@@ -881,20 +881,41 @@ export function buildDeterministicNarrative(
             ? 'MEDIUM'
             : 'LOW';
 
+  const revGapRp = Math.max(0, target.targetMonthlyRevenueRp - current.recognizedRevenueRp);
+  const revPctOfTarget =
+    target.targetMonthlyRevenueRp > 0
+      ? Math.round((current.recognizedRevenueRp / target.targetMonthlyRevenueRp) * 100)
+      : null;
+  const cmHealthy = cmPct !== null && cmPct >= target.targetContributionMarginPct;
+  const opexHealthy = opexRatio !== null && opexRatio <= target.maxOpexRatioPct;
+
   const executiveSummary =
     current.recognizedRevenueRp === 0
-      ? `Pada periode ${window.label}, workshop ReShoes Banjarbaru belum mencatat recognized revenue atau pendapatan terakui dengan jumlah sepatu selesai quality control akhir sebanyak ${current.completedPairsCount} pasang dari ${current.newOrdersCount} order masuk serta uang muka pelanggan yang masih berstatus unearned revenue sebesar ${formatRupiah(current.unearnedDpRp)}. Total pengeluaran operating expenses yang telah disetujui tercatat sebesar ${formatRupiah(current.totalOpexRp)} sehingga posisi operating profit atau laba operasional sementara berada pada angka ${formatRupiah(current.operatingProfitRp)}.`
-      : `Kinerja keuangan ReShoes Banjarbaru pada periode ${window.label} berada dalam kondisi ${isHealthy ? 'sehat dan memenuhi sasaran profitabilitas Owner' : 'membutuhkan penguatan margin dan pengendalian biaya operasional'}. Pendapatan terakui atau recognized revenue mencapai ${formatRupiah(current.recognizedRevenueRp)} dengan pertumbuhan ${formatSignedGrowthOrNa(revGrowth)} dibandingkan periode ${window.prevLabel}, menghasilkan contribution profit sebesar ${formatRupiah(current.contributionProfitRp)} atau contribution margin ${formatPercentOrNa(cmPct)}, operating profit sebesar ${formatRupiah(current.operatingProfitRp)} atau operating margin ${formatPercentOrNa(opmPct)}, serta net profit atau laba bersih sebesar ${formatRupiah(current.netProfitRp)}.`;
+      ? `Situasi Periode Ini — Sepanjang ${window.label}, workshop ReShoes Banjarbaru menerima ${current.newOrdersCount} order masuk dengan ${current.completedPairsCount} pasang sepatu yang tuntas melewati quality control akhir, sementara uang muka pelanggan senilai ${formatRupiah(current.unearnedDpRp)} masih berstatus unearned revenue.\n\nMakna di Balik Angka — Karena pengakuan recognized revenue baru tercatat secara akrual setelah sepatu lulus pemeriksaan QC, angka pendapatan sementara masih Rp0. Di sisi beban, total operating expenses yang telah disetujui tercatat ${formatRupiah(current.totalOpexRp)} sehingga operating profit berada di ${formatRupiah(current.operatingProfitRp)}. Potensi omzetnya sudah ada di antrean bengkel—prioritas terbaik sekarang adalah mempercepat penyelesaian tahap akhir dan meja QC agar unearned revenue segera berubah menjadi laba bersih.`
+      : `Situasi & Capaian Utama — Pada periode ${window.label}, performa bisnis ReShoes Banjarbaru ${isHealthy ? 'bergerak sehat dan memenuhi sasaran profitabilitas Owner' : 'tetap bertumbuh namun memberi sinyal penting untuk menajamkan margin dan mengendalikan biaya'}. Bengkel membukukan recognized revenue sebesar ${formatRupiah(current.recognizedRevenueRp)} (${formatSignedGrowthOrNa(revGrowth)} dibanding ${window.prevLabel}), menghasilkan contribution profit ${formatRupiah(current.contributionProfitRp)} atau contribution margin ${formatPercentOrNa(cmPct)}.\n\nDampak ke Laba & Arah Gerak — Setelah dikurangi beban operasional, operating profit berada di ${formatRupiah(current.operatingProfitRp)} (operating margin ${formatPercentOrNa(opmPct)}) dengan net profit akhir ${formatRupiah(current.netProfitRp)}. ${isHealthy ? 'Struktur ini menunjukkan layanan spesialis dan disiplin biaya sudah sejalan—langkah paling menguntungkan berikutnya adalah menjaga ritme QC agar volume order terus meningkat.' : 'Pendapatan sudah masuk dari kasir, sehingga langkah paling berdampak sekarang adalah menekan pos biaya berlebih dan mendorong porsi layanan bernilai tinggi.'}`;
 
-  const financialPerformance = `Dari sisi struktur keuangan, recognized revenue periode ini tercatat sebesar ${formatRupiah(current.recognizedRevenueRp)} dibandingkan sasaran pendapatan bulanan Owner sebesar ${formatRupiah(target.targetMonthlyRevenueRp)}. Total direct cost atau biaya langsung yang terdiri dari pemakaian bahan kimia dan lem sebesar ${formatRupiah(current.directMaterialCostRp)} ditambah upah teknisi yang telah lulus quality control sebesar ${formatRupiah(current.approvedTechnicianWagesRp)} mencapai ${formatRupiah(current.totalDirectCostsRp)}, sehingga menghasilkan contribution margin sebesar ${formatPercentOrNa(cmPct)} terhadap target Owner sebesar ${formatPercentOrNa(target.targetContributionMarginPct)}. Sementara itu, total operating expenses yang disetujui tercatat sebesar ${formatRupiah(current.totalOpexRp)} dengan opex ratio sebesar ${formatPercentOrNa(opexRatio)} dari batas maksimum ${formatPercentOrNa(target.maxOpexRatioPct)}.`;
+  const financialPerformance = `Pencapaian Pendapatan — Dari sisi struktur keuangan, recognized revenue periode ini mencapai ${formatRupiah(current.recognizedRevenueRp)}${revPctOfTarget !== null ? ` (${revPctOfTarget}% dari sasaran bulanan Owner sebesar ${formatRupiah(target.targetMonthlyRevenueRp)})` : ` dibanding target ${formatRupiah(target.targetMonthlyRevenueRp)}`}.${revGapRp > 0 ? ` Masih terbuka ruang kejar sebesar ${formatRupiah(revGapRp)} yang dapat dikejar lewat konversi sepatu aktif dan penawaran paket perawatan tambahan di kasir.` : ' Sasaran omzet periode ini berhasil dilampaui dengan baik.'}\n\nEfisiensi Biaya Langsung & Margin — Untuk menghasilkan pendapatan tersebut, total direct cost tercatat ${formatRupiah(current.totalDirectCostsRp)}, terdiri dari pemakaian bahan kimia serta lem ${formatRupiah(current.directMaterialCostRp)} dan upah teknisi lulus quality control ${formatRupiah(current.approvedTechnicianWagesRp)}. Hasilnya, contribution margin berdiri di angka ${formatPercentOrNa(cmPct)} terhadap target ${formatPercentOrNa(target.targetContributionMarginPct)}—artinya ${cmHealthy ? 'setiap pasang sepatu memberi ruang kontribusi yang kuat untuk menutup biaya tetap.' : 'takaran bahan dan komposisi harga layanan perlu dirapikan agar margin per pasang lebih tebal.'}\n\nKendali Beban Operasional — Total operating expenses yang disetujui mencapai ${formatRupiah(current.totalOpexRp)} dengan opex ratio sebesar ${formatPercentOrNa(opexRatio)} dari batas maksimum ${formatPercentOrNa(target.maxOpexRatioPct)}. ${opexHealthy ? 'Pengendalian biaya di bawah ambang batas ini memastikan hasil kerja bengkel benar-benar mengendap sebagai laba usaha.' : 'Rasio yang melampaui batas ini menjadi pengingat penting agar belanja operasional non-prioritas segera dievaluasi.'}`;
 
-  let operationalPerformance = `Di lantai produksi workshop, arus pekerjaan baru yang masuk tercatat sebanyak ${current.newOrdersCount} order atau ${current.newPairsCount} pasang sepatu dengan ${current.completedPairsCount} pasang sepatu telah tuntas melewati pemeriksaan quality control akhir.`;
+  const opParts: string[] = [];
+  const pendingPairsGap = Math.max(0, current.newPairsCount - current.completedPairsCount);
+  opParts.push(
+    `Arus Kerja Produksi — Sepanjang periode berjalan, kasir mencatat ${current.newOrdersCount} order baru (${current.newPairsCount} pasang sepatu) dengan ${current.completedPairsCount} pasang tuntas melewati quality control akhir.${pendingPairsGap > 0 ? ` Masih ada ${pendingPairsGap} pasang dalam siklus pengerjaan dan inspeksi yang siap menjadi recognized revenue berikutnya begitu lolos QC.` : ' Seluruh sepatu masuk berhasil diselesaikan tanpa penumpukan berlebih.'}`
+  );
   if (current.avgRevenuePerPairRp !== null) {
-    operationalPerformance += ` Rata-rata unit economics per pasang sepatu menunjukkan pendapatan sebesar ${formatRupiah(current.avgRevenuePerPairRp)} dengan beban bahan langsung sebesar ${formatRupiah(current.materialCostPerPairRp ?? 0)} dan alokasi upah teknisi sebesar ${formatRupiah(current.laborCostPerPairRp ?? 0)}.`;
+    const unitMarginRp =
+      current.avgRevenuePerPairRp -
+      (current.materialCostPerPairRp ?? 0) -
+      (current.laborCostPerPairRp ?? 0);
+    opParts.push(
+      `Ekonomi Per Pasang (Unit Economics) — Setiap pasang sepatu rata-rata menyumbang pendapatan ${formatRupiah(current.avgRevenuePerPairRp)} dengan serapan bahan langsung ${formatRupiah(current.materialCostPerPairRp ?? 0)} dan alokasi upah teknisi ${formatRupiah(current.laborCostPerPairRp ?? 0)}, menyisakan kontribusi bersih sekitar ${formatRupiah(unitMarginRp)} per pasang untuk menopang operasional workshop.`
+    );
   }
   if (current.qcPassRatePct !== null) {
-    operationalPerformance += ` Tingkat kelulusan pemeriksaan kualitas atau first pass yield berada pada angka ${formatPercentOrNa(current.qcPassRatePct)} dengan catatan ${current.reworkCount} pengerjaan ulang yang perlu dijaga agar ketepatan service level agreement tetap konsisten.`;
+    opParts.push(
+      `Mutu & Ketepatan SLA — Gerbang quality control mencatat first-pass yield sebesar ${formatPercentOrNa(current.qcPassRatePct)} dengan ${current.reworkCount} kasus pengerjaan ulang. ${current.reworkCount === 0 ? 'Angka nol rework membuktikan pengerjaan teknisi rapi sejak tahap awal sehingga kepatuhan service level agreement tetap terjaga.' : 'Menekan kasus rework ini sangat krusial agar kapasitas jam kerja teknisi tidak terpakai dua kali dan service level agreement tetap konsisten.'}`
+    );
   }
+  const operationalPerformance = opParts.join('\n\n');
 
   const topOpex = [...current.opexByCategory].filter((o) => o.amountRp > 0).sort((a, b) => b.amountRp - a.amountRp)[0];
   const topSvc = [...services].sort((a, b) => b.contributionProfitRp - a.contributionProfitRp)[0];
@@ -915,23 +936,24 @@ export function buildDeterministicNarrative(
 
   const risks: string[] = [];
   if (current.operatingProfitRp < 0) {
-    risks.push(`Terdapat tekanan defisit operasional dimana operating profit berada pada angka ${formatRupiah(current.operatingProfitRp)} karena beban operating expenses melampaui contribution profit yang dihasilkan pada periode berjalan.`);
+    risks.push(`• Tekanan Defisit Operasional: Operating profit berada di angka ${formatRupiah(current.operatingProfitRp)} karena beban operating expenses saat ini melampaui contribution profit yang berhasil dikumpulkan.`);
   }
   if (opexRatio !== null && opexRatio > target.maxOpexRatioPct) {
-    risks.push(`Rasio pengeluaran operasional atau opex ratio berada di angka ${formatPercentOrNa(opexRatio)} yang melewati batas toleransi ${formatPercentOrNa(target.maxOpexRatioPct)} sehingga berisiko menggerus cadangan kas workshop.`);
+    risks.push(`• Beban OPEX Melebihi Batas: Opex ratio menyentuh ${formatPercentOrNa(opexRatio)} (di atas ambang aman ${formatPercentOrNa(target.maxOpexRatioPct)}), sehingga berpotensi menggerus cadangan kas workshop bila tidak segera dirampingkan.`);
   }
   if (cmPct !== null && cmPct < target.targetContributionMarginPct) {
-    risks.push(`Tingkat contribution margin saat ini sebesar ${formatPercentOrNa(cmPct)} masih berada di bawah target Owner sebesar ${formatPercentOrNa(target.targetContributionMarginPct)} yang menandakan perlunya evaluasi takaran pemakaian bahan kimia atau penyesuaian paket harga layanan.`);
+    risks.push(`• Margin Kontribusi Tipis: Contribution margin berada di ${formatPercentOrNa(cmPct)}, masih di bawah sasaran Owner ${formatPercentOrNa(target.targetContributionMarginPct)}—sinyal perlunya kontrol takaran bahan kimia atau penyesuaian paket harga.`);
   }
   if (current.reworkCount > 0) {
-    risks.push(`Tercatat ${current.reworkCount} kasus pengerjaan ulang pada tahap quality control yang berpotensi menunda pengakuan recognized revenue dan menyita kapasitas jam kerja teknisi.`);
+    risks.push(`• Kebocoran Kapasitas Rework: Ditemukan ${current.reworkCount} kasus pengerjaan ulang di gerbang quality control yang menunda pengakuan recognized revenue sekaligus menyita jam kerja teknisi.`);
   }
   if (current.posReceivablesRp > 0) {
-    risks.push(`Terdapat risiko keterlambatan arus kas masuk dari piutang nota kasir yang belum dilunasi pelanggan sebesar ${formatRupiah(current.posReceivablesRp)}.`);
+    risks.push(`• Risiko Tertahannya Arus Kas: Masih ada piutang nota kasir belum lunas senilai ${formatRupiah(current.posReceivablesRp)} yang perlu ditagih saat serah terima sepatu.`);
   }
-  if (risks.length === 0) {
-    risks.push('Tidak terdeteksi risiko keuangan maupun operasional yang mengkhawatirkan pada periode ini sehingga fokus utama adalah mempertahankan disiplin pencatatan transaksi kasir, pemakaian bahan aktual, dan ketepatan waktu pengerjaan.');
-  }
+  const businessRiskNarrative =
+    risks.length > 0
+      ? `Sinyal Risiko Terdeteksi — Terdapat ${risks.length} titik perhatian yang berpotensi memengaruhi arus kas dan laba bersih bengkel jika dibiarkan berlanjut:\n\n${risks.join('\n')}\n\nLangkah Pengamanan — Menutup celah di atas secara bertahap akan menjaga likuiditas kas tetap sehat sekaligus melindungi margin setiap pasang sepatu.`
+      : `Status Risiko Terkendali — Pada periode ini tidak terdeteksi tekanan defisit operating profit, lonjakan opex ratio, maupun hambatan kualitas yang membahayakan arus kas workshop.\n\nPenjaga Stabilitas ke Depan — Kondisi aman ini menjadi modal kuat untuk ekspansi order; cukup pertahankan disiplin pencatatan pemakaian bahan aktual, verifikasi foto di meja QC, dan ketepatan waktu serah terima.`;
 
   const insightParts: string[] = [];
   const promoteSvc = services.find((s) => s.quadrant === 'PROMOTE_UPSELL');
@@ -1011,7 +1033,7 @@ export function buildDeterministicNarrative(
     financialPerformance,
     operationalPerformance,
     financialImpact,
-    businessRisk: risks.join(' '),
+    businessRisk: businessRiskNarrative,
     strategicInsight,
     recommendedActions: actions.map(
       (a) => `Prioritas ${PRIORITY_LEVEL_LABELS[a.priority]} pada area ${a.area} yaitu ${a.action.toLowerCase()} guna ${a.expectedImpact.toLowerCase()}.`

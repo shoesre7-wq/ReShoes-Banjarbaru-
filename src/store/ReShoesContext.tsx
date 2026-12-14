@@ -962,12 +962,12 @@ interface ReShoesContextValue {
   ownerCustomEndMillis: number | null;
   setOwnerCustomRange: (start: number | null, end: number | null) => void;
   ownerAnalytics: OwnerFinancialAnalytics;
-  saveOpex: (opex: Omit<OperatingExpense, 'id' | 'createdAt' | 'updatedAt' | 'createdById' | 'createdByName'> & { id?: string }) => void;
-  updateOpexStatus: (opexId: string, status: OpexStatus) => void;
-  deleteOpex: (opexId: string) => void;
+  saveOpex: (opex: Omit<OperatingExpense, 'id' | 'createdAt' | 'updatedAt' | 'createdById' | 'createdByName'> & { id?: string }) => Promise<ActionResult>;
+  updateOpexStatus: (opexId: string, status: OpexStatus) => Promise<ActionResult>;
+  deleteOpex: (opexId: string) => Promise<ActionResult>;
   saveOwnerTarget: (target: Partial<OwnerFinancialTarget>) => void;
-  saveOtherFinancialEntry: (entry: Omit<OtherFinancialEntry, 'id' | 'createdAt' | 'createdById' | 'createdByName'> & { id?: string }) => void;
-  deleteOtherFinancialEntry: (entryId: string) => void;
+  saveOtherFinancialEntry: (entry: Omit<OtherFinancialEntry, 'id' | 'createdAt' | 'createdById' | 'createdByName'> & { id?: string }) => Promise<ActionResult>;
+  deleteOtherFinancialEntry: (entryId: string) => Promise<ActionResult>;
   lockFinancialSnapshot: () => void;
   aiNarrativeState: AiNarrativeState;
   runAiFinancialAnalysis: () => Promise<void>;
@@ -1376,30 +1376,39 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
 
+      const localHasDurableState =
+        stateRef.current.orders.length > 0 || hasDurableMembersOrData(stateRef.current);
+      const incomingHasDurableState =
+        (Array.isArray(snapshot.orders) && snapshot.orders.length > 0) ||
+        hasDurableMembersOrData(snapshot as Partial<PersistedState>);
+
       const incomingIsFullEmptyReset =
         Array.isArray(snapshot.orders) &&
         snapshot.orders.length === 0 &&
         !snapshot.ordersPatch &&
+        !incomingHasDurableState &&
         !options?.allowEmptyWipe &&
         !allowEmptyFromDummyScrub &&
         !explicitOperationalClearRef.current;
 
-      if (incomingIsFullEmptyReset && stateRef.current.orders.length > 0) {
+      if (incomingIsFullEmptyReset && localHasDurableState) {
         const currentScrub = scrubDummySimulationFromSnapshot(
           stateRef.current as unknown as Record<string, unknown>
         );
-        const realOrdersInMemory = Array.isArray((currentScrub.scrubbed as unknown as PersistedState).orders)
-          ? (currentScrub.scrubbed as unknown as PersistedState).orders.length
+        const scrubbedState = currentScrub.scrubbed as unknown as PersistedState;
+        const realOrdersInMemory = Array.isArray(scrubbedState.orders)
+          ? scrubbedState.orders.length
           : 0;
-        if (realOrdersInMemory === 0) {
-          // In-memory orders were only dummy simulation records; allow clean reset!
+        const otherRealDurableInMemory = hasDurableMembersOrData(scrubbedState);
+        if (realOrdersInMemory === 0 && !otherRealDurableInMemory) {
+          // In-memory state only held dummy simulation records; allow clean reset!
           explicitOperationalClearRef.current = true;
         }
       }
 
-      if (incomingIsFullEmptyReset && stateRef.current.orders.length > 0 && !explicitOperationalClearRef.current) {
+      if (incomingIsFullEmptyReset && localHasDurableState && !explicitOperationalClearRef.current) {
         // ANTI-RESET GUARD: Server container just cold-booted empty after hourly rotation!
-        // Never let an empty cold-boot server snapshot wipe out the browser's populated workshop state.
+        // Never let an empty cold-boot server snapshot wipe out the browser's populated workshop state (including OPEX/Biaya when orders=0).
         // Instead, mark needsCloudRestore = true and immediately push our populated state back to the server!
         updateCloudRestoreState(true, 'FULL_REQUIRED');
         const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
@@ -1599,7 +1608,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       ) {
         return;
       }
-      if (stateRef.current.orders.length === 0 && !explicitOperationalClearRef.current) {
+      if (
+        stateRef.current.orders.length === 0 &&
+        !hasDurableMembersOrData(stateRef.current) &&
+        !explicitOperationalClearRef.current
+      ) {
         setState((prev) => ({
           ...prev,
           ...vault.snapshot,
@@ -2183,6 +2196,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         body?: unknown;
         timeoutMs?: number;
         forceApplySnapshot?: boolean;
+        allowEmptyWipe?: boolean;
         _retriedAfterAuth?: boolean;
       }
     ): Promise<{ ok: boolean; data?: T; error?: string }> => {
@@ -2195,7 +2209,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         return {
           ok: false,
-          error: 'Koneksi internet terputus. Perubahan antrean produksi membutuhkan konfirmasi server agar aturan FIFO tetap aman.',
+          error: 'Koneksi internet terputus. Perubahan membutuhkan konfirmasi server agar data tetap sinkron & aman.',
         };
       }
       const token = authTokenRef.current;
@@ -2244,8 +2258,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!res.ok) {
           return { ok: false, error: json.error || `Gagal memproses permintaan (HTTP ${res.status}).` };
         }
+        if (!options?.allowEmptyWipe) {
+          explicitOperationalClearRef.current = false;
+        }
         if (json.snapshot) {
-          applyServerSnapshot(json.snapshot, options?.forceApplySnapshot ? { force: true } : undefined);
+          applyServerSnapshot(
+            json.snapshot,
+            options?.forceApplySnapshot || options?.allowEmptyWipe
+              ? {
+                  force: Boolean(options?.forceApplySnapshot),
+                  allowEmptyWipe: Boolean(options?.allowEmptyWipe),
+                }
+              : undefined
+          );
         }
         setConnectionStatus('online');
         return { ok: true, data: json };
@@ -2493,10 +2518,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsOwnerSession(ownerFlag);
         setOwnerMemberId(ownerFlag ? (json.ownerMemberId ?? json.member.id) : null);
         const serverOrdersLen = Array.isArray(json.snapshot?.orders) ? json.snapshot!.orders!.length : 0;
-        const localHasMoreOrders = stateRef.current.orders.length > 0 && serverOrdersLen === 0;
-        const needsRestore = Boolean(json.needsCloudRestore || localHasMoreOrders);
+        const localHasMoreData =
+          (stateRef.current.orders.length > 0 || hasDurableMembersOrData(stateRef.current)) &&
+          serverOrdersLen === 0 &&
+          !hasDurableMembersOrData(json.snapshot);
+        const needsRestore = Boolean(json.needsCloudRestore || localHasMoreData);
         const nextMode: CloudRestoreMode = json.cloudRestoreMode ?? (needsRestore ? 'FULL_REQUIRED' : 'NONE');
-        if (typeof json.needsCloudRestore === 'boolean' || localHasMoreOrders) {
+        if (typeof json.needsCloudRestore === 'boolean' || localHasMoreData) {
           updateCloudRestoreState(needsRestore, nextMode);
         }
         setStaySignedInFlag(true);
@@ -2649,10 +2677,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsOwnerSession(ownerFlag);
         setOwnerMemberId(ownerFlag ? (json.ownerMemberId ?? json.member.id) : null);
         const serverOrdersLen = Array.isArray(json.snapshot?.orders) ? json.snapshot!.orders!.length : 0;
-        const localHasMoreOrders = stateRef.current.orders.length > 0 && serverOrdersLen === 0;
-        const needsRestore = Boolean(json.needsCloudRestore || localHasMoreOrders);
+        const localHasMoreData =
+          (stateRef.current.orders.length > 0 || hasDurableMembersOrData(stateRef.current)) &&
+          serverOrdersLen === 0 &&
+          !hasDurableMembersOrData(json.snapshot);
+        const needsRestore = Boolean(json.needsCloudRestore || localHasMoreData);
         const nextMode: CloudRestoreMode = json.cloudRestoreMode ?? (needsRestore ? 'FULL_REQUIRED' : 'NONE');
-        if (typeof json.needsCloudRestore === 'boolean' || localHasMoreOrders) {
+        if (typeof json.needsCloudRestore === 'boolean' || localHasMoreData) {
           updateCloudRestoreState(needsRestore, nextMode);
         }
         if (json.snapshot) {
@@ -4093,78 +4124,92 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   ]);
 
   const saveOpex = useCallback<ReShoesContextValue['saveOpex']>(
-    (opex) => {
-      const now = Date.now();
-      const exists = opex.id ? stateRef.current.operatingExpenses.some((x) => x.id === opex.id) : false;
-      const id = opex.id || generateId('opex');
-      const nextRow: OperatingExpense = {
-        id,
-        expenseDateMillis: opex.expenseDateMillis,
-        categoryCode: opex.categoryCode,
-        categoryName: opex.categoryName,
-        title: opex.title.trim(),
-        description: opex.description?.trim() || null,
-        amountRp: Math.max(0, opex.amountRp),
-        paymentMethod: opex.paymentMethod,
-        vendorName: opex.vendorName?.trim() || null,
-        paymentAccount: opex.paymentAccount?.trim() || null,
-        receiptImageDataUrl: opex.receiptImageDataUrl ?? null,
-        status: opex.status,
-        createdById: activeMember?.id ?? 'acc_owner',
-        createdByName: activeMember?.displayName ?? 'Owner ReShoes',
-        approvedById: opex.status === 'APPROVED' ? activeMember?.id ?? 'acc_owner' : null,
-        createdAt: now,
-        updatedAt: now,
-      };
-      const nextOpex = exists
-        ? stateRef.current.operatingExpenses.map((x) => (x.id === id ? { ...x, ...nextRow, createdAt: x.createdAt } : x))
-        : [nextRow, ...stateRef.current.operatingExpenses];
-      const details = `OPEX "${nextRow.title}" Rp${nextRow.amountRp.toLocaleString('id-ID')} (${nextRow.status})`;
-      setState((prev) => ({
-        ...prev,
-        operatingExpenses: nextOpex,
-        auditLogs: [makeAudit(prev, 'SAVE_OPEX', 'OperatingExpense', id, details), ...prev.auditLogs],
-      }));
-      syncKvPatchToServer(
-        { operatingExpenses: nextOpex },
+    async (opex) => {
+      explicitOperationalClearRef.current = false;
+      const res = await apiRequest<{ expense?: OperatingExpense; snapshot?: DeltaSnapshotPayload }>(
+        '/api/owner/opex',
         {
-          action: 'SAVE_OPEX',
-          entityType: 'OperatingExpense',
-          entityId: id,
-          details,
+          method: 'POST',
+          body: opex,
+          forceApplySnapshot: true,
         }
       );
-      showToast('Biaya operasional (OPEX) disimpan.', 'success');
+      if (!res.ok) {
+        const err = res.error || 'Gagal menyimpan biaya operasional (OPEX).';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+      if (res.data?.snapshot) {
+        void saveStateToIndexedDbVault({
+          state: { ...stateRef.current, ...(res.data.snapshot as Partial<PersistedState>) },
+          stateVersion: lastAppliedStateVersionRef.current,
+          storageEpoch: lastAppliedStorageEpochRef.current,
+          cloudRevision: lastKnownCloudRevisionRef.current,
+          allowEmptyOverwrite: false,
+        });
+      }
+      showToast('Biaya operasional (OPEX) disimpan permanen.', 'success');
+      return { ok: true };
     },
-    [activeMember, makeAudit, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
-  const updateOpexStatus = useCallback(
-    (opexId: string, status: OpexStatus) => {
-      const nextOpex = stateRef.current.operatingExpenses.map((x) =>
-        x.id === opexId
-          ? { ...x, status, approvedById: status === 'APPROVED' ? activeMember?.id ?? 'acc_owner' : x.approvedById, updatedAt: Date.now() }
-          : x
+  const updateOpexStatus = useCallback<ReShoesContextValue['updateOpexStatus']>(
+    async (opexId: string, status: OpexStatus) => {
+      explicitOperationalClearRef.current = false;
+      const res = await apiRequest<{ snapshot?: DeltaSnapshotPayload }>(
+        `/api/owner/opex/${encodeURIComponent(opexId)}/status`,
+        {
+          method: 'PATCH',
+          body: { status },
+          forceApplySnapshot: true,
+        }
       );
-      setState((prev) => ({ ...prev, operatingExpenses: nextOpex }));
-      syncKvPatchToServer({ operatingExpenses: nextOpex });
+      if (!res.ok) {
+        const err = res.error || 'Gagal memperbarui status OPEX.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
       showToast(`Status OPEX diubah ke ${status}.`, 'success');
+      return { ok: true };
     },
-    [activeMember, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
-  const deleteOpex = useCallback(
-    (opexId: string) => {
-      const nextOpex = stateRef.current.operatingExpenses.filter((x) => x.id !== opexId);
-      setState((prev) => ({ ...prev, operatingExpenses: nextOpex }));
-      syncKvPatchToServer({ operatingExpenses: nextOpex });
+  const deleteOpex = useCallback<ReShoesContextValue['deleteOpex']>(
+    async (opexId: string) => {
+      const res = await apiRequest<{ deletedId?: string; snapshot?: DeltaSnapshotPayload }>(
+        `/api/owner/opex/${encodeURIComponent(opexId)}`,
+        {
+          method: 'DELETE',
+          forceApplySnapshot: true,
+          allowEmptyWipe: true,
+        }
+      );
+      if (!res.ok) {
+        const err = res.error || 'Gagal menghapus catatan OPEX.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+      if (res.data?.snapshot) {
+        const nextSnap = { ...stateRef.current, ...(res.data.snapshot as Partial<PersistedState>) };
+        void saveStateToIndexedDbVault({
+          state: nextSnap,
+          stateVersion: lastAppliedStateVersionRef.current,
+          storageEpoch: lastAppliedStorageEpochRef.current,
+          cloudRevision: lastKnownCloudRevisionRef.current,
+          allowEmptyOverwrite: !hasDurableMembersOrData(nextSnap),
+        });
+      }
       showToast('Catatan OPEX dihapus.', 'info');
+      return { ok: true };
     },
-    [showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
   const saveOwnerTarget = useCallback(
     (patch: Partial<OwnerFinancialTarget>) => {
+      explicitOperationalClearRef.current = false;
       const nextTarget = {
         ...stateRef.current.ownerTarget,
         ...patch,
@@ -4179,35 +4224,65 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const saveOtherFinancialEntry = useCallback<ReShoesContextValue['saveOtherFinancialEntry']>(
-    (entry) => {
-      const now = Date.now();
-      const id = entry.id || generateId('oth');
-      const next: OtherFinancialEntry = {
-        id,
-        entryDateMillis: entry.entryDateMillis,
-        entryType: entry.entryType,
-        title: entry.title.trim(),
-        notes: entry.notes?.trim() || null,
-        amountRp: Math.max(0, entry.amountRp),
-        createdById: activeMember?.id ?? 'acc_owner',
-        createdByName: activeMember?.displayName ?? 'Owner ReShoes',
-        createdAt: now,
-      };
-      const nextEntries = [next, ...stateRef.current.otherFinancialEntries];
-      setState((prev) => ({ ...prev, otherFinancialEntries: nextEntries }));
-      syncKvPatchToServer({ otherFinancialEntries: nextEntries });
-      showToast('Pos pendapatan/beban non-operasional dicatat.', 'success');
+    async (entry) => {
+      explicitOperationalClearRef.current = false;
+      const res = await apiRequest<{ entry?: OtherFinancialEntry; snapshot?: DeltaSnapshotPayload }>(
+        '/api/owner/other-financial',
+        {
+          method: 'POST',
+          body: entry,
+          forceApplySnapshot: true,
+        }
+      );
+      if (!res.ok) {
+        const err = res.error || 'Gagal menyimpan pos pendapatan/beban non-operasional.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+      if (res.data?.snapshot) {
+        void saveStateToIndexedDbVault({
+          state: { ...stateRef.current, ...(res.data.snapshot as Partial<PersistedState>) },
+          stateVersion: lastAppliedStateVersionRef.current,
+          storageEpoch: lastAppliedStorageEpochRef.current,
+          cloudRevision: lastKnownCloudRevisionRef.current,
+          allowEmptyOverwrite: false,
+        });
+      }
+      showToast('Pos pendapatan/beban non-operasional dicatat permanen.', 'success');
+      return { ok: true };
     },
-    [activeMember, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
-  const deleteOtherFinancialEntry = useCallback(
-    (entryId: string) => {
-      const nextEntries = stateRef.current.otherFinancialEntries.filter((x) => x.id !== entryId);
-      setState((prev) => ({ ...prev, otherFinancialEntries: nextEntries }));
-      syncKvPatchToServer({ otherFinancialEntries: nextEntries });
+  const deleteOtherFinancialEntry = useCallback<ReShoesContextValue['deleteOtherFinancialEntry']>(
+    async (entryId: string) => {
+      const res = await apiRequest<{ deletedId?: string; snapshot?: DeltaSnapshotPayload }>(
+        `/api/owner/other-financial/${encodeURIComponent(entryId)}`,
+        {
+          method: 'DELETE',
+          forceApplySnapshot: true,
+          allowEmptyWipe: true,
+        }
+      );
+      if (!res.ok) {
+        const err = res.error || 'Gagal menghapus pos non-operasional.';
+        showToast(err, 'error');
+        return { ok: false, error: err };
+      }
+      if (res.data?.snapshot) {
+        const nextSnap = { ...stateRef.current, ...(res.data.snapshot as Partial<PersistedState>) };
+        void saveStateToIndexedDbVault({
+          state: nextSnap,
+          stateVersion: lastAppliedStateVersionRef.current,
+          storageEpoch: lastAppliedStorageEpochRef.current,
+          cloudRevision: lastKnownCloudRevisionRef.current,
+          allowEmptyOverwrite: !hasDurableMembersOrData(nextSnap),
+        });
+      }
+      showToast('Pos non-operasional dihapus.', 'info');
+      return { ok: true };
     },
-    [syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
   const lockFinancialSnapshot = useCallback(() => {
@@ -5549,10 +5624,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setIsOwnerSession(ownerFlag);
           setOwnerMemberId(ownerFlag ? (json.ownerMemberId ?? json.member.id) : null);
           const serverOrdersLen = Array.isArray(json.snapshot?.orders) ? json.snapshot!.orders!.length : 0;
-          const localHasMoreOrders = stateRef.current.orders.length > 0 && serverOrdersLen === 0;
-          const needsRestore = Boolean(json.needsCloudRestore || localHasMoreOrders);
+          const localHasMoreData =
+            (stateRef.current.orders.length > 0 || hasDurableMembersOrData(stateRef.current)) &&
+            serverOrdersLen === 0 &&
+            !hasDurableMembersOrData(json.snapshot);
+          const needsRestore = Boolean(json.needsCloudRestore || localHasMoreData);
           const nextMode: CloudRestoreMode = json.cloudRestoreMode ?? (needsRestore ? 'FULL_REQUIRED' : 'NONE');
-          if (typeof json.needsCloudRestore === 'boolean' || localHasMoreOrders) {
+          if (typeof json.needsCloudRestore === 'boolean' || localHasMoreData) {
             updateCloudRestoreState(needsRestore, nextMode);
           }
           setStaySignedInFlag(true);
@@ -5833,8 +5911,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     let idleCallbackId: number | null = null;
 
-    // Tier 1: Save immediately (300ms debounce) to Browser IndexedDB Durable Vault on every state mutation
-    if (stateRef.current.orders.length > 0 || explicitOperationalClearRef.current) {
+    // Tier 1: Save immediately (300ms debounce) to Browser IndexedDB Durable Vault on every state mutation (including OPEX/Biaya when orders=0)
+    if (
+      stateRef.current.orders.length > 0 ||
+      hasDurableMembersOrData(stateRef.current) ||
+      explicitOperationalClearRef.current
+    ) {
       timers.push(
         setTimeout(() => {
           void saveStateToIndexedDbVault({
@@ -5910,7 +5992,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Periodic Live Database Backup (only syncs to cloud when dirty; avoids idle Firestore read/write quota burn)
   useEffect(() => {
     const timer = setInterval(() => {
-      if (stateRef.current.orders.length > 0 && firestoreDirtyRef.current) {
+      if (
+        (stateRef.current.orders.length > 0 || hasDurableMembersOrData(stateRef.current)) &&
+        firestoreDirtyRef.current
+      ) {
         void saveStateToIndexedDbVault({
           state: stateRef.current,
           stateVersion: lastAppliedStateVersionRef.current,
@@ -5942,7 +6027,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Flush pending IndexedDB, Cloud Store & backend persistence immediately when tab hides, unloads, or wakes back up
   useEffect(() => {
     const flushIfDirty = (reason: string, keepalive: boolean) => {
-      if (stateRef.current.orders.length > 0 || explicitOperationalClearRef.current) {
+      if (
+        stateRef.current.orders.length > 0 ||
+        hasDurableMembersOrData(stateRef.current) ||
+        explicitOperationalClearRef.current
+      ) {
         void saveStateToIndexedDbVault({
           state: stateRef.current,
           stateVersion: lastAppliedStateVersionRef.current,
