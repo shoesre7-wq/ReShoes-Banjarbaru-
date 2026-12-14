@@ -19,13 +19,21 @@ import {
   buildPhotoRecordShards,
   buildShoeRecordFields,
   chunkWriteOpsByLimits,
+  clearFirestoreQuotaPause,
   db,
   estimateUtf8Bytes,
   finiteNum,
+  FIRESTORE_QUOTA_UPGRADE_URL,
+  FirestoreQuotaExceededError,
+  handleFirestoreError,
+  isFirestoreQuotaError,
+  isFirestoreQuotaPaused,
   isValidFirestoreId,
+  markFirestoreQuotaExceeded,
   MAX_BATCH_BYTES,
   MAX_FIRESTORE_DOC_BYTES,
   MAX_FIRESTORE_PHOTO_CHARS,
+  OperationType,
   reassembleLedgerShards,
   reassemblePhotoShards,
   splitBackupPayloadIntoHttpChunks,
@@ -1028,4 +1036,77 @@ test('SSOT: ProductionQueueEngine persists stateVersion, storageEpoch, and cloud
   }
 });
 
+test('Firestore quota circuit breaker detects free-tier daily quota errors, pauses cleanly, and exposes upgrade URL', () => {
+  clearFirestoreQuotaPause();
+  assert.equal(isFirestoreQuotaPaused(), false);
+  assert.equal(
+    FIRESTORE_QUOTA_UPGRADE_URL,
+    'https://console.firebase.google.com/project/serene-academy-zdrm3/firestore/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/data?openUpgradeDialog=true'
+  );
 
+  const sampleErr = new Error(
+    "Quota limit exceeded. Cause - Quota exceeded for quota metric 'Free daily read units per project (free tier database)'"
+  );
+  assert.equal(isFirestoreQuotaError(sampleErr), true);
+  assert.equal(isFirestoreQuotaError(new Error('Missing or insufficient permissions')), false);
+
+  assert.throws(
+    () => handleFirestoreError(sampleErr, OperationType.GET, 'workshops/reshoes_main'),
+    (err: unknown) =>
+      err instanceof FirestoreQuotaExceededError &&
+      err.operationType === OperationType.GET &&
+      err.path === 'workshops/reshoes_main' &&
+      err.quotaUrl === FIRESTORE_QUOTA_UPGRADE_URL
+  );
+  assert.equal(isFirestoreQuotaPaused(), true);
+
+  clearFirestoreQuotaPause();
+  assert.equal(isFirestoreQuotaPaused(), false);
+  markFirestoreQuotaExceeded(sampleErr);
+  assert.equal(isFirestoreQuotaPaused(), true);
+  clearFirestoreQuotaPause();
+});
+
+test('SOP_DOC ledger records match blueprint and firestore.rules allows all workshop staff to manage SOP_DOC', () => {
+  const now = Date.now();
+  const sopLedger = buildLedgerRecordFields(
+    'SOP_DOC',
+    'sop_123',
+    'SOP-OPS-01',
+    null,
+    now,
+    {
+      id: 'sop_123',
+      code: 'SOP-OPS-01',
+      title: 'SOP Cuci Sepatu',
+      category: 'OPERASIONAL',
+      driveUrl: 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view',
+    },
+    'reshoes_main',
+    'uid_tech_google'
+  );
+
+  const blueprint = JSON.parse(fs.readFileSync(path.resolve('firebase-blueprint.json'), 'utf8')) as {
+    entities: {
+      LedgerRecord: {
+        properties: { recordKind: { enum: string[] } };
+        required: string[];
+      };
+    };
+  };
+  assert.ok(
+    blueprint.entities.LedgerRecord.properties.recordKind.enum.includes('SOP_DOC'),
+    'firebase-blueprint.json must include SOP_DOC in LedgerRecord.recordKind.enum'
+  );
+  assert.equal(sopLedger.recordKind, 'SOP_DOC');
+  assert.equal(sopLedger.workshopId, 'reshoes_main');
+  assert.equal(sopLedger.entityId, 'SOP-OPS-01');
+  assert.equal(typeof sopLedger.id, 'string');
+
+  const rulesContent = fs.readFileSync(path.resolve('firestore.rules'), 'utf8');
+  assert.ok(rulesContent.includes("'SOP_DOC'"), 'firestore.rules must allow SOP_DOC recordKind');
+  assert.ok(
+    rulesContent.includes("existing().recordKind == 'SOP_DOC' && isWorkshopStaff(workshopId)"),
+    'firestore.rules must allow all active workshop staff to delete SOP_DOC ledger records'
+  );
+});

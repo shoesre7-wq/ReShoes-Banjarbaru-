@@ -4,6 +4,7 @@ import {
   Archive,
   BarChart3,
   Bell,
+  BookOpen,
   Briefcase,
   Building2,
   CheckCheck,
@@ -102,6 +103,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     }
     return {
       ops: true,
+      sop_center: true,
       pos_crm: true,
       catalog_team: false,
       owner_bi: true,
@@ -150,6 +152,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       (state.marketingCampaigns ?? []).filter((c) => c.status === 'PENDING_OWNER_APPROVAL').length,
     [state.marketingCampaigns, state.marketingRecommendations]
   );
+  const sopDocumentCount = useMemo(() => (state.sopDocuments ?? []).length, [state.sopDocuments]);
 
   const primaryBottomTabs: NavEntry[] = isManager
     ? [
@@ -181,6 +184,19 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           { id: 'waiting_list', label: 'Waiting List Tahap', icon: <ListChecks className="h-4 w-4" />, badge: readyQueueCount },
           { id: 'tasks', label: 'Daftar Tugas Kerja', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
           ...(!isManager ? [{ id: 'finance' as AppScreenId, label: 'Upah & Riwayat', icon: <Wallet className="h-4 w-4" /> }] : []),
+        ],
+      },
+      {
+        key: 'sop_center',
+        label: 'SOP Perusahaan',
+        defaultOpen: true,
+        items: [
+          {
+            id: 'sop_library',
+            label: 'SOP Perusahaan (GDrive)',
+            icon: <BookOpen className="h-4 w-4 text-[var(--brand-gold)]" />,
+            badge: sopDocumentCount > 0 ? sopDocumentCount : undefined,
+          },
         ],
       },
       {
@@ -264,7 +280,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         }),
       }))
       .filter((g) => g.items.length > 0);
-  }, [activeTaskCount, isManager, isOwner, openAnomalyCount, pendingHoldCount, pendingMarketingCount, pendingQcCount, readyQueueCount, reorderCount]);
+  }, [activeTaskCount, isManager, isOwner, openAnomalyCount, pendingHoldCount, pendingMarketingCount, pendingQcCount, readyQueueCount, reorderCount, sopDocumentCount]);
 
   const toggleGroup = (key: string) => {
     setOpenGroups((prev) => {

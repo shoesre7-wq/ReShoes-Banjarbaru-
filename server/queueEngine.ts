@@ -21,6 +21,7 @@ import {
 } from '../src/data/masterData.ts';
 import { detectFinancialAnomalies } from '../src/domain/biFinancialServices.ts';
 import { resolveLoyaltyTier } from '../src/domain/biCustomerAiServices.ts';
+import { parseAndValidateGoogleDriveUrl } from '../src/utils/googleDriveSop.ts';
 import { APP_ROLE_LABELS } from '../src/types/models.ts';
 import type {
   AiShoeAssessment,
@@ -114,8 +115,11 @@ import type {
   ShoeServiceLine,
   ShoeStageEditItem,
   ShoeStatus,
+  SopDocumentCategory,
   SopExecutionCheckResult,
   SopExecutionRecord,
+  SopLibraryDocument,
+  SopLibraryDocumentInput,
   SopTemplate,
   StageProgressHistory,
   SystemSettings,
@@ -206,6 +210,7 @@ export interface ServerStateSnapshot {
   marketingAgentSettings: MarketingAgentSettings;
   marketingAgentLogs: MarketingAgentLog[];
   marketingEconomicAnalyses: MarketingEconomicFrameworkReport[];
+  sopDocuments: SopLibraryDocument[];
   serverTimestamp: number;
   stateVersion?: number;
   storageEpoch?: string;
@@ -1867,6 +1872,7 @@ export class ProductionQueueEngine {
       marketingAgentSettings: this.getKv('marketingAgentSettings', this.defaultMarketingAgentSettings(now)),
       marketingAgentLogs: this.getKv('marketingAgentLogs', []),
       marketingEconomicAnalyses: this.getKv('marketingEconomicAnalyses', []),
+      sopDocuments: this.getKv('sopDocuments', []),
       serverTimestamp: now,
       stateVersion: this.stateVersion,
       storageEpoch: this.storageEpoch,
@@ -2766,6 +2772,7 @@ export class ProductionQueueEngine {
       'marketingExperiments',
       'marketingAgentSettings',
       'marketingAgentLogs',
+      'sopDocuments',
       'marketingEconomicAnalyses',
     ];
     this.runTx(() => {
@@ -7193,6 +7200,7 @@ export class ProductionQueueEngine {
         'marketingExperiments',
         'marketingAgentLogs',
         'marketingEconomicAnalyses',
+        'sopDocuments',
       ];
       arrayKvKeys.forEach((k) => {
         const val = s[k];
@@ -7643,6 +7651,7 @@ export class ProductionQueueEngine {
         'marketingExperiments',
         'marketingAgentLogs',
         'marketingEconomicAnalyses',
+        'sopDocuments',
       ];
 
       for (const k of arrayKvKeys) {
@@ -7907,7 +7916,14 @@ export class ProductionQueueEngine {
       const opex = this.getKv<OperatingExpense[]>('operatingExpenses', []);
       const cashTx = this.getKv<CashTransaction[]>('cashTransactions', []);
       const budgets = this.getKv<FinancialBudget[]>('financialBudgets', []);
-      return customers.length > 0 || opex.length > 0 || cashTx.length > 0 || budgets.length > 0;
+      const sopDocs = this.getKv<SopLibraryDocument[]>('sopDocuments', []);
+      return (
+        customers.length > 0 ||
+        opex.length > 0 ||
+        cashTx.length > 0 ||
+        budgets.length > 0 ||
+        sopDocs.length > 0
+      );
     } catch {
       return false;
     }
@@ -9668,6 +9684,160 @@ export class ProductionQueueEngine {
         `${report.regionFocus} (${report.periodLabel})`
       );
       return this.getFullSnapshot();
+    });
+  }
+
+  // =========================================================================
+  // ALL-ROLE COMPANY SOP DOCUMENT LIBRARY (GOOGLE DRIVE BACKED)
+  // =========================================================================
+
+  listSopLibraryDocuments(actorId: string | undefined): SopLibraryDocument[] {
+    this.requireActor(actorId);
+    const docs = this.getKv<SopLibraryDocument[]>('sopDocuments', []);
+    return [...docs].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  upsertSopLibraryDocument(
+    actorId: string | undefined,
+    input: SopLibraryDocumentInput
+  ): { document: SopLibraryDocument; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    const title = String(input?.title ?? '').trim().slice(0, 180);
+    if (!title) {
+      throw new QueueEngineError(400, 'INVALID_SOP_TITLE', 'Judul SOP wajib diisi.');
+    }
+
+    const parsedDrive = parseAndValidateGoogleDriveUrl(String(input?.driveUrl ?? ''));
+    if (!parsedDrive.valid) {
+      throw new QueueEngineError(
+        400,
+        'INVALID_GDRIVE_URL',
+        parsedDrive.error || 'Link Google Drive tidak valid.'
+      );
+    }
+
+    const validCategories = new Set<SopDocumentCategory>([
+      'OPERASIONAL',
+      'QC_KUALITAS',
+      'KASIR_POS',
+      'LAYANAN_PELANGGAN',
+      'KEUANGAN_ADMIN',
+      'UMUM_K3',
+    ]);
+    const category: SopDocumentCategory = validCategories.has(input.category)
+      ? input.category
+      : 'OPERASIONAL';
+
+    const validTargetRoles = new Set<string>([
+      'ALL',
+      'OWNER',
+      'ADMIN',
+      'QC_INSPECTOR',
+      'TECHNICIAN',
+    ]);
+    const rawRoles: string[] = Array.isArray(input.targetRoles) ? input.targetRoles : ['ALL'];
+    const filteredRoles = Array.from(
+      new Set(rawRoles.filter((r): r is AppRole | 'ALL' => validTargetRoles.has(r)))
+    );
+    const targetRoles: Array<AppRole | 'ALL'> =
+      filteredRoles.length === 0 || filteredRoles.includes('ALL') ? ['ALL'] : filteredRoles;
+
+    const version = String(input.version ?? '').trim().slice(0, 32) || 'v1.0';
+    const summary = String(input.summary ?? '').trim().slice(0, 1000);
+    const fileName = input.fileName ? String(input.fileName).trim().slice(0, 180) : null;
+    const mimeType = input.mimeType ? String(input.mimeType).trim().slice(0, 120) : null;
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const existingList = this.getKv<SopLibraryDocument[]>('sopDocuments', []);
+      const existing = input.id ? existingList.find((d) => d.id === input.id) : undefined;
+
+      const rawCode = String(input.code ?? '').trim().toUpperCase().slice(0, 40);
+      const autoCodePrefix: Record<SopDocumentCategory, string> = {
+        OPERASIONAL: 'SOP-OPS',
+        QC_KUALITAS: 'SOP-QC',
+        KASIR_POS: 'SOP-POS',
+        LAYANAN_PELANGGAN: 'SOP-CS',
+        KEUANGAN_ADMIN: 'SOP-ADM',
+        UMUM_K3: 'SOP-UMUM',
+      };
+      const code =
+        rawCode ||
+        existing?.code ||
+        `${autoCodePrefix[category]}-${String(existingList.length + 1).padStart(2, '0')}`;
+
+      const saved: SopLibraryDocument = {
+        id: existing ? existing.id : generateId('sopdoc'),
+        code,
+        title,
+        category,
+        targetRoles,
+        version,
+        summary,
+        driveUrl: parsedDrive.canonicalUrl,
+        driveFileId: parsedDrive.driveFileId,
+        driveFileType: parsedDrive.driveFileType,
+        previewUrl: parsedDrive.previewUrl,
+        fileName: fileName ?? existing?.fileName ?? null,
+        mimeType: mimeType ?? existing?.mimeType ?? null,
+        createdById: existing ? existing.createdById : actor.id,
+        createdByName: existing ? existing.createdByName : actor.displayName,
+        createdByRole: existing ? existing.createdByRole : actor.role,
+        updatedById: actor.id,
+        updatedByName: actor.displayName,
+        createdAt: existing ? existing.createdAt : now,
+        updatedAt: now,
+      };
+
+      const nextList = existing
+        ? existingList.map((d) => (d.id === existing.id ? saved : d))
+        : [saved, ...existingList];
+
+      this.setKv('sopDocuments', nextList, now);
+      this.insertAuditLog(
+        actor,
+        existing ? 'UPDATE_SOP_LIBRARY_DOC' : 'CREATE_SOP_LIBRARY_DOC',
+        'SopLibraryDocument',
+        saved.id,
+        `${saved.code} — ${saved.title} (${saved.version})`
+      );
+      return {
+        document: saved,
+        snapshot: this.getFullSnapshot(),
+      };
+    });
+  }
+
+  deleteSopLibraryDocument(
+    actorId: string | undefined,
+    docId: string
+  ): { deletedId: string; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    const cleanId = String(docId ?? '').trim();
+    if (!cleanId) {
+      throw new QueueEngineError(400, 'INVALID_SOP_ID', 'ID dokumen SOP tidak valid.');
+    }
+
+    return this.runTx(() => {
+      const now = Date.now();
+      const existingList = this.getKv<SopLibraryDocument[]>('sopDocuments', []);
+      const target = existingList.find((d) => d.id === cleanId);
+      if (!target) {
+        throw new QueueEngineError(404, 'SOP_DOC_NOT_FOUND', 'Dokumen SOP tidak ditemukan.');
+      }
+      const nextList = existingList.filter((d) => d.id !== cleanId);
+      this.setKv('sopDocuments', nextList, now);
+      this.insertAuditLog(
+        actor,
+        'DELETE_SOP_LIBRARY_DOC',
+        'SopLibraryDocument',
+        target.id,
+        `Hapus SOP ${target.code} — ${target.title}`
+      );
+      return {
+        deletedId: target.id,
+        snapshot: this.getFullSnapshot(),
+      };
     });
   }
 }

@@ -51,6 +51,9 @@ const SystemArchitectureScreen = lazy(() =>
 const CompanyVisionMissionScreen = lazy(() =>
   import('./screens/CompanyVisionMissionScreen').then((m) => ({ default: m.CompanyVisionMissionScreen }))
 );
+const SopLibraryScreen = lazy(() =>
+  import('./screens/SopLibraryScreen').then((m) => ({ default: m.SopLibraryScreen }))
+);
 
 const ScreenLoader: React.FC = () => (
   <div className="flex min-h-[240px] items-center justify-center p-6">
@@ -107,6 +110,7 @@ const ReShoesRouter: React.FC = () => {
       void import('./screens/ProductionQueueScreen');
       void import('./screens/QualityControlScreen');
       void import('./screens/SystemArchitectureScreen');
+      void import('./screens/SopLibraryScreen');
       if (activeMember.role === 'TECHNICIAN') {
         void import('./screens/TasksScreen');
         void import('./screens/WaitingListScreen');
@@ -223,6 +227,8 @@ const ReShoesRouter: React.FC = () => {
         return <SystemArchitectureScreen />;
       case 'company_vision_mission':
         return <CompanyVisionMissionScreen />;
+      case 'sop_library':
+        return <SopLibraryScreen />;
       default:
         return <DashboardScreen />;
     }

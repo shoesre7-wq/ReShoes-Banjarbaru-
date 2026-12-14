@@ -488,6 +488,27 @@ export const MODULE_SYSTEM_INFO_CATALOG: Record<string, ModuleSystemInfoEntry> =
     keyFeatures: ['Ganti Tema Terang/Gelap/Sistem', 'Sinkronisasi & Backup Semua Peran', 'Ekspor & Pulihkan Cadangan JSON', 'Log Aktivitas & Keamanan Akun'],
     flowStepOrder: 22,
   },
+  sop_library: {
+    id: 'sop_library',
+    screenId: 'sop_library',
+    title: 'SOP Perusahaan (Google Drive)',
+    categoryLabel: 'Modul Standar Operasional (Semua Role)',
+    domainCode: 'OPERASIONAL',
+    domainLabel: 'Operasional & Standar Kerja',
+    featureSummaryHeading:
+      'Perpustakaan SOP perusahaan berbasis Google Drive yang dapat ditambah, diubah judul maupun tautannya, dihapus, dan dibaca langsung oleh semua peran',
+    featureFunctionNarrative:
+      'Halaman SOP Perusahaan menjadi pusat panduan kerja bagi seluruh anggota tim mulai dari Owner, Admin Kasir, QC Inspector, hingga Teknisi. Setiap pengguna yang aktif dapat menambahkan dokumen SOP baru dengan menempelkan tautan Google Drive, Google Docs, Google Sheets, Google Slides, atau mengunggah file lokal langsung ke Google Drive, lalu mengedit judul, kode, versi, kategori, maupun menghapus dokumen yang sudah tidak berlaku.',
+    featureWorkflowNarrative:
+      'Seluruh daftar SOP langsung tampil rapi berdasarkan kategori dan target peran serta dapat dibaca di tempat melalui pratinjau Google Drive tanpa harus meninggalkan aplikasi. Setiap penambahan, perubahan, atau penghapusan langsung tersimpan ke database utama, cadangan lokal, dan sinkronisasi cloud lengkap dengan catatan audit.',
+    keyFeatures: [
+      'Akses Penuh Semua Role (Baca, Tambah, Edit & Hapus)',
+      'Validasi Link Google Drive, Docs, Sheets, Slides & Folder',
+      'Upload File Langsung ke Google Drive dari Aplikasi',
+      'Pratinjau Dokumen Inline & Filter Kategori / Peran',
+    ],
+    flowStepOrder: 23,
+  },
 };
 
 export const SUB_MODULE_SYSTEM_INFO_CATALOG: Record<string, ModuleSystemInfoEntry> = {

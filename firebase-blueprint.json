@@ -1259,7 +1259,8 @@
             "MKT_REC",
             "MKT_CAMPAIGN",
             "MKT_EXPERIMENT",
-            "MKT_LOG"
+            "MKT_LOG",
+            "SOP_DOC"
           ]
         },
         "entityId": {

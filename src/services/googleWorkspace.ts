@@ -644,3 +644,96 @@ export async function fetchLiveDatabaseFromGoogleDrive(options?: {
   };
 }
 
+export interface UploadedSopDriveFile {
+  fileId: string;
+  name: string;
+  mimeType: string;
+  webViewLink: string;
+  sharedPublicReadable: boolean;
+}
+
+/**
+ * Uploads a local SOP document (PDF, DOCX, XLSX, image, etc.) to the signed-in user's Google Drive
+ * using the existing drive.file OAuth scope and attempts to grant link-reader access so all roles can view it.
+ */
+export async function uploadSopFileToGoogleDrive(
+  file: File,
+  customTitle?: string
+): Promise<UploadedSopDriveFile> {
+  const MAX_SOP_UPLOAD_BYTES = 25 * 1024 * 1024;
+  if (file.size > MAX_SOP_UPLOAD_BYTES) {
+    throw new Error('Ukuran file melebihi batas 25 MB. Kompres file atau unggah manual ke Google Drive lalu tempel link-nya.');
+  }
+
+  const token = await ensureAccessToken();
+  const safeName = (customTitle?.trim() ? `${customTitle.trim()} - ${file.name}` : file.name).slice(0, 180);
+  const mimeType = file.type || 'application/octet-stream';
+
+  const metadata = {
+    name: safeName,
+    mimeType,
+  };
+
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+  form.append('file', file);
+
+  const uploadRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body: form,
+    }
+  );
+
+  if (uploadRes.status === 401) {
+    memoryAccessToken = null;
+    throw new Error('Sesi Google Drive berakhir. Silakan klik ulang untuk menghubungkan Google Drive.');
+  }
+
+  const uploaded = (await uploadRes.json()) as {
+    id?: string;
+    name?: string;
+    mimeType?: string;
+    webViewLink?: string;
+    error?: { message?: string };
+  };
+
+  if (!uploadRes.ok || !uploaded.id) {
+    throw new Error(uploaded.error?.message || `Gagal mengunggah file SOP ke Google Drive (HTTP ${uploadRes.status}).`);
+  }
+
+  let sharedPublicReadable: boolean;
+  try {
+    const permRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(uploaded.id)}/permissions`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'reader',
+          type: 'anyone',
+        }),
+      }
+    );
+    sharedPublicReadable = permRes.ok;
+  } catch {
+    sharedPublicReadable = false;
+  }
+
+  return {
+    fileId: uploaded.id,
+    name: uploaded.name || safeName,
+    mimeType: uploaded.mimeType || mimeType,
+    webViewLink: uploaded.webViewLink || `https://drive.google.com/file/d/${uploaded.id}/view`,
+    sharedPublicReadable,
+  };
+}
+
+

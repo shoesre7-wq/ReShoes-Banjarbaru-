@@ -77,6 +77,7 @@ import type {
   MaterialConsumptionRecord,
   SopTemplate,
   SopExecutionRecord,
+  SopLibraryDocument,
   DeliveryJob,
   LoyaltyConfig,
   CustomerMembership,
@@ -128,7 +129,139 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export class FirestoreQuotaExceededError extends Error {
+  public readonly operationType: OperationType;
+  public readonly path: string | null;
+  public readonly quotaUrl: string;
+
+  constructor(operationType: OperationType, path: string | null, rawMessage?: string) {
+    super(
+      rawMessage ||
+        'Kuota baca/tulis harian gratis Firestore tercapai (reset besok tengah malam waktu Pasifik). Penyimpanan lokal, SQLite, dan Google Drive tetap aktif.'
+    );
+    this.name = 'FirestoreQuotaExceededError';
+    this.operationType = operationType;
+    this.path = path;
+    this.quotaUrl = FIRESTORE_QUOTA_UPGRADE_URL;
+  }
+}
+
+const FIRESTORE_QUOTA_PAUSE_STORAGE_KEY = 'reshoes_firestore_quota_pause_until_v1';
+let firestoreQuotaPauseUntilMs = 0;
+let firestoreQuotaWarningLogged = false;
+
+function computeNextPacificMidnightMs(nowMs = Date.now()): number {
+  // Firestore free-tier daily quota resets at midnight America/Los_Angeles (UTC-8 / UTC-7).
+  // Use a conservative 15-minute minimum backoff and cap at next UTC-7/UTC-8 boundary (~24h max).
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const parts = formatter.formatToParts(new Date(nowMs));
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    const hours = get('hour') % 24;
+    const minutes = get('minute');
+    const seconds = get('second');
+    const secondsRemaining = (24 - hours) * 3600 - minutes * 60 - seconds + 120; // +2m buffer
+    if (Number.isFinite(secondsRemaining) && secondsRemaining > 900) {
+      return nowMs + Math.min(secondsRemaining * 1000, 24 * 3600 * 1000);
+    }
+  } catch {
+    // Fallback if Intl timezone is unavailable
+  }
+  return nowMs + 60 * 60 * 1000;
+}
+
+function hydrateQuotaPauseFromStorage(): number {
+  if (firestoreQuotaPauseUntilMs > 0) return firestoreQuotaPauseUntilMs;
+  if (typeof window === 'undefined' || !window.localStorage) return 0;
+  try {
+    const raw = window.localStorage.getItem(FIRESTORE_QUOTA_PAUSE_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > Date.now()) {
+      firestoreQuotaPauseUntilMs = parsed;
+      return parsed;
+    }
+    window.localStorage.removeItem(FIRESTORE_QUOTA_PAUSE_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+  return 0;
+}
+
+export function getFirestoreQuotaPauseUntil(): number {
+  const until = hydrateQuotaPauseFromStorage();
+  if (until > 0 && Date.now() >= until) {
+    clearFirestoreQuotaPause();
+    return 0;
+  }
+  return until;
+}
+
+export function isFirestoreQuotaPaused(): boolean {
+  return getFirestoreQuotaPauseUntil() > Date.now();
+}
+
+export function markFirestoreQuotaExceeded(error?: unknown): number {
+  const until = computeNextPacificMidnightMs(Date.now());
+  firestoreQuotaPauseUntilMs = until;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(FIRESTORE_QUOTA_PAUSE_STORAGE_KEY, String(until));
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+  if (!firestoreQuotaWarningLogged) {
+    firestoreQuotaWarningLogged = true;
+    const rawMsg = error instanceof Error ? error.message : String(error ?? '');
+    console.warn(
+      `[Firestore] Free-tier daily quota reached; background Firestore sync paused until ${new Date(
+        until
+      ).toISOString()}. Upgrade URL: ${FIRESTORE_QUOTA_UPGRADE_URL}`,
+      rawMsg ? `(${rawMsg.slice(0, 160)})` : ''
+    );
+  }
+  return until;
+}
+
+export function clearFirestoreQuotaPause(): void {
+  firestoreQuotaPauseUntilMs = 0;
+  firestoreQuotaWarningLogged = false;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem(FIRESTORE_QUOTA_PAUSE_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (error instanceof FirestoreQuotaExceededError) return true;
+  const msg = error instanceof Error ? error.message : String(error);
+  return /quota exceeded|quota limit exceeded|resource-exhausted|resource_exhausted|free daily .* units per project/i.test(
+    msg
+  );
+}
+
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  if (isFirestoreQuotaError(error)) {
+    markFirestoreQuotaExceeded(error);
+    throw new FirestoreQuotaExceededError(
+      operationType,
+      path,
+      'Kuota harian gratis Firestore tercapai (reset besok tengah malam waktu Pasifik). Penyimpanan lokal, SQLite, dan Google Drive tetap aktif.'
+    );
+  }
   const user = firebaseAuth.currentUser;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
@@ -149,11 +282,6 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
-}
-
-export function isFirestoreQuotaError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error);
-  return /quota exceeded|resource-exhausted|resource_exhausted/i.test(msg);
 }
 
 export function isValidFirestoreId(id: string): boolean {
@@ -412,7 +540,8 @@ export type LedgerKind =
   | 'MKT_REC'
   | 'MKT_CAMPAIGN'
   | 'MKT_EXPERIMENT'
-  | 'MKT_LOG';
+  | 'MKT_LOG'
+  | 'SOP_DOC';
 
 const NON_SENSITIVE_LEDGER_KINDS: LedgerKind[] = [
   'EARNING',
@@ -428,6 +557,7 @@ const NON_SENSITIVE_LEDGER_KINDS: LedgerKind[] = [
   'PAIR_USAGE',
   'ARCHIVE_BATCH',
   'GOOGLE_SYNC',
+  'SOP_DOC',
 ];
 
 const ADMIN_READABLE_LEDGER_KINDS: LedgerKind[] = [
@@ -526,12 +656,19 @@ const TECH_READABLE_CONFIG_KINDS: ConfigDocKind[] = [
 let connectionTestRunPromise: Promise<{ ok: boolean; offline: boolean; error?: string }> | null = null;
 
 export async function testFirestoreConnection(): Promise<{ ok: boolean; offline: boolean; error?: string }> {
+  if (isFirestoreQuotaPaused()) {
+    return { ok: false, offline: false, error: 'QUOTA_EXCEEDED' };
+  }
   if (connectionTestRunPromise) return connectionTestRunPromise;
   connectionTestRunPromise = (async () => {
     try {
       await getDocFromServer(doc(db, 'test', 'connection'));
       return { ok: true, offline: false };
     } catch (error) {
+      if (isFirestoreQuotaError(error)) {
+        markFirestoreQuotaExceeded(error);
+        return { ok: false, offline: false, error: 'QUOTA_EXCEEDED' };
+      }
       const msg = error instanceof Error ? error.message : String(error);
       if (msg.includes('the client is offline')) {
         console.error('Please check your Firebase configuration (Firestore offline).');
@@ -1265,6 +1402,10 @@ export function reassembleLedgerShards(
 // SESSION HYDRATION CACHE & PAGINATED HELPERS
 // =========================================================================
 
+const FIRESTORE_DIGEST_CACHE_STORAGE_KEY = 'reshoes_firestore_digest_cache_v1';
+const ROLE_CACHE_TTL_MS = 10 * 60 * 1000;
+const USERS_DIRECTORY_CACHE_TTL_MS = 10 * 60 * 1000;
+
 const knownDocPaths = new Set<string>();
 const knownArchivedPaths = new Set<string>();
 const knownCloudMemberEmails = new Map<string, string>();
@@ -1272,12 +1413,97 @@ const syncedDigests = new Map<string, string>();
 let hydratedSessionKey: string | null = null;
 let cloudRevisionCounter = 0;
 
+interface CachedRoleResolution {
+  key: string;
+  fetchedAt: number;
+  result: {
+    uid: string;
+    email: string;
+    isBootstrappedOwner: boolean;
+    effectiveRole: AppRole | null;
+    workshopExists: boolean;
+  };
+}
+let cachedRoleResolution: CachedRoleResolution | null = null;
+let cachedUsersByEmail: { fetchedAt: number; map: Map<string, string> } = {
+  fetchedAt: 0,
+  map: new Map<string, string>(),
+};
+
+interface PersistedDigestCacheShape {
+  sessionKey: string;
+  cloudRevision: number;
+  savedAt: number;
+  knownPaths: string[];
+  archivedPaths: string[];
+  memberEmails: Array<[string, string]>;
+  digests: Array<[string, string]>;
+}
+
+function persistDigestCacheToStorage(): void {
+  if (!hydratedSessionKey || typeof window === 'undefined' || !window.localStorage) return;
+  if (knownDocPaths.size > 4000 || syncedDigests.size > 4000) return;
+  try {
+    const payload: PersistedDigestCacheShape = {
+      sessionKey: hydratedSessionKey,
+      cloudRevision: cloudRevisionCounter,
+      savedAt: Date.now(),
+      knownPaths: Array.from(knownDocPaths),
+      archivedPaths: Array.from(knownArchivedPaths),
+      memberEmails: Array.from(knownCloudMemberEmails.entries()),
+      digests: Array.from(syncedDigests.entries()),
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized.length <= 450_000) {
+      window.localStorage.setItem(FIRESTORE_DIGEST_CACHE_STORAGE_KEY, serialized);
+    }
+  } catch {
+    // Non-fatal: ignore localStorage quota errors
+  }
+}
+
+function restoreDigestCacheFromStorage(expectedSessionKey: string): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    const raw = window.localStorage.getItem(FIRESTORE_DIGEST_CACHE_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Partial<PersistedDigestCacheShape>;
+    if (!parsed || parsed.sessionKey !== expectedSessionKey) return false;
+    // Expire persistent cache after 12 hours so cross-device updates reconcile cleanly
+    if (!parsed.savedAt || Date.now() - parsed.savedAt > 12 * 60 * 60 * 1000) return false;
+    knownDocPaths.clear();
+    knownArchivedPaths.clear();
+    knownCloudMemberEmails.clear();
+    syncedDigests.clear();
+    for (const p of parsed.knownPaths ?? []) knownDocPaths.add(String(p));
+    for (const p of parsed.archivedPaths ?? []) knownArchivedPaths.add(String(p));
+    for (const [k, v] of parsed.memberEmails ?? []) knownCloudMemberEmails.set(String(k), String(v));
+    for (const [k, v] of parsed.digests ?? []) syncedDigests.set(String(k), String(v));
+    if (typeof parsed.cloudRevision === 'number' && parsed.cloudRevision > cloudRevisionCounter) {
+      cloudRevisionCounter = parsed.cloudRevision;
+    }
+    hydratedSessionKey = expectedSessionKey;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resetFirestoreSyncCache(): void {
   knownDocPaths.clear();
   knownArchivedPaths.clear();
   knownCloudMemberEmails.clear();
   syncedDigests.clear();
   hydratedSessionKey = null;
+  cachedRoleResolution = null;
+  cachedUsersByEmail = { fetchedAt: 0, map: new Map<string, string>() };
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem(FIRESTORE_DIGEST_CACHE_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
 }
 
 function sortKeysCanonical(value: unknown): unknown {
@@ -1402,8 +1628,10 @@ async function commitWriteOps(ops: PendingWriteOp[]): Promise<void> {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
     } catch (error) {
-      // Force re-hydration on next attempt in case another device created/archived docs
-      hydratedSessionKey = null;
+      // Only force re-hydration for non-quota conflicts; never clear hydration cache on quota exhaustion
+      if (!isFirestoreQuotaError(error)) {
+        hydratedSessionKey = null;
+      }
       const samplePath = chunk[0]?.path ?? 'workshops';
       const opType =
         chunk[0]?.kind === 'delete'
@@ -1414,6 +1642,7 @@ async function commitWriteOps(ops: PendingWriteOp[]): Promise<void> {
       handleFirestoreError(error, opType, samplePath);
     }
   }
+  persistDigestCacheToStorage();
 }
 
 async function fetchPaginatedDocs(
@@ -1453,6 +1682,9 @@ export async function fetchWorkshopCloudMeta(
   workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
 ): Promise<WorkshopCloudMeta> {
   const path = `workshops/${workshopId}`;
+  if (isFirestoreQuotaPaused()) {
+    throw new FirestoreQuotaExceededError(OperationType.GET, path);
+  }
   try {
     const snap = await getDoc(doc(db, 'workshops', workshopId));
     if (!snap.exists()) {
@@ -1509,7 +1741,7 @@ export function subscribeWorkshopCloudMeta(
   workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
 ): () => void {
   const user = firebaseAuth.currentUser;
-  if (!user || !user.email || !user.emailVerified) {
+  if (!user || !user.email || !user.emailVerified || isFirestoreQuotaPaused()) {
     return () => {};
   }
   const path = `workshops/${workshopId}`;
@@ -1581,7 +1813,8 @@ export function subscribeWorkshopCloudMeta(
 }
 
 async function resolveVerifiedRoleForCurrentUser(
-  workshopId: string
+  workshopId: string,
+  forceRefresh = false
 ): Promise<{
   uid: string;
   email: string;
@@ -1600,8 +1833,36 @@ async function resolveVerifiedRoleForCurrentUser(
     };
   }
   const email = user.email.trim().toLowerCase();
+  const cacheKey = `${workshopId}:${user.uid}:${email}`;
+  if (
+    !forceRefresh &&
+    cachedRoleResolution &&
+    cachedRoleResolution.key === cacheKey &&
+    cachedRoleResolution.result.effectiveRole !== null &&
+    Date.now() - cachedRoleResolution.fetchedAt < ROLE_CACHE_TTL_MS
+  ) {
+    return cachedRoleResolution.result;
+  }
+
   const isBootstrappedOwner = email === WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL.toLowerCase();
   const wsPath = `workshops/${workshopId}`;
+
+  if (isFirestoreQuotaPaused()) {
+    throw new FirestoreQuotaExceededError(OperationType.GET, wsPath);
+  }
+
+  // Fast path: if bootstrapped owner already has workshop root in restored digest cache, skip redundant getDoc
+  if (!forceRefresh && isBootstrappedOwner && knownDocPaths.has(wsPath)) {
+    const fastRes = {
+      uid: user.uid,
+      email,
+      isBootstrappedOwner: true,
+      effectiveRole: 'OWNER' as AppRole,
+      workshopExists: true,
+    };
+    cachedRoleResolution = { key: cacheKey, fetchedAt: Date.now(), result: fastRes };
+    return fastRes;
+  }
 
   let wsExists = false;
   let wsOwnerUid = '';
@@ -1617,6 +1878,9 @@ async function resolveVerifiedRoleForCurrentUser(
       }
     }
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      handleFirestoreError(error, OperationType.GET, wsPath);
+    }
     // Non-staff user gets permission-denied on workshops/{workshopId}
     if (!isBootstrappedOwner) {
       // Check staffAccess first before failing
@@ -1627,13 +1891,17 @@ async function resolveVerifiedRoleForCurrentUser(
   }
 
   if (isBootstrappedOwner || (wsExists && wsOwnerUid === user.uid)) {
-    return {
+    const ownerRes = {
       uid: user.uid,
       email,
       isBootstrappedOwner,
-      effectiveRole: 'OWNER',
+      effectiveRole: 'OWNER' as AppRole,
       workshopExists: wsExists,
     };
+    if (wsExists) {
+      cachedRoleResolution = { key: cacheKey, fetchedAt: Date.now(), result: ownerRes };
+    }
+    return ownerRes;
   }
 
   const grantPath = `workshops/${workshopId}/staffAccess/${user.uid}`;
@@ -1643,13 +1911,15 @@ async function resolveVerifiedRoleForCurrentUser(
       knownDocPaths.add(grantPath);
       const gd = grantSnap.data() as { active?: boolean; role?: AppRole };
       if (gd.active) {
-        return {
+        const staffRes = {
           uid: user.uid,
           email,
           isBootstrappedOwner: false,
           effectiveRole: safeRole(gd.role),
           workshopExists: true,
         };
+        cachedRoleResolution = { key: cacheKey, fetchedAt: Date.now(), result: staffRes };
+        return staffRes;
       }
     }
   } catch (error) {
@@ -1667,16 +1937,21 @@ async function resolveVerifiedRoleForCurrentUser(
       const mDoc = memberSnap.docs[0];
       const md = mDoc.data() as { active?: boolean; role?: AppRole };
       if (md.active) {
-        return {
+        const memberRes = {
           uid: user.uid,
           email,
           isBootstrappedOwner: false,
           effectiveRole: safeRole(md.role),
           workshopExists: true,
         };
+        cachedRoleResolution = { key: cacheKey, fetchedAt: Date.now(), result: memberRes };
+        return memberRes;
       }
     }
-  } catch {
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      handleFirestoreError(error, OperationType.LIST, `workshops/${workshopId}/members`);
+    }
     // Non-fatal fallback if member query is unavailable
   }
 
@@ -1794,6 +2069,9 @@ async function ensureUserProfileDoc(
   if (knownDocPaths.has(path) && syncedDigests.get(path) === digest) {
     return;
   }
+  if (isFirestoreQuotaPaused()) {
+    throw new FirestoreQuotaExceededError(OperationType.WRITE, path);
+  }
   try {
     const existing = knownDocPaths.has(path) ? null : await getDoc(ref);
     if (existing && existing.exists()) {
@@ -1816,6 +2094,7 @@ async function ensureUserProfileDoc(
       });
     }
     syncedDigests.set(path, digest);
+    persistDigestCacheToStorage();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1986,6 +2265,33 @@ export async function syncWorkshopStateToFirestore(
     };
   }
 
+  if (isFirestoreQuotaPaused()) {
+    if (!params.forceFull) {
+      return {
+        synced: false,
+        reason: 'QUOTA_EXCEEDED',
+        writtenCount: 0,
+        deletedCount: 0,
+        skippedOversizedPhotos: 0,
+        cloudRevision: cloudRevisionCounter,
+        ordersCount: params.state.orders.length,
+        shoesCount: params.state.shoes.length,
+      };
+    }
+    // Allow a single explicit manual retry probe; if Firestore is still over quota, handleFirestoreError re-arms the pause immediately.
+    clearFirestoreQuotaPause();
+  }
+
+  // Restore lightweight persisted path/digest cache before checking role or user profile so reloads incur 0 unnecessary reads
+  const emailLowerHint = user.email.trim().toLowerCase();
+  const probableRoleHint: AppRole | null =
+    emailLowerHint === WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL.toLowerCase()
+      ? 'OWNER'
+      : cachedRoleResolution?.result.effectiveRole ?? null;
+  if (!hydratedSessionKey && probableRoleHint) {
+    restoreDigestCacheFromStorage(`${workshopId}:${user.uid}:${probableRoleHint}`);
+  }
+
   await ensureUserProfileDoc(
     user.uid,
     user.email,
@@ -1994,7 +2300,7 @@ export async function syncWorkshopStateToFirestore(
     workshopId
   );
 
-  const access = await resolveVerifiedRoleForCurrentUser(workshopId);
+  const access = await resolveVerifiedRoleForCurrentUser(workshopId, Boolean(params.forceFull));
   if (!access.effectiveRole) {
     return {
       synced: false,
@@ -2047,15 +2353,28 @@ export async function syncWorkshopStateToFirestore(
         updatedAt: serverTimestamp(),
       });
       knownDocPaths.add(wsPath);
+      cachedRoleResolution = {
+        key: `${workshopId}:${uid}:${access.email}`,
+        fetchedAt: Date.now(),
+        result: { ...access, workshopExists: true },
+      };
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, wsPath);
     }
   }
 
   const sessionKey = `${workshopId}:${uid}:${role}`;
-  if (hydratedSessionKey !== sessionKey || params.forceFull) {
+  if (hydratedSessionKey !== sessionKey) {
+    const restoredFromLocal = !params.forceFull && restoreDigestCacheFromStorage(sessionKey);
+    if (!restoredFromLocal) {
+      await hydrateKnownDocsForRole(workshopId, role);
+      hydratedSessionKey = sessionKey;
+      persistDigestCacheToStorage();
+    }
+  } else if (params.forceFull) {
     await hydrateKnownDocsForRole(workshopId, role);
     hydratedSessionKey = sessionKey;
+    persistDigestCacheToStorage();
   }
 
   const desiredPaths = new Set<string>();
@@ -2085,18 +2404,29 @@ export async function syncWorkshopStateToFirestore(
 
   // 1. OWNER: staffAccess + members + ownerPinRecords
   if (role === 'OWNER') {
-    const usersByEmail = new Map<string, string>();
-    try {
-      const userDocs = await fetchPaginatedDocs('users');
-      for (const u of userDocs) {
-        const ud = u.data() as { email?: string; uid?: string };
-        if (ud.email && ud.uid) {
-          usersByEmail.set(ud.email.trim().toLowerCase(), ud.uid);
+    const needsUsersDirectoryLookup =
+      params.forceFull ||
+      (Date.now() - cachedUsersByEmail.fetchedAt > USERS_DIRECTORY_CACHE_TTL_MS &&
+        params.state.members.some((m) => m.active && !m.firebaseUid && !isPlaceholderStaffEmail(m.email)));
+    if (needsUsersDirectoryLookup) {
+      try {
+        const userDocs = await fetchPaginatedDocs('users');
+        const nextUsersMap = new Map<string, string>();
+        for (const u of userDocs) {
+          const ud = u.data() as { email?: string; uid?: string };
+          if (ud.email && ud.uid) {
+            nextUsersMap.set(ud.email.trim().toLowerCase(), ud.uid);
+          }
         }
+        cachedUsersByEmail = { fetchedAt: Date.now(), map: nextUsersMap };
+      } catch (err) {
+        if (isFirestoreQuotaError(err)) {
+          handleFirestoreError(err, OperationType.LIST, 'users');
+        }
+        // Optional enrichment from /users directory
       }
-    } catch {
-      // Optional enrichment from /users directory
     }
+    const usersByEmail = cachedUsersByEmail.map;
 
     const grantedUids = new Set<string>();
     const ownerMember = params.state.members.find((m) => m.role === 'OWNER' && m.active) ?? params.state.members[0];
@@ -2798,6 +3128,13 @@ export async function syncWorkshopStateToFirestore(
       getEntityId: (r) => String(r.jobId || r.id || ''),
       getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
+    {
+      kind: 'SOP_DOC',
+      rows: (params.state.sopDocuments ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.code || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
   ];
 
   for (const src of ledgerSources) {
@@ -2876,6 +3213,7 @@ export async function syncWorkshopStateToFirestore(
     try {
       await updateDoc(wsRef, metaUpdate);
       syncedDigests.set(wsPath, stableDigest({ rev: cloudRevisionCounter, orders: params.state.orders.length }));
+      persistDigestCacheToStorage();
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, wsPath);
     }
@@ -2898,6 +3236,7 @@ export async function deleteOrderDocsFromFirestore(
   assignmentIds: string[],
   workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
 ): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
   const access = await resolveVerifiedRoleForCurrentUser(workshopId);
   if (access.effectiveRole !== 'OWNER') return;
   const ops: PendingWriteOp[] = [];
@@ -2916,6 +3255,7 @@ export async function deleteMemberDocFromFirestore(
   memberId: string,
   workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
 ): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
   const access = await resolveVerifiedRoleForCurrentUser(workshopId);
   if (access.effectiveRole !== 'OWNER') return;
   const safeId = toSafeFirestoreId(memberId, 'acc');
@@ -2924,7 +3264,20 @@ export async function deleteMemberDocFromFirestore(
   knownCloudMemberEmails.delete(mPath);
 }
 
+export async function deleteSopDocFromFirestore(
+  docId: string,
+  workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
+  const access = await resolveVerifiedRoleForCurrentUser(workshopId);
+  if (!access.effectiveRole) return;
+  const safeId = toSafeFirestoreId(`sop_doc_${docId}`, 'sop_doc').slice(0, 114);
+  const path = `workshops/${workshopId}/ledgerRecords/${safeId}`;
+  await deleteSingleDocFromFirestore(path);
+}
+
 export async function deleteSingleDocFromFirestore(path: string): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
   const segments = path.split('/');
   if (segments.length < 2) return;
   try {
@@ -2932,6 +3285,7 @@ export async function deleteSingleDocFromFirestore(path: string): Promise<void> 
     knownDocPaths.delete(path);
     knownCloudMemberEmails.delete(path);
     syncedDigests.delete(path);
+    persistDigestCacheToStorage();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -2947,6 +3301,9 @@ export interface FirestoreRestorePayload {
 export async function loadBackupPayloadFromFirestore(
   workshopId = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
 ): Promise<FirestoreRestorePayload> {
+  if (isFirestoreQuotaPaused()) {
+    throw new FirestoreQuotaExceededError(OperationType.LIST, `workshops/${workshopId}`);
+  }
   const access = await resolveVerifiedRoleForCurrentUser(workshopId);
   if (!access.effectiveRole) {
     throw new Error('Akun Gmail Anda belum terdaftar atau belum diberi izin akses Cloud Firestore oleh Owner.');
@@ -3229,6 +3586,7 @@ export async function loadBackupPayloadFromFirestore(
     archiveBatches: sortNewest((byKind.get('ARCHIVE_BATCH') ?? []) as unknown as ArchiveBatch[]),
     whatsappLogs: sortNewest((byKind.get('WA_LOG') ?? []) as unknown as WhatsAppMessageLog[]),
     googleSyncLogs: sortNewest((byKind.get('GOOGLE_SYNC') ?? []) as unknown as GoogleSyncLog[]),
+    sopDocuments: sortNewest((byKind.get('SOP_DOC') ?? []) as unknown as SopLibraryDocument[]),
     ...(role === 'OWNER'
       ? (() => {
           const biDoc = configResults.get('biConfig');
@@ -3349,6 +3707,7 @@ const CHUNKABLE_STATE_ARRAY_KEYS: Array<keyof PersistedState> = [
   'marketingCampaigns',
   'marketingExperiments',
   'marketingAgentLogs',
+  'sopDocuments',
 ];
 
 const CHUNKABLE_KEY_SET = new Set<string>(CHUNKABLE_STATE_ARRAY_KEYS as string[]);

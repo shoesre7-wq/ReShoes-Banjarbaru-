@@ -1130,6 +1130,21 @@ export const AuditAndProfileScreen: React.FC = () => {
                           <span>{firestoreSyncStatus.error}</span>
                         </div>
                       )}
+                      {firestoreSyncStatus.quotaUrl && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                          <span>
+                            Kuota gratis harian Firestore tercapai (reset besok tengah malam waktu Pasifik). Penyimpanan lokal, SQLite, &amp; Google Drive tetap aktif penuh.
+                          </span>
+                          <a
+                            href={firestoreSyncStatus.quotaUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-bold underline decoration-amber-500/70 underline-offset-2 hover:opacity-80"
+                          >
+                            Tingkatkan kuota Firestore
+                          </a>
+                        </div>
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <button

@@ -2974,6 +2974,62 @@ app.post('/api/owner/marketing/economic-framework/generate-visual', async (req, 
   }
 });
 
+// =========================================================================
+// ALL-ROLE COMPANY SOP DOCUMENT LIBRARY APIS (GOOGLE DRIVE BACKED)
+// =========================================================================
+
+app.get('/api/sop-documents', (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan untuk membaca daftar SOP.' });
+    return;
+  }
+  try {
+    const sopDocuments = queueEngine.listSopLibraryDocuments(session.memberId);
+    res.json({ sopDocuments });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/sop-documents', (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan untuk menambah atau mengubah SOP.' });
+    return;
+  }
+  try {
+    const { document, snapshot } = queueEngine.upsertSopLibraryDocument(
+      session.memberId,
+      req.body
+    );
+    broadcastSnapshot('sop_doc:saved', snapshot);
+    void flushBackendPersistence('sop_doc_saved', { pushSupabase: true });
+    res.json({ document, snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/sop-documents/:id', (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan untuk menghapus SOP.' });
+    return;
+  }
+  try {
+    const { deletedId, snapshot } = queueEngine.deleteSopLibraryDocument(
+      session.memberId,
+      req.params.id
+    );
+    broadcastSnapshot('sop_doc:deleted', snapshot);
+    void flushBackendPersistence('sop_doc_deleted', { pushSupabase: true });
+    res.json({ deletedId, snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
 app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   if (!req.path.startsWith('/api')) {
     next(err);

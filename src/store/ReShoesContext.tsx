@@ -121,6 +121,8 @@ import {
   MarketingReport,
   MarketingResearchJob,
   MarketingResearchSource,
+  SopLibraryDocument,
+  SopLibraryDocumentInput,
 } from '../types/models';
 import {
   computeIntegrityHash,
@@ -142,7 +144,11 @@ import {
 } from '../services/googleWorkspace';
 import {
   deleteMemberDocFromFirestore,
+  deleteSopDocFromFirestore,
   fetchWorkshopCloudMeta,
+  FIRESTORE_QUOTA_UPGRADE_URL,
+  isFirestoreQuotaError,
+  isFirestoreQuotaPaused,
   loadBackupPayloadFromFirestore,
   PinRecordEntry,
   splitBackupPayloadIntoHttpChunks,
@@ -400,6 +406,7 @@ function createDefaultBiFields() {
     materialConsumptionRecords: [] as MaterialConsumptionRecord[],
     sopTemplates: [] as SopTemplate[],
     sopExecutionRecords: [] as SopExecutionRecord[],
+    sopDocuments: [] as SopLibraryDocument[],
     deliveryJobs: [] as DeliveryJob[],
     loyaltyConfig,
     customerMemberships: [] as CustomerMembership[],
@@ -1024,6 +1031,10 @@ interface ReShoesContextValue {
     completed: boolean;
   }) => Promise<ActionResult>;
   verifySopExecutionQc: (executionId: string) => Promise<ActionResult>;
+  saveSopDocument: (
+    input: SopLibraryDocumentInput
+  ) => Promise<ActionResult & { document?: SopLibraryDocument }>;
+  deleteSopDocument: (docId: string) => Promise<ActionResult>;
   createDeliveryJob: (input: {
     orderId: string;
     pickupAddress: string;
@@ -1300,6 +1311,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const pendingCloudResyncRef = useRef<boolean>(false);
   const nextCloudRetryAtRef = useRef<number>(0);
   const cloudRetryBackoffMsRef = useRef<number>(15_000);
+  const lastFirestoreCloudPushAtRef = useRef<number>(0);
   const lastFlushedServerVersionRef = useRef<number>(0);
   const initialFirestoreSyncMountRef = useRef<boolean>(true);
   const explicitOperationalClearRef = useRef<boolean>(false);
@@ -1540,6 +1552,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           materialConsumptionRecords: snapshot.materialConsumptionRecords ?? prev.materialConsumptionRecords,
           sopTemplates: snapshot.sopTemplates ?? prev.sopTemplates,
           sopExecutionRecords: snapshot.sopExecutionRecords ?? prev.sopExecutionRecords,
+          sopDocuments: snapshot.sopDocuments ?? prev.sopDocuments,
           deliveryJobs: snapshot.deliveryJobs ?? prev.deliveryJobs,
           loyaltyConfig: snapshot.loyaltyConfig ?? prev.loyaltyConfig,
           customerMemberships: snapshot.customerMemberships ?? prev.customerMemberships,
@@ -4642,6 +4655,51 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [ownerBiCall]
   );
 
+  const saveSopDocument = useCallback<ReShoesContextValue['saveSopDocument']>(
+    async (input) => {
+      const res = await apiRequest<{
+        document: SopLibraryDocument;
+        snapshot: DeltaSnapshotPayload;
+      }>('/api/sop-documents', {
+        method: 'POST',
+        body: input,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal menyimpan dokumen SOP.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (res.data.snapshot) applyServerSnapshot(res.data.snapshot);
+      setTimeout(() => void syncNowToFirestoreRef.current?.(false), 150);
+      showToast(
+        input.id ? 'Dokumen SOP berhasil diperbarui.' : 'Dokumen SOP baru berhasil ditambahkan.',
+        'success'
+      );
+      return { ok: true, document: res.data.document };
+    },
+    [apiRequest, applyServerSnapshot, showToast]
+  );
+
+  const deleteSopDocument = useCallback<ReShoesContextValue['deleteSopDocument']>(
+    async (docId) => {
+      const res = await apiRequest<{
+        deletedId: string;
+        snapshot: DeltaSnapshotPayload;
+      }>(`/api/sop-documents/${encodeURIComponent(docId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal menghapus dokumen SOP.', 'error');
+        return { ok: false, error: res.error };
+      }
+      if (res.data.snapshot) applyServerSnapshot(res.data.snapshot);
+      void deleteSopDocFromFirestore(docId).catch(() => {});
+      setTimeout(() => void syncNowToFirestoreRef.current?.(false), 150);
+      showToast('Dokumen SOP berhasil dihapus.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, applyServerSnapshot, showToast]
+  );
+
   const getDatabasePersistenceInfo = useCallback<ReShoesContextValue['getDatabasePersistenceInfo']>(async () => {
     const res = await apiRequest<DatabasePersistenceInfo>('/api/backup/status', { method: 'GET' });
     if (!res.ok || !res.data) {
@@ -4699,8 +4757,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const refreshFirestoreSummary = useCallback(async () => {
     try {
+      let hasLocalSsotStatus = false;
+      const quotaPaused = isFirestoreQuotaPaused();
       const vault = await loadStateFromIndexedDbVault();
       if (vault && vault.ordersCount > 0) {
+        hasLocalSsotStatus = true;
         setFirestoreSyncStatus((prev) => ({
           ...prev,
           status: 'synced',
@@ -4709,7 +4770,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           cloudShoesCount: Math.max(prev.cloudShoesCount, vault.shoesCount),
           cloudRevision: Math.max(prev.cloudRevision, vault.cloudRevision, vault.stateVersion),
           error: null,
-          quotaUrl: null,
+          quotaUrl: quotaPaused ? FIRESTORE_QUOTA_UPGRADE_URL : null,
         }));
       }
 
@@ -4731,6 +4792,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
         const st = json.status;
         if (st) {
+          hasLocalSsotStatus = true;
           setFirestoreSyncStatus((prev) => ({
             ...prev,
             status: 'synced',
@@ -4739,12 +4801,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             cloudShoesCount: Math.max(prev.cloudShoesCount, st.shoesCount),
             cloudRevision: Math.max(prev.cloudRevision, st.cloudRevision || 0, st.stateVersion || 0),
             error: null,
-            quotaUrl: null,
+            quotaUrl: isFirestoreQuotaPaused() ? FIRESTORE_QUOTA_UPGRADE_URL : null,
           }));
         }
       }
 
-      if (firebaseAuth.currentUser?.emailVerified) {
+      // Only query Firestore meta when local SSOT has no status yet AND Firestore free-tier quota is not paused
+      if (!hasLocalSsotStatus && firebaseAuth.currentUser?.emailVerified && !isFirestoreQuotaPaused()) {
         try {
           const meta = await fetchWorkshopCloudMeta();
           if (meta.exists) {
@@ -4759,8 +4822,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               quotaUrl: null,
             }));
           }
-        } catch {
-          // Silent fallback if cloud meta is unreachable
+        } catch (metaErr) {
+          if (isFirestoreQuotaError(metaErr)) {
+            setFirestoreSyncStatus((prev) => ({
+              ...prev,
+              quotaUrl: FIRESTORE_QUOTA_UPGRADE_URL,
+            }));
+          }
         }
       }
 
@@ -4777,7 +4845,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             cloudShoesCount: Math.max(prev.cloudShoesCount, driveDb.summary.shoesCount),
             cloudRevision: Math.max(prev.cloudRevision, driveDb.summary.cloudRevision),
             error: null,
-            quotaUrl: null,
+            quotaUrl: isFirestoreQuotaPaused() ? FIRESTORE_QUOTA_UPGRADE_URL : null,
           }));
         }
       }
@@ -4787,7 +4855,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ...prev,
         status: 'error',
         error: msg,
-        quotaUrl: null,
+        quotaUrl: isFirestoreQuotaError(err) || isFirestoreQuotaPaused() ? FIRESTORE_QUOTA_UPGRADE_URL : null,
       }));
     }
   }, [buildApiUrl]);
@@ -4886,34 +4954,47 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           };
         }
 
-        // Tier 3: Zero-Popup Multi-Device Cloud Sharded Backup (runs whenever orders OR custom user emails/invites exist)
-        if (
-          firebaseAuth.currentUser?.emailVerified &&
+        // Tier 3: Zero-Popup Multi-Device Cloud Sharded Backup (throttled & quota-safe)
+        let firestoreQuotaLimited = isFirestoreQuotaPaused();
+        const currentFirebaseUser = firebaseAuth.currentUser;
+        const shouldPushFirestoreNow =
+          Boolean(currentFirebaseUser?.emailVerified) &&
           (stateRef.current.orders.length > 0 ||
             hasDurableMembersOrData(stateRef.current) ||
-            explicitOperationalClearRef.current)
-        ) {
+            explicitOperationalClearRef.current) &&
+          (forceFull ||
+            (!firestoreQuotaLimited && Date.now() - lastFirestoreCloudPushAtRef.current >= 30_000));
+        if (shouldPushFirestoreNow && currentFirebaseUser) {
           try {
             const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
             const cloudRes = await syncWorkshopStateToFirestore({
               state: stateRef.current,
               actorName:
                 currentMember?.displayName ||
-                firebaseAuth.currentUser.displayName ||
-                firebaseAuth.currentUser.email ||
+                currentFirebaseUser.displayName ||
+                currentFirebaseUser.email ||
                 'Workshop User',
               pinRecords,
               forceFull,
             });
-            if (cloudRes.synced && cloudRes.cloudRevision > nextRevision) {
-              nextRevision = cloudRes.cloudRevision;
+            if (cloudRes.synced) {
+              lastFirestoreCloudPushAtRef.current = Date.now();
+              firestoreQuotaLimited = false;
+              if (cloudRes.cloudRevision > nextRevision) {
+                nextRevision = cloudRes.cloudRevision;
+              }
+            } else if (cloudRes.reason === 'QUOTA_EXCEEDED') {
+              firestoreQuotaLimited = true;
             }
-          } catch {
-            // Silent background tier; never fail or show quota warnings when IndexedDB Vault & Drive SSOT are active
+          } catch (cloudErr) {
+            if (isFirestoreQuotaError(cloudErr) || isFirestoreQuotaPaused()) {
+              firestoreQuotaLimited = true;
+            }
+            // Silent background tier; local SQLite WAL, IndexedDB Vault & Google Drive SSOT remain active
           }
         }
 
-        // Tier 4: Google Drive Live Database (reshoes-ssot-live-database.json) 1-minute live auto-backup
+        // Tier 4: Google Drive Live Database (reshoes-ssot-live-database.json) live auto-backup
         if (hasActiveGoogleWorkspaceToken() || forceFull) {
           try {
             await syncLiveDatabaseToGoogleDrive(payloadForDrive, {
@@ -4944,7 +5025,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           cloudShoesCount: shoesCount,
           cloudRevision: nextRevision,
           error: null,
-          quotaUrl: null,
+          quotaUrl: firestoreQuotaLimited ? FIRESTORE_QUOTA_UPGRADE_URL : null,
           skippedPhotosCount: 0,
         });
         return { ok: true };
@@ -5251,7 +5332,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
 
           // Tier 3: Zero-Popup Multi-Device Cloud Sharded Store
-          if (firebaseAuth.currentUser?.emailVerified) {
+          // Only read full Firestore snapshot when local Tier 1/2 have no data AND quota is not paused
+          if (
+            candidates.length === 0 &&
+            firebaseAuth.currentUser?.emailVerified &&
+            !isFirestoreQuotaPaused()
+          ) {
             try {
               const meta = await fetchWorkshopCloudMeta();
               if (meta.exists) {
@@ -5261,7 +5347,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   Math.max(meta.cloudRevision, 1)
                 );
               }
-            } catch {
+            } catch (bootFsErr) {
+              if (isFirestoreQuotaError(bootFsErr)) {
+                setFirestoreSyncStatus((prev) => ({
+                  ...prev,
+                  quotaUrl: FIRESTORE_QUOTA_UPGRADE_URL,
+                }));
+              }
               // Non-fatal; continue checking other tiers
             }
           }
@@ -5620,6 +5712,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       materialConsumptionRecords: state.materialConsumptionRecords,
       sopTemplates: state.sopTemplates,
       sopExecutionRecords: state.sopExecutionRecords,
+      sopDocuments: state.sopDocuments,
       deliveryJobs: state.deliveryJobs,
       loyaltyConfig: state.loyaltyConfig,
       customerMemberships: state.customerMemberships,
@@ -5688,6 +5781,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       state.materialConsumptionRecords,
       state.sopTemplates,
       state.sopExecutionRecords,
+      state.sopDocuments,
       state.deliveryJobs,
       state.loyaltyConfig,
       state.customerMemberships,
@@ -5813,10 +5907,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     syncNowToFirestore,
   ]);
 
-  // 1-Minute (60-Second) Automatic Live Database Backup to IndexedDB + Multi-Device Cloud Store + Google Drive Live Database + Cloudflare Edge + Backend SQLite WAL
+  // Periodic Live Database Backup (only syncs to cloud when dirty; avoids idle Firestore read/write quota burn)
   useEffect(() => {
     const timer = setInterval(() => {
-      if (stateRef.current.orders.length > 0) {
+      if (stateRef.current.orders.length > 0 && firestoreDirtyRef.current) {
         void saveStateToIndexedDbVault({
           state: stateRef.current,
           stateVersion: lastAppliedStateVersionRef.current,
@@ -5830,7 +5924,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       if ((stateRef.current.settings.autoSyncFirestore ?? true) === false) return;
 
-      if (!cloudSyncInFlightRef.current) {
+      if (
+        firestoreDirtyRef.current &&
+        !cloudSyncInFlightRef.current &&
+        Date.now() >= nextCloudRetryAtRef.current
+      ) {
         void syncNowToFirestore(false);
       }
 
@@ -6171,6 +6269,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       upsertSopTemplate,
       recordSopExecution,
       verifySopExecutionQc,
+      saveSopDocument,
+      deleteSopDocument,
       createDeliveryJob,
       updateDeliveryJobStatus,
       updateLoyaltyConfig,
@@ -6346,6 +6446,8 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       upsertSopTemplate,
       recordSopExecution,
       verifySopExecutionQc,
+      saveSopDocument,
+      deleteSopDocument,
       createDeliveryJob,
       updateDeliveryJobStatus,
       updateLoyaltyConfig,

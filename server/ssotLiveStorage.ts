@@ -60,6 +60,7 @@ export function hasMirrorDurableStaffOrData(snapshot?: Partial<ServerStateSnapsh
   if (Array.isArray(snapshot.orders) && snapshot.orders.length > 0) return true;
   if (Array.isArray(snapshot.invites) && snapshot.invites.length > 0) return true;
   if (Array.isArray(snapshot.customers) && snapshot.customers.length > 0) return true;
+  if (Array.isArray(snapshot.sopDocuments) && snapshot.sopDocuments.length > 0) return true;
   if (hasCustomizedMemberDirectory(snapshot.members)) return true;
   return false;
 }

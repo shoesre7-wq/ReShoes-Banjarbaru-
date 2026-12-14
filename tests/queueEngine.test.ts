@@ -1089,3 +1089,78 @@ test('TEST 29: User emails never reset across fresh-tab login sync, default-seed
   }
 });
 
+test('TEST 30: All roles (Technician, Admin, QC, Owner) can create, read, edit, and delete Google Drive SOP documents with strict URL validation', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    // 1. Technician creates an SOP using a Google Drive file URL
+    const createdByTech = engine.upsertSopLibraryDocument('acc_tek_01', {
+      title: 'SOP Deep Cleaning Suede',
+      category: 'OPERASIONAL',
+      targetRoles: ['ALL'],
+      version: 'v1.0',
+      summary: 'Panduan lengkap mencuci sepatu bahan suede tanpa merusak tekstur.',
+      driveUrl: 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing',
+      fileName: 'SOP_Deep_Cleaning_Suede.pdf',
+      mimeType: 'application/pdf',
+    });
+
+    assert.ok(createdByTech.document.id);
+    assert.equal(createdByTech.document.code, 'SOP-OPS-01');
+    assert.equal(createdByTech.document.driveFileType, 'DRIVE_FILE');
+    assert.equal(
+      createdByTech.document.previewUrl,
+      'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/preview'
+    );
+    assert.equal(engine.hasDurableWorkshopData(), true);
+
+    // 2. Admin can read and edit title, version, and switch to Google Docs URL
+    const listedByAdmin = engine.listSopLibraryDocuments('acc_admin');
+    assert.equal(listedByAdmin.length, 1);
+    assert.equal(listedByAdmin[0]?.title, 'SOP Deep Cleaning Suede');
+
+    const editedByAdmin = engine.upsertSopLibraryDocument('acc_admin', {
+      id: createdByTech.document.id,
+      title: 'SOP Deep Cleaning Suede & Nubuck (Revisi)',
+      category: 'QC_KUALITAS',
+      targetRoles: ['TECHNICIAN', 'QC_INSPECTOR'],
+      version: 'v1.1',
+      summary: 'Ditambahkan langkah pengecekan warna pasca pengeringan.',
+      driveUrl: 'https://docs.google.com/document/d/9ZxCvBnMaSdFgHjKlQwErTyUiOp/edit',
+    });
+    assert.equal(editedByAdmin.document.title, 'SOP Deep Cleaning Suede & Nubuck (Revisi)');
+    assert.equal(editedByAdmin.document.driveFileType, 'GOOGLE_DOCS');
+    assert.equal(
+      editedByAdmin.document.previewUrl,
+      'https://docs.google.com/document/d/9ZxCvBnMaSdFgHjKlQwErTyUiOp/preview'
+    );
+    assert.equal(editedByAdmin.document.createdById, 'acc_tek_01');
+    assert.equal(editedByAdmin.document.updatedById, 'acc_admin');
+
+    // 3. Invalid non-Google-Drive or unsafe URLs must be rejected with HTTP 400
+    assert.throws(
+      () =>
+        engine.upsertSopLibraryDocument('acc_owner', {
+          title: 'SOP Tidak Valid',
+          category: 'UMUM_K3',
+          driveUrl: 'https://evil.example.com/phishing.pdf',
+        }),
+      (err: unknown) => err instanceof Error && 'statusCode' in err && (err as { statusCode: number }).statusCode === 400
+    );
+    assert.throws(
+      () =>
+        engine.upsertSopLibraryDocument('acc_owner', {
+          title: 'SOP XSS',
+          category: 'UMUM_K3',
+          driveUrl: 'javascript:alert(1)',
+        }),
+      (err: unknown) => err instanceof Error && 'statusCode' in err && (err as { statusCode: number }).statusCode === 400
+    );
+
+    // 4. Technician can also delete SOP documents
+    const deletedRes = engine.deleteSopLibraryDocument('acc_tek_01', createdByTech.document.id);
+    assert.equal(deletedRes.deletedId, createdByTech.document.id);
+    assert.equal(engine.listSopLibraryDocuments('acc_owner').length, 0);
+  } finally {
+    engine.close();
+  }
+});

@@ -1353,7 +1353,8 @@ export type AppScreenId =
   | 'owner_marketing'
   | 'uwsae_audit'
   | 'system_architecture'
-  | 'company_vision_mission';
+  | 'company_vision_mission'
+  | 'sop_library';
 
 export interface ShoeUpdateInput {
   id: string;
@@ -1597,6 +1598,57 @@ export interface SopExecutionRecord {
   qcVerifiedAt?: number | null;
   snapshotLocked: boolean;
   createdAt: number;
+}
+
+export type SopDocumentCategory =
+  | 'OPERASIONAL'
+  | 'QC_KUALITAS'
+  | 'KASIR_POS'
+  | 'LAYANAN_PELANGGAN'
+  | 'KEUANGAN_ADMIN'
+  | 'UMUM_K3';
+
+export type SopDriveFileType =
+  | 'DRIVE_FILE'
+  | 'GOOGLE_DOCS'
+  | 'GOOGLE_SHEETS'
+  | 'GOOGLE_SLIDES'
+  | 'DRIVE_FOLDER';
+
+export interface SopLibraryDocument {
+  id: string;
+  code: string;
+  title: string;
+  category: SopDocumentCategory;
+  targetRoles: Array<AppRole | 'ALL'>;
+  version: string;
+  summary: string;
+  driveUrl: string;
+  driveFileId: string;
+  driveFileType: SopDriveFileType;
+  previewUrl: string;
+  fileName?: string | null;
+  mimeType?: string | null;
+  createdById: string;
+  createdByName: string;
+  createdByRole: AppRole;
+  updatedById: string;
+  updatedByName: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SopLibraryDocumentInput {
+  id?: string;
+  code?: string;
+  title: string;
+  category: SopDocumentCategory;
+  targetRoles?: Array<AppRole | 'ALL'>;
+  version?: string;
+  summary?: string;
+  driveUrl: string;
+  fileName?: string | null;
+  mimeType?: string | null;
 }
 
 export type DeliveryJobStatus =
@@ -1898,6 +1950,8 @@ export interface PersistedState {
   marketingAgentSettings?: MarketingAgentSettings;
   marketingAgentLogs?: MarketingAgentLog[];
   marketingEconomicAnalyses?: MarketingEconomicFrameworkReport[];
+  // All-Role Company SOP Library (Google Drive backed)
+  sopDocuments?: SopLibraryDocument[];
 }
 
 // =========================================================================
