@@ -139,10 +139,12 @@ import type {
   WorkshopMember,
 } from '../src/types/models.ts';
 import {
+  computeSnapshotFreshness,
   currentPeriodMonth,
   generateId,
   resolveInventoryItemIdForShoe,
   scrubDummySimulationFromSnapshot,
+  type SnapshotFreshnessMetrics,
 } from '../src/utils/formatters.ts';
 
 export interface ServerStateSnapshot {
@@ -218,6 +220,7 @@ export interface ServerStateSnapshot {
   stateVersion?: number;
   storageEpoch?: string;
   cloudRevision?: number;
+  explicitOperationalClearAt?: number;
 }
 
 export type PartialStateSnapshot = Partial<ServerStateSnapshot> & {
@@ -388,6 +391,7 @@ export class ProductionQueueEngine {
     this.seedDefaultsIfEmpty();
     this.migrateLegacyPinsAndBootstrap();
     this.purgeDummySimulationRecordsOnBoot();
+    this.compactDatabaseIfBloated(2 * 1024 * 1024);
   }
 
   private purgeDummySimulationRecordsOnBoot(): void {
@@ -443,6 +447,20 @@ export class ProductionQueueEngine {
 
   getCloudRevision(): number {
     return this.cloudRevision;
+  }
+
+  getExplicitOperationalClearAt(): number {
+    return this.getKv<number>('explicit_operational_clear_at', 0) || 0;
+  }
+
+  getSnapshotFreshness(): SnapshotFreshnessMetrics {
+    const snap = this.getFullSnapshot();
+    return computeSnapshotFreshness(snap as unknown as Record<string, unknown>, {
+      stateVersion: this.stateVersion,
+      cloudRevision: this.cloudRevision,
+      savedAt: snap.serverTimestamp,
+      explicitOperationalClearAt: this.getExplicitOperationalClearAt(),
+    });
   }
 
   getActiveMemberForSession(memberId: string): { member: WorkshopMember | null; hasActiveOwner: (ownerId: string) => boolean } {
@@ -890,11 +908,27 @@ export class ProductionQueueEngine {
     return path.join(path.dirname(this.dbFilePath), 'backups');
   }
 
+  private compactDatabaseIfBloated(minFreelistBytes = 1024 * 1024): void {
+    if (this.dbFilePath === ':memory:') return;
+    try {
+      const freeRow = this.db.prepare('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined;
+      const pageRow = this.db.prepare('PRAGMA page_size').get() as { page_size?: number } | undefined;
+      const freeBytes = Number(freeRow?.freelist_count ?? 0) * Number(pageRow?.page_size ?? 4096);
+      if (freeBytes >= minFreelistBytes) {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        this.db.exec('VACUUM;');
+      }
+    } catch {
+      // Best-effort compaction
+    }
+  }
+
   createSafetyBackup(label = 'manual'): string | null {
     if (this.dbFilePath === ':memory:' || !fs.existsSync(this.dbFilePath)) return null;
     const backupDir = this.getBackupDir();
     if (!backupDir) return null;
     fs.mkdirSync(backupDir, { recursive: true });
+    this.compactDatabaseIfBloated(512 * 1024);
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch {
@@ -904,14 +938,14 @@ export class ProductionQueueEngine {
     const backupFile = path.join(backupDir, `reshoes_${safeLabel}_${Date.now()}.db`);
     fs.copyFileSync(this.dbFilePath, backupFile);
 
-    // Keep last 10 backups to avoid unbounded disk growth
+    // Keep last 2 backups to avoid unbounded disk growth in production bundles
     try {
       const files = fs
         .readdirSync(backupDir)
         .filter((f) => f.endsWith('.db'))
         .map((f) => ({ name: f, full: path.join(backupDir, f), mtime: fs.statSync(path.join(backupDir, f)).mtimeMs }))
         .sort((a, b) => b.mtime - a.mtime);
-      files.slice(10).forEach((old) => {
+      files.slice(2).forEach((old) => {
         try {
           fs.unlinkSync(old.full);
         } catch {
@@ -1077,6 +1111,32 @@ export class ProductionQueueEngine {
         });
 
         this.setKv('migrated_flat_20k_uniform_v2', true, now);
+      }
+
+      if (!this.getKv<boolean>('migrated_panca_restore_wage_v4', false)) {
+        const currentSettings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+        const levelRates = currentSettings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
+        const currentTechs = this.getKv<Technician[]>('technicians', []);
+        const members = this.getKv<WorkshopMember[]>('members', []);
+        if (currentTechs.length > 0) {
+          const updatedTechs = currentTechs.map((t) => {
+            const linkedMember = members.find(
+              (m) => m.id === t.linkedAccountId || (m.linkedTechnicianId && m.linkedTechnicianId === t.id)
+            );
+            const isPanca =
+              /\bpanca\b/i.test(t.name) ||
+              /\bpanca\b/i.test(linkedMember?.displayName ?? '') ||
+              (linkedMember?.email ?? '').toLowerCase().includes('panca');
+            if (isPanca && (t.baseWageRateRp === 0 || t.baseWageRateRp == null)) {
+              const restoredRate = levelRates[t.level ?? 'INTERMEDIATE'] ?? 20_000;
+              return { ...t, baseWageRateRp: restoredRate > 0 ? restoredRate : 20_000, updatedAt: now };
+            }
+            return t;
+          });
+          this.setKv('technicians', updatedTechs, now);
+        }
+        this.backfillMissingEarningsFromApprovedStagesInternal();
+        this.setKv('migrated_panca_restore_wage_v4', true, now);
       }
     });
   }
@@ -1880,6 +1940,7 @@ export class ProductionQueueEngine {
       stateVersion: this.stateVersion,
       storageEpoch: this.storageEpoch,
       cloudRevision: this.cloudRevision,
+      explicitOperationalClearAt: this.getKv<number>('explicit_operational_clear_at', 0) || 0,
     };
   }
 
@@ -3343,6 +3404,7 @@ export class ProductionQueueEngine {
           .run(idempotencyKey, 'CREATE_ORDER', actor.id, JSON.stringify({ orderId: newOrder.id, orderNumber }), now);
       }
 
+      this.setKv('explicit_operational_clear_at', 0, now);
       this.needsCloudRestore = false;
       this.cloudRestoreMode = 'NONE';
       return { order: newOrder, shoes: createdShoes, snapshot: this.getFullSnapshot(), deduplicated: false };
@@ -6042,7 +6104,158 @@ export class ProductionQueueEngine {
       this.setKv('otherFinancialEntries', [], now);
       this.setKv('financialSnapshots', [], now);
       this.setKv('whatsappLogs', [], now);
+      this.setKv('explicit_operational_clear_at', now, now);
+      this.needsCloudRestore = false;
+      this.cloudRestoreMode = 'NONE';
       return this.getFullSnapshot();
+    });
+  }
+
+  private backfillMissingEarningsFromApprovedStagesInternal(periodMonth?: string): void {
+    const now = Date.now();
+    const currentSettings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+    const levelRates = currentSettings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
+    let technicians = this.getKv<Technician[]>('technicians', []);
+    const members = this.getKv<WorkshopMember[]>('members', []);
+    let techUpdated = false;
+
+    technicians = technicians.map((t) => {
+      const linkedMember = members.find(
+        (m) => m.id === t.linkedAccountId || (m.linkedTechnicianId && m.linkedTechnicianId === t.id)
+      );
+      const isPanca =
+        /\bpanca\b/i.test(t.name) ||
+        /\bpanca\b/i.test(linkedMember?.displayName ?? '') ||
+        (linkedMember?.email ?? '').toLowerCase().includes('panca');
+      if (isPanca && (t.baseWageRateRp === 0 || t.baseWageRateRp == null)) {
+        const restoredRate = levelRates[t.level ?? 'INTERMEDIATE'] ?? 20_000;
+        techUpdated = true;
+        return { ...t, baseWageRateRp: restoredRate > 0 ? restoredRate : 20_000, updatedAt: now };
+      }
+      return t;
+    });
+    if (techUpdated) {
+      this.setKv('technicians', technicians, now);
+    }
+
+    const resolveTech = (asg: {
+      technicianId?: string | null;
+      technicianName?: string | null;
+      assignedToAccountId?: string | null;
+    }): Technician | undefined => {
+      if (asg.technicianId) {
+        const byId = technicians.find((t) => t.id === asg.technicianId);
+        if (byId) return byId;
+      }
+      if (asg.assignedToAccountId) {
+        const byAcc = technicians.find((t) => t.linkedAccountId === asg.assignedToAccountId);
+        if (byAcc) return byAcc;
+        const member = members.find((m) => m.id === asg.assignedToAccountId);
+        if (member?.linkedTechnicianId) {
+          const byLinked = technicians.find((t) => t.id === member.linkedTechnicianId);
+          if (byLinked) return byLinked;
+        }
+      }
+      if (asg.technicianName) {
+        const lower = asg.technicianName.trim().toLowerCase();
+        return technicians.find((t) => t.name.trim().toLowerCase() === lower);
+      }
+      return undefined;
+    };
+
+    const approvedQcRows = this.db
+      .prepare('SELECT data_json FROM qc_inspections')
+      .all() as Array<{ data_json: string }>;
+    const approvedQcByAsgId = new Map<string, QcInspection>();
+    approvedQcRows.forEach((r) => {
+      const qc = JSON.parse(r.data_json) as QcInspection;
+      if (qc?.assignmentId && qc.result === 'APPROVED') {
+        approvedQcByAsgId.set(qc.assignmentId, qc);
+      }
+    });
+
+    const existingEarningRows = this.db
+      .prepare('SELECT id, assignment_id, data_json FROM technician_earnings')
+      .all() as Array<{ id: string; assignment_id: string; data_json: string }>;
+    const earningByAssignmentId = new Map<string, TechnicianEarning>();
+    existingEarningRows.forEach((r) => {
+      const e = JSON.parse(r.data_json) as TechnicianEarning;
+      earningByAssignmentId.set(r.assignment_id, e);
+    });
+
+    const insertEarningStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO technician_earnings (id, assignment_id, technician_id, period_month, created_at, data_json)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    const updateEarningStmt = this.db.prepare(
+      'UPDATE technician_earnings SET technician_id = ?, period_month = ?, data_json = ? WHERE id = ?'
+    );
+
+    const targetPeriod = (periodMonth ?? '').trim();
+
+    this.getAllAssignments().forEach((asg) => {
+      const qcApprove = approvedQcByAsgId.get(asg.id);
+      if (asg.status !== 'APPROVED' && !qcApprove) return;
+
+      const earnedAt = asg.approvedAtMillis ?? qcApprove?.createdAt ?? asg.completedAtMillis ?? asg.updatedAt ?? asg.createdAt;
+      const pm = currentPeriodMonth(earnedAt);
+      if (targetPeriod && pm !== targetPeriod) return;
+
+      const techObj = resolveTech(asg) ?? technicians[0];
+      const techId = asg.technicianId ?? techObj?.id ?? 'tech_01';
+      const techName = asg.technicianName ?? techObj?.name ?? 'Teknisi';
+      const wageInfo = this.computeTaskWage(asg, techObj);
+      const effectiveAmount = wageInfo.amountRp > 0 ? wageInfo.amountRp : 20_000;
+      const existingEarning = earningByAssignmentId.get(asg.id);
+
+      if (asg.wageSnapshotRp === 0 && effectiveAmount > 0) {
+        this.saveAssignment({ ...asg, wageSnapshotRp: effectiveAmount, updatedAt: now });
+      }
+
+      if (!existingEarning) {
+        const newEarning: TechnicianEarning = {
+          id: generateId('earn'),
+          technicianId: techId,
+          technicianName: techName,
+          technicianLevel: wageInfo.level,
+          wageMethod: wageInfo.method,
+          wageRateSnapshotRp: effectiveAmount,
+          approvalStatus: 'APPROVED',
+          assignmentId: asg.id,
+          shoeId: asg.shoeId,
+          shoeCode: asg.shoeCode,
+          serviceName: asg.serviceName,
+          stageName: asg.stageName,
+          amountRp: effectiveAmount,
+          periodMonth: pm,
+          payrollId: null,
+          paidStatus: 'UNPAID',
+          earnedAtMillis: earnedAt,
+          createdAt: earnedAt,
+        };
+        insertEarningStmt.run(
+          newEarning.id,
+          newEarning.assignmentId,
+          newEarning.technicianId,
+          newEarning.periodMonth,
+          newEarning.createdAt,
+          JSON.stringify(newEarning)
+        );
+      } else if (existingEarning.amountRp === 0 && effectiveAmount > 0) {
+        const updatedEarning: TechnicianEarning = {
+          ...existingEarning,
+          technicianId: techId,
+          technicianName: techName,
+          wageRateSnapshotRp: effectiveAmount,
+          amountRp: effectiveAmount,
+        };
+        updateEarningStmt.run(
+          updatedEarning.technicianId,
+          updatedEarning.periodMonth,
+          JSON.stringify(updatedEarning),
+          updatedEarning.id
+        );
+      }
     });
   }
 
@@ -6053,6 +6266,9 @@ export class ProductionQueueEngine {
     const actor = this.requireManager(actorId);
     return this.runTx(() => {
       const now = Date.now();
+      // Recover any missing earnings (including Panca) from approved order stages in this period
+      this.backfillMissingEarningsFromApprovedStagesInternal(periodMonth);
+
       const earningRows = this.db
         .prepare('SELECT id, data_json FROM technician_earnings WHERE period_month = ?')
         .all(periodMonth) as Array<{ id: string; data_json: string }>;
@@ -6681,6 +6897,13 @@ export class ProductionQueueEngine {
     return this.exportSystemBackupPayload();
   }
 
+  normalizePortablePayload(rawPayload: unknown): {
+    snapshot: Partial<ServerStateSnapshot>;
+    pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+  } {
+    return this.normalizeBackupPayload(rawPayload);
+  }
+
   private normalizeBackupPayload(rawPayload: unknown): {
     snapshot: Partial<ServerStateSnapshot>;
     pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
@@ -7012,6 +7235,9 @@ export class ProductionQueueEngine {
           .run(cleanPal.id, cleanPal.actorId, cleanPal.action, cleanPal.entityId, cleanPal.createdAt, JSON.stringify(cleanPal));
       });
 
+      if (restoredOrdersCount > 0) {
+        this.setKv('explicit_operational_clear_at', 0, now);
+      }
       this.cloudRestoreMode = 'PARTIAL_TECH';
       this.insertAuditLog(
         actor,
@@ -7577,8 +7803,16 @@ export class ProductionQueueEngine {
 
       this.migrateLegacyPinsAndBootstrap();
 
+      // Backfill any missing technician earnings (including Panca) from approved order stages after backup/partial restore
+      this.backfillMissingEarningsFromApprovedStagesInternal();
+
       this.setKv('schema_version', CURRENT_APP_SCHEMA_VERSION, now);
       this.setKv('app_build_tag', CURRENT_APP_BUILD_TAG, now);
+      if (restoredOrdersCount > 0) {
+        this.setKv('explicit_operational_clear_at', 0, now);
+      } else if (typeof s.explicitOperationalClearAt === 'number' && s.explicitOperationalClearAt > 0) {
+        this.setKv('explicit_operational_clear_at', s.explicitOperationalClearAt, now);
+      }
       const summaryText = `${auditPrefix} (${restoredOrdersCount} order, ${restoredShoesCount} sepatu)`;
       if (actor) {
         this.insertAuditLog(sessionMember, 'RESTORE_BACKUP', 'System', 'backup', summaryText);
@@ -7611,6 +7845,7 @@ export class ProductionQueueEngine {
 
     this.needsCloudRestore = false;
     this.cloudRestoreMode = 'NONE';
+    this.compactDatabaseIfBloated(1024 * 1024);
     return result;
   }
 

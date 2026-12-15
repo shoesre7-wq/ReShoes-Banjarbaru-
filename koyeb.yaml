@@ -1,0 +1,31 @@
+name: reshoes-banjarbaru
+services:
+  - name: web
+    type: web
+    regions:
+      - sin
+    instance_types:
+      - type: free
+    docker:
+      dockerfile: Dockerfile
+    ports:
+      - port: 3000
+        protocol: http
+    routes:
+      - path: /
+        port: 3000
+    health_checks:
+      - http:
+          path: /api/health
+          port: 3000
+    env:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: RESHOES_DB_PATH
+        value: /app/data/reshoes_production.db
+      - key: RESHOES_CONTAINER_LIFETIME_MS
+        value: "86400000"
+      - key: SESSION_SECRET
+        value: change-this-session-secret-on-koyeb

@@ -34,6 +34,7 @@ import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
 import {
   downloadBackupFromGoogleDrive,
   DriveBackupFileEntry,
+  hasActiveGoogleWorkspaceToken,
   listDriveBackups,
   uploadBackupToGoogleDrive,
 } from '../services/googleWorkspace';
@@ -83,6 +84,12 @@ export const AuditAndProfileScreen: React.FC = () => {
     syncNowToFirestore,
     restoreFromFirestoreCloud,
     refreshFirestoreSummary,
+    driveStagingStatus,
+    setAutoPushDriveEnabled,
+    connectGoogleDriveForSync,
+    pushIndexedDbStagingToDrive,
+    syncIndexedDbWithDrive,
+    refreshDriveStagingStatus,
   } = useReShoes();
 
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
@@ -116,6 +123,8 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [restoringSupabase, setRestoringSupabase] = useState(false);
   const [firestoreRestoreModalOpen, setFirestoreRestoreModalOpen] = useState(false);
   const [firestoreActionPending, setFirestoreActionPending] = useState<'sync' | 'restore' | null>(null);
+  const [driveStagingAction, setDriveStagingAction] = useState<'connect' | 'push' | 'sync' | null>(null);
+  const [driveConfirmMode, setDriveConfirmMode] = useState<'push_only' | 'push_and_sync' | 'two_way_sync' | null>(null);
 
   const [pendingRestorePayload, setPendingRestorePayload] = useState<{
     fileName: string;
@@ -287,10 +296,21 @@ export const AuditAndProfileScreen: React.FC = () => {
   const handleUploadBackupToDrive = async () => {
     setDriveBackingUp(true);
     try {
+      if (!hasActiveGoogleWorkspaceToken()) {
+        await handleCreateCheckpoint();
+        await syncNowToFirestore(true);
+        showToast(
+          'Backup web tersimpan ke Server, IndexedDB & Firestore tanpa menampilkan Sign Account.',
+          'success'
+        );
+        return;
+      }
       const res = await exportDatabaseBackup();
       if (!res.ok || !res.backup) return;
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
-      const uploaded = await uploadBackupToGoogleDrive(res.backup, `reshoes-database-backup-${stamp}.json`);
+      const uploaded = await uploadBackupToGoogleDrive(res.backup, `reshoes-database-backup-${stamp}.json`, {
+        interactive: false,
+      });
       showToast(`Backup tersimpan di Google Drive: ${uploaded.name}`, 'success');
       void handleRefreshDbInfo();
     } catch (err) {
@@ -301,10 +321,14 @@ export const AuditAndProfileScreen: React.FC = () => {
   };
 
   const handleOpenDriveRestoreModal = async () => {
+    if (!hasActiveGoogleWorkspaceToken()) {
+      setFirestoreRestoreModalOpen(true);
+      return;
+    }
     setDriveBackupModalOpen(true);
     setLoadingDriveBackups(true);
     try {
-      const files = await listDriveBackups();
+      const files = await listDriveBackups({ interactive: false });
       setDriveBackups(files);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memuat daftar backup Google Drive.', 'error');
@@ -1086,6 +1110,174 @@ export const AuditAndProfileScreen: React.FC = () => {
             )}
 
             <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
+              {/* Local IndexedDB Temporary Staging -> Push to Google Drive -> Sync Pipeline */}
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-extrabold text-[var(--text-primary)]">
+                        Penyimpanan Sementara (Local IndexedDB) → Push ke Google Drive → Sinkronkan
+                      </span>
+                      <StatusBadge
+                        label={
+                          driveStagingStatus.syncState === 'PUSHING_TO_DRIVE'
+                            ? 'Memproses ke Drive...'
+                            : driveStagingStatus.syncState === 'PENDING_DRIVE_PUSH'
+                              ? `Menunggu Push (${driveStagingStatus.pendingChangesCount})`
+                              : driveStagingStatus.syncState === 'PUSHED_TO_DRIVE'
+                                ? 'Sudah di-Push ke Drive'
+                                : driveStagingStatus.syncState === 'SYNCED'
+                                  ? 'Tersinkron dengan Drive'
+                                  : 'Belum Ada Data Staging'
+                        }
+                        tone={
+                          driveStagingStatus.syncState === 'SYNCED'
+                            ? 'success'
+                            : driveStagingStatus.syncState === 'PUSHED_TO_DRIVE'
+                              ? 'info'
+                              : driveStagingStatus.syncState === 'EMPTY'
+                                ? 'neutral'
+                                : 'warning'
+                        }
+                      />
+                      <StatusBadge
+                        label={driveStagingStatus.autoPushEnabled ? 'Push Otomatis: Aktif' : 'Push Otomatis: Manual'}
+                        tone={driveStagingStatus.autoPushEnabled ? 'success' : 'neutral'}
+                      />
+                    </div>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      Setiap perubahan disimpan otomatis di IndexedDB browser, Server &amp; Firestore tanpa Sign Account; bila Google Drive tersambung, file{' '}
+                      <span className="font-mono-num font-semibold">reshoes-ssot-live-database.json</span> di Drive ikut di-push otomatis.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAutoPushDriveEnabled(!driveStagingStatus.autoPushEnabled)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold"
+                    >
+                      {driveStagingStatus.autoPushEnabled ? 'Nonaktifkan Auto-Push' : 'Aktifkan Auto-Push'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void refreshDriveStagingStatus()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Segarkan Status
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--text-muted)]">
+                      1. Local IndexedDB (Sementara)
+                    </div>
+                    <div className="mt-1 font-mono-num text-xs font-extrabold text-[var(--text-primary)]">
+                      {driveStagingStatus.ordersCount} order · {driveStagingStatus.shoesCount} sepatu
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {driveStagingStatus.stagedAt
+                        ? `Revisi #${driveStagingStatus.stagedRevision} · ${formatDateTime(driveStagingStatus.stagedAt)}`
+                        : 'Menunggu perubahan lokal pertama'}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--text-muted)]">
+                      2. Backup Cloud &amp; Drive (Opsional)
+                    </div>
+                    <div className="mt-1 truncate text-xs font-extrabold text-[var(--text-primary)]">
+                      {driveStagingStatus.driveConnected
+                        ? `Drive Terhubung: ${driveStagingStatus.driveEmail || 'Google Drive'}`
+                        : 'Backup Web Aktif (Tanpa Sign Account)'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {driveStagingStatus.lastPushedToDriveAt
+                        ? `Terakhir push ${formatDateTime(driveStagingStatus.lastPushedToDriveAt)}`
+                        : 'IndexedDB, Server & Firestore aktif'}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--text-muted)]">
+                      3. Sinkronkan (2-Arah)
+                    </div>
+                    <div className="mt-1 text-xs font-extrabold text-[var(--text-primary)]">
+                      {driveStagingStatus.lastSyncedAt
+                        ? `Tersinkron ${formatDateTime(driveStagingStatus.lastSyncedAt)}`
+                        : 'Belum disinkronkan'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {driveStagingStatus.driveWebViewLink ? (
+                        <a
+                          href={driveStagingStatus.driveWebViewLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-semibold text-[var(--primary)] underline underline-offset-2"
+                        >
+                          Lihat file di Google Drive
+                        </a>
+                      ) : (
+                        'Menyamakan IndexedDB, Drive & server'
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {driveStagingStatus.lastError && (
+                  <div className="rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--error)]">
+                    {driveStagingStatus.lastError}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!driveStagingStatus.driveConnected && (
+                    <button
+                      type="button"
+                      disabled={driveStagingAction !== null}
+                      onClick={async () => {
+                        setDriveStagingAction('connect');
+                        await connectGoogleDriveForSync();
+                        setDriveStagingAction(null);
+                      }}
+                      className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold text-[var(--text-primary)] disabled:opacity-60"
+                    >
+                      <Cloud className="h-3.5 w-3.5 text-[var(--info)]" />
+                      {driveStagingAction === 'connect' ? 'Menghubungkan Drive...' : 'Hubungkan Google Drive (Opsional)'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={driveStagingAction !== null}
+                    onClick={() => setDriveConfirmMode('push_only')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--info)]/40 bg-[var(--info-bg)] px-3 py-2 font-bold text-[var(--info)] disabled:opacity-60"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Push Staging ke Drive
+                  </button>
+                  <button
+                    type="button"
+                    disabled={driveStagingAction !== null}
+                    onClick={() => setDriveConfirmMode('push_and_sync')}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-60"
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    Push ke Drive &amp; Sinkronkan
+                  </button>
+                  <button
+                    type="button"
+                    disabled={driveStagingAction !== null}
+                    onClick={() => setDriveConfirmMode('two_way_sync')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${driveStagingAction === 'sync' ? 'animate-spin' : ''}`} />
+                    Sinkronkan Drive &amp; Lokal
+                  </button>
+                </div>
+              </div>
+
               {/* Single Source of Truth (SSOT) — Live Database Google Drive (1-Min Auto-Backup) & Cloudflare Edge */}
                 <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1156,7 +1348,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                           setFirestoreActionPending(null);
                           if (res.ok) {
                             showToast(
-                              'Seluruh data workshop berhasil disinkronkan ke Live Database Google Drive & Single Source of Truth.',
+                              'Seluruh data workshop berhasil disinkronkan ke Firestore, IndexedDB & Server SSOT tanpa Sign Account.',
                               'success'
                             );
                           } else if (res.error) {
@@ -1882,6 +2074,91 @@ export const AuditAndProfileScreen: React.FC = () => {
             </button>
           </div>
         </div>
+      </ModalDialog>
+
+      {/* Local IndexedDB Staging -> Google Drive Confirmation Modal */}
+      <ModalDialog
+        open={Boolean(driveConfirmMode)}
+        onClose={() => {
+          if (!driveStagingAction) {
+            setDriveConfirmMode(null);
+          }
+        }}
+        title={
+          driveConfirmMode === 'push_only'
+            ? 'Push Penyimpanan Sementara IndexedDB ke Google Drive?'
+            : driveConfirmMode === 'push_and_sync'
+              ? 'Push ke Google Drive lalu Sinkronkan?'
+              : 'Sinkronkan Local IndexedDB & Google Drive?'
+        }
+        subtitle={
+          driveConfirmMode === 'two_way_sync'
+            ? 'Sistem akan membandingkan revisi terbaru antara penyimpanan sementara IndexedDB lokal dan file reshoes-ssot-live-database.json di Google Drive, lalu menyamakan keduanya.'
+            : 'Data dari penyimpanan sementara IndexedDB lokal akan diunggah untuk memperbarui file reshoes-ssot-live-database.json di Google Drive Anda.'
+        }
+        maxWidthClass="max-w-sm"
+      >
+        {driveConfirmMode && (
+          <div className="space-y-3 text-xs">
+            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 space-y-1">
+              <div>
+                Data Staging IndexedDB:{' '}
+                <span className="font-mono-num font-bold">
+                  {driveStagingStatus.ordersCount} order · {driveStagingStatus.shoesCount} sepatu
+                </span>
+              </div>
+              <div>
+                Revisi Staging:{' '}
+                <span className="font-mono-num font-bold">#{driveStagingStatus.stagedRevision}</span>
+                {driveStagingStatus.pendingChangesCount > 0
+                  ? ` (${driveStagingStatus.pendingChangesCount} perubahan belum di-push)`
+                  : ''}
+              </div>
+              <div>
+                File Target Drive:{' '}
+                <span className="font-mono-num font-semibold">reshoes-ssot-live-database.json</span>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={driveStagingAction !== null}
+                onClick={() => setDriveConfirmMode(null)}
+                className="rounded-xl border border-[var(--border-default)] px-3.5 py-2 font-semibold disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={driveStagingAction !== null}
+                onClick={async () => {
+                  const mode = driveConfirmMode;
+                  setDriveStagingAction(mode === 'two_way_sync' ? 'sync' : 'push');
+                  const res =
+                    mode === 'push_only'
+                      ? await pushIndexedDbStagingToDrive({ syncAfterPush: false, interactive: false })
+                      : mode === 'push_and_sync'
+                        ? await pushIndexedDbStagingToDrive({ syncAfterPush: true, interactive: false })
+                        : await syncIndexedDbWithDrive({ interactive: false });
+                  setDriveStagingAction(null);
+                  if (res.ok) {
+                    setDriveConfirmMode(null);
+                    void handleRefreshDbInfo();
+                  }
+                }}
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
+              >
+                {driveStagingAction
+                  ? 'Memproses...'
+                  : driveConfirmMode === 'push_only'
+                    ? 'Ya, Push ke Drive'
+                    : driveConfirmMode === 'push_and_sync'
+                      ? 'Ya, Push & Sinkronkan'
+                      : 'Ya, Sinkronkan Sekarang'}
+              </button>
+            </div>
+          </div>
+        )}
       </ModalDialog>
 
       {/* Clear Confirmation Modal */}

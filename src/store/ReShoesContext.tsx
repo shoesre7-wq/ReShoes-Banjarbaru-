@@ -7,7 +7,6 @@ import {
   createDefaultTechnicians,
   createDefaultWhatsAppTemplates,
   createDefaultWorkshopMembers,
-  countCustomizedMemberEmails,
   DEFAULT_INVENTORY_ITEMS,
   hasCustomizedMemberDirectory,
   isPlaceholderStaffEmail,
@@ -125,21 +124,32 @@ import {
   SopLibraryDocumentInput,
 } from '../types/models';
 import {
+  compareSnapshotFreshness,
   computeIntegrityHash,
+  computeSnapshotFreshness,
   generateId,
+  hasDurableSnapshotData,
+  isCandidateSnapshotFresher,
   scrubDummySimulationFromSnapshot,
+  selectFreshestNonEmptyBackupCandidate,
+  type SnapshotFreshnessMetrics,
 } from '../utils/formatters';
 import {
   ConnectedGmailState,
   connectPhoneGmailAccount,
   disconnectPhoneGmailAccount,
   firebaseAuth,
+  getCurrentFirebaseTokenRemainingMs,
   getCurrentGmailLoginProof,
+  getJwtRemainingMs,
   subscribeGmailAuthState,
 } from '../services/gmailAuth';
 import {
   fetchLiveDatabaseFromGoogleDrive,
+  getGoogleWorkspaceSession,
   hasActiveGoogleWorkspaceToken,
+  signInWithGoogleWorkspace,
+  subscribeGoogleWorkspaceTokenChange,
   syncLiveDatabaseToGoogleDrive,
 } from '../services/googleWorkspace';
 import {
@@ -156,9 +166,18 @@ import {
   WorkshopCloudPreview,
 } from '../services/firestoreSync';
 import {
+  buildEmptyDriveStagingRecord,
+  type DriveStagingRecord,
+  type DriveStagingSyncState,
   hasDurableMembersOrData,
+  loadDriveStagingRecord,
   loadStateFromIndexedDbVault,
+  markDriveStagingError,
+  markDriveStagingPushed,
+  markDriveStagingSynced,
+  resolveDriveSyncDirection,
   saveStateToIndexedDbVault,
+  stageLocalSnapshotForDrive,
 } from '../services/indexedDbVault';
 
 interface SsotBackupPayloadShape {
@@ -172,6 +191,37 @@ interface SsotBackupPayloadShape {
   snapshot?: Record<string, unknown>;
   pinRecords?: PinRecordEntry[];
   [key: string]: unknown;
+}
+
+export interface DriveStagingSummary {
+  syncState: DriveStagingSyncState;
+  stagedAt: number | null;
+  stagedRevision: number;
+  ordersCount: number;
+  shoesCount: number;
+  pendingChangesCount: number;
+  lastMutationReason: string | null;
+  lastPushedToDriveAt: number | null;
+  lastSyncedAt: number | null;
+  driveFileId: string | null;
+  driveFileName: string | null;
+  driveWebViewLink: string | null;
+  lastError: string | null;
+  driveConnected: boolean;
+  driveEmail: string | null;
+  autoPushEnabled: boolean;
+}
+
+const AUTO_PUSH_DRIVE_STORAGE_KEY = 'reshoes_auto_push_drive_enabled';
+
+function loadInitialAutoPushDriveEnabled(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return true;
+  try {
+    const raw = window.localStorage.getItem(AUTO_PUSH_DRIVE_STORAGE_KEY);
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
 }
 
 export type CloudRestoreMode = 'NONE' | 'FULL_REQUIRED' | 'PARTIAL_TECH';
@@ -195,6 +245,7 @@ export type DeltaSnapshotPayload = Partial<PersistedState> & {
   stateVersion?: number;
   storageEpoch?: string;
   cloudRevision?: number;
+  explicitOperationalClearAt?: number;
   isPartialSnapshot?: boolean;
   isRowPatchSnapshot?: boolean;
   baseStateVersion?: number;
@@ -748,9 +799,19 @@ interface ReShoesContextValue {
   isResumingSession: boolean;
   cloudRestoringBoot: boolean;
   cloudPreview: WorkshopCloudPreview | null;
-  syncNowToFirestore: (forceFull?: boolean) => Promise<ActionResult>;
+  syncNowToFirestore: (forceFull?: boolean, options?: { bypassCooldown?: boolean }) => Promise<ActionResult>;
   restoreFromFirestoreCloud: () => Promise<ActionResult>;
   refreshFirestoreSummary: () => Promise<void>;
+  driveStagingStatus: DriveStagingSummary;
+  setAutoPushDriveEnabled: (enabled: boolean) => void;
+  connectGoogleDriveForSync: () => Promise<ActionResult>;
+  pushIndexedDbStagingToDrive: (options?: {
+    syncAfterPush?: boolean;
+    interactive?: boolean;
+    quiet?: boolean;
+  }) => Promise<ActionResult>;
+  syncIndexedDbWithDrive: (options?: { interactive?: boolean }) => Promise<ActionResult>;
+  refreshDriveStagingStatus: () => Promise<void>;
   setServerUrl: (url: string) => string;
   resetServerUrlToDefault: () => string;
   testServerConnection: (candidateUrl?: string) => Promise<{ ok: boolean; latencyMs?: number; normalizedUrl?: string; error?: string }>;
@@ -1258,13 +1319,119 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     source: null,
     checking: true,
   });
+  const [autoPushDriveEnabled, setAutoPushDriveEnabledState] = useState<boolean>(() =>
+    loadInitialAutoPushDriveEnabled()
+  );
+  const autoPushDriveEnabledRef = useRef<boolean>(autoPushDriveEnabled);
+  useEffect(() => {
+    autoPushDriveEnabledRef.current = autoPushDriveEnabled;
+  }, [autoPushDriveEnabled]);
+
+  const [driveStagingStatus, setDriveStagingStatus] = useState<DriveStagingSummary>(() => {
+    const empty = buildEmptyDriveStagingRecord();
+    const wsSession = getGoogleWorkspaceSession();
+    return {
+      syncState: empty.syncState,
+      stagedAt: null,
+      stagedRevision: 0,
+      ordersCount: 0,
+      shoesCount: 0,
+      pendingChangesCount: 0,
+      lastMutationReason: null,
+      lastPushedToDriveAt: null,
+      lastSyncedAt: null,
+      driveFileId: null,
+      driveFileName: null,
+      driveWebViewLink: null,
+      lastError: null,
+      driveConnected: wsSession.hasToken,
+      driveEmail: wsSession.email,
+      autoPushEnabled: loadInitialAutoPushDriveEnabled(),
+    };
+  });
   const isStandaloneApp = useMemo(() => detectStandaloneShell(), []);
 
-  useEffect(() => {
-    return subscribeGmailAuthState((nextGmail) => {
-      setConnectedGmail(nextGmail);
+  const drivePushInFlightRef = useRef<Promise<ActionResult> | null>(null);
+  const driveAutoPushNextRetryAtRef = useRef<number>(0);
+  const driveAutoPushBackoffMsRef = useRef<number>(10_000);
+  const autoFlushPendingDriveStagingRef = useRef<((reason: string) => Promise<void>) | null>(null);
+
+  const applyStagingRecordToSummary = useCallback((record: DriveStagingRecord | null) => {
+    const wsSession = getGoogleWorkspaceSession();
+    if (!record) {
+      setDriveStagingStatus((prev) => ({
+        ...prev,
+        driveConnected: wsSession.hasToken,
+        driveEmail: wsSession.email,
+        autoPushEnabled: autoPushDriveEnabledRef.current,
+      }));
+      return;
+    }
+    setDriveStagingStatus({
+      syncState: record.syncState,
+      stagedAt: record.stagedAt > 0 ? record.stagedAt : null,
+      stagedRevision: record.stagedRevision,
+      ordersCount: record.ordersCount,
+      shoesCount: record.shoesCount,
+      pendingChangesCount: record.pendingChangesCount,
+      lastMutationReason: record.lastMutationReason || null,
+      lastPushedToDriveAt: record.lastPushedToDriveAt,
+      lastSyncedAt: record.lastSyncedAt,
+      driveFileId: record.driveFileId,
+      driveFileName: record.driveFileName,
+      driveWebViewLink: record.driveWebViewLink,
+      lastError: record.lastError,
+      driveConnected: wsSession.hasToken,
+      driveEmail: wsSession.email,
+      autoPushEnabled: autoPushDriveEnabledRef.current,
     });
   }, []);
+
+  const refreshDriveStagingStatus = useCallback(async () => {
+    const existing = await loadDriveStagingRecord();
+    if (existing) {
+      applyStagingRecordToSummary(existing);
+      return;
+    }
+    const vault = await loadStateFromIndexedDbVault();
+    if (vault && (vault.ordersCount > 0 || hasDurableMembersOrData(vault.snapshot))) {
+      const staged = await stageLocalSnapshotForDrive({
+        state: vault.snapshot,
+        stateVersion: vault.stateVersion,
+        storageEpoch: vault.storageEpoch,
+        cloudRevision: vault.cloudRevision,
+        pinRecords: vault.pinRecords,
+        reason: 'vault_bootstrap',
+      });
+      if (staged) {
+        applyStagingRecordToSummary(staged);
+        return;
+      }
+    }
+    applyStagingRecordToSummary(null);
+  }, [applyStagingRecordToSummary]);
+
+  useEffect(() => {
+    void refreshDriveStagingStatus();
+    const unsubGmail = subscribeGmailAuthState((nextGmail) => {
+      setConnectedGmail(nextGmail);
+      void refreshDriveStagingStatus();
+    });
+    const unsubWsToken = subscribeGoogleWorkspaceTokenChange(() => {
+      void refreshDriveStagingStatus();
+      if (hasActiveGoogleWorkspaceToken() && autoPushDriveEnabledRef.current) {
+        driveAutoPushNextRetryAtRef.current = 0;
+        driveAutoPushBackoffMsRef.current = 10_000;
+        setTimeout(() => {
+          void autoFlushPendingDriveStagingRef.current?.('drive_token_connected');
+        }, 250);
+      }
+    });
+    return () => {
+      unsubGmail();
+      unsubWsToken();
+    };
+  }, [refreshDriveStagingStatus]);
 
   const stateRef = useRef(state);
   useEffect(() => {
@@ -1284,16 +1451,18 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const lastLocalMutationAtRef = useRef<number>(0);
   const lastFocusSyncAtRef = useRef<number>(0);
   const lastAppliedStateVersionRef = useRef<number>(0);
+  const flushBackendPersistenceNowRef = useRef<((reason: string, keepalive?: boolean) => void) | null>(null);
   const lastAppliedStorageEpochRef = useRef<string>('');
   const lastKnownCloudRevisionRef = useRef<number>(0);
   const lastSnapshotReceivedAtRef = useRef<number>(0);
   const refreshFromServerRef = useRef<((manual?: boolean) => Promise<void>) | null>(null);
-  const syncNowToFirestoreRef = useRef<((forceFull?: boolean) => Promise<ActionResult>) | null>(null);
+  const syncNowToFirestoreRef = useRef<((forceFull?: boolean, options?: { bypassCooldown?: boolean }) => Promise<ActionResult>) | null>(null);
   const pendingGapResyncRef = useRef<boolean>(false);
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
   const cloudSyncInFlightRef = useRef<boolean>(false);
   const autoRestoreRunningRef = useRef<boolean>(false);
   const suppressNextFirestorePushAfterCloudPullRef = useRef<boolean>(false);
+  const suppressNextDriveStagingRef = useRef<boolean>(false);
   const cloudRestoreAttemptedKeyRef = useRef<string | null>(null);
   const cloudWarnedMemberRef = useRef<string | null>(null);
   const cachedPinRecordsRef = useRef<{ pinSig: string; records: PinRecordEntry[] } | null>(null);
@@ -1302,7 +1471,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const resumeInFlightRef = useRef<Promise<boolean> | null>(null);
   const resumeGmailSessionRef = useRef<((options?: { showBootBanner?: boolean }) => Promise<boolean>) | null>(null);
   const runBootCloudRecoveryRef = useRef<
-    ((member: WorkshopMember, needsRestore: boolean, mode: CloudRestoreMode) => Promise<void>) | null
+    ((
+      member: WorkshopMember,
+      needsRestore: boolean,
+      mode: CloudRestoreMode,
+      options?: {
+        forceCheck?: boolean;
+        serverSnapshot?: Partial<PersistedState> & {
+          serverTimestamp?: number;
+          stateVersion?: number;
+          cloudRevision?: number;
+          explicitOperationalClearAt?: number;
+        };
+      }
+    ) => Promise<void>) | null
   >(null);
   const bootRecoveryPromiseRef = useRef<Promise<void> | null>(null);
   const silentResumeAttemptedForEmailRef = useRef<string | null>(null);
@@ -1315,6 +1497,16 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const lastFlushedServerVersionRef = useRef<number>(0);
   const initialFirestoreSyncMountRef = useRef<boolean>(true);
   const explicitOperationalClearRef = useRef<boolean>(false);
+  const emergencySaveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const lastEmergencyClientSaveAtRef = useRef<number>(0);
+  const lastTokenRefreshAtRef = useRef<number>(0);
+  const containerExpiringSoonRef = useRef<boolean>(false);
+  const runEmergencyFullSaveRef = useRef<
+    ((
+      reason: string,
+      options?: { keepalive?: boolean; refreshTokens?: boolean; forceFirestore?: boolean }
+    ) => Promise<boolean>) | null
+  >(null);
 
   const updateCloudRestoreState = useCallback((needs: boolean, mode?: CloudRestoreMode) => {
     const resolvedMode: CloudRestoreMode = mode ?? (needs ? (cloudRestoreModeRef.current === 'NONE' ? 'FULL_REQUIRED' : cloudRestoreModeRef.current) : 'NONE');
@@ -1419,6 +1611,16 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }, 40);
         }
         return;
+      }
+
+      if (typeof snapshot.explicitOperationalClearAt === 'number' && snapshot.explicitOperationalClearAt > 0) {
+        explicitOperationalClearRef.current = true;
+      } else if (
+        snapshot.explicitOperationalClearAt === 0 ||
+        (Array.isArray(snapshot.orders) && snapshot.orders.length > 0) ||
+        (Array.isArray(snapshot.ordersPatch) && snapshot.ordersPatch.length > 0)
+      ) {
+        explicitOperationalClearRef.current = false;
       }
 
       if (snapshot.storageEpoch && snapshot.storageEpoch !== lastAppliedStorageEpochRef.current) {
@@ -1830,10 +2032,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             const msg = JSON.parse(String(evt.data)) as {
               type?: string;
               event?: string;
+              reason?: string;
               timestamp?: number;
               stateVersion?: number;
               snapshot?: DeltaSnapshotPayload;
             };
+            if (msg.type === 'container:pre_expiry_save') {
+              containerExpiringSoonRef.current = true;
+              void runEmergencyFullSaveRef.current?.(msg.reason || 'container_pre_expiry', {
+                refreshTokens: true,
+                forceFirestore: true,
+              });
+              return;
+            }
             if (msg.type === 'ws:connected') {
               if (typeof msg.stateVersion === 'number' && msg.stateVersion > lastAppliedStateVersionRef.current) {
                 lastAppliedStateVersionRef.current = msg.stateVersion;
@@ -2536,9 +2747,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
         setConnectionStatus('online');
         showToast(`Terhubung Gmail (${proof.email}) · Selamat datang, ${json.member.displayName}`, 'success');
-        if (needsRestore) {
-          void runBootCloudRecoveryRef.current?.(json.member, needsRestore, nextMode);
-        }
+        cloudRestoreAttemptedKeyRef.current = null;
+        void runBootCloudRecoveryRef.current?.(json.member, needsRestore, nextMode, {
+          forceCheck: true,
+          serverSnapshot: json.snapshot,
+        });
         return { ok: true };
       } catch (err) {
         const msg =
@@ -2693,9 +2906,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
         setConnectionStatus('online');
         showToast(`Selamat datang, ${json.member.displayName}`, 'success');
-        if (needsRestore) {
-          void runBootCloudRecoveryRef.current?.(json.member, needsRestore, nextMode);
-        }
+        cloudRestoreAttemptedKeyRef.current = null;
+        void runBootCloudRecoveryRef.current?.(json.member, needsRestore, nextMode, {
+          forceCheck: true,
+          serverSnapshot: json.snapshot,
+        });
         return { ok: true };
       } catch {
         const err = 'Gagal menghubungi server autentikasi workshop.';
@@ -2707,6 +2922,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const logout = useCallback(() => {
+    const hasUnsavedOrDurable =
+      firestoreDirtyRef.current ||
+      stateRef.current.orders.length > 0 ||
+      hasDurableMembersOrData(stateRef.current);
+    if (hasUnsavedOrDurable) {
+      void runEmergencyFullSaveRef.current?.('logout_save', { keepalive: true, forceFirestore: false });
+    }
     const token = authTokenRef.current;
     if (token) {
       void fetch(buildApiUrl('/api/auth/logout'), {
@@ -4936,20 +5158,32 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [buildApiUrl]);
 
   const syncNowToFirestore = useCallback(
-    async (forceFull = false): Promise<ActionResult> => {
+    async (forceFull = false, options?: { bypassCooldown?: boolean }): Promise<ActionResult> => {
       if (cloudSyncInFlightRef.current) {
         pendingCloudResyncRef.current = true;
         return { ok: false, error: 'Sinkronisasi Single Source of Truth (SSOT) sedang berjalan.' };
       }
 
-      // ANTI-EMPTY-OVERWRITE GUARD: Never overwrite populated backups (orders OR custom user emails) with an empty cold-boot state
-      if (
-        stateRef.current.orders.length === 0 &&
-        !hasDurableMembersOrData(stateRef.current) &&
-        !explicitOperationalClearRef.current
-      ) {
-        const vault = await loadStateFromIndexedDbVault();
-        if (vault && (vault.ordersCount > 0 || hasDurableMembersOrData(vault.snapshot))) {
+      const [vault, staged] = await Promise.all([
+        loadStateFromIndexedDbVault(),
+        loadDriveStagingRecord(),
+      ]);
+      const clientMemoryHasDurable =
+        stateRef.current.orders.length > 0 || hasDurableMembersOrData(stateRef.current);
+
+      // ANTI-EMPTY-OVERWRITE GUARD: Never overwrite populated backups (orders OR custom user data) with an empty cold-boot state
+      if (!clientMemoryHasDurable && !explicitOperationalClearRef.current) {
+        const localPopulated = selectFreshestNonEmptyBackupCandidate([
+          {
+            source: 'INDEXEDDB_VAULT',
+            payload: vault as unknown as Record<string, unknown> | null,
+          },
+          {
+            source: 'INDEXEDDB_STAGING',
+            payload: staged?.payload as unknown as Record<string, unknown> | null,
+          },
+        ]);
+        if (localPopulated) {
           const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
           if (currentMember && runBootCloudRecoveryRef.current) {
             cloudRestoreAttemptedKeyRef.current = null;
@@ -4968,15 +5202,17 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         let shoesCount = stateRef.current.shoes.length;
         let nextRevision = Math.max(lastKnownCloudRevisionRef.current, lastAppliedStateVersionRef.current, 1);
 
-        // Tier 1: Save immediately to Browser IndexedDB Durable Vault (survives hourly server resets even offline)
-        await saveStateToIndexedDbVault({
-          state: stateRef.current,
-          stateVersion: lastAppliedStateVersionRef.current || 1,
-          storageEpoch: lastAppliedStorageEpochRef.current || 'local_epoch',
-          cloudRevision: nextRevision,
-          pinRecords,
-          allowEmptyOverwrite: explicitOperationalClearRef.current,
-        });
+        // Tier 1: Save immediately to Browser IndexedDB Durable Vault only when state has durable data (or explicit clear)
+        if (clientMemoryHasDurable || (pinRecords?.length ?? 0) > 0 || explicitOperationalClearRef.current) {
+          await saveStateToIndexedDbVault({
+            state: stateRef.current,
+            stateVersion: lastAppliedStateVersionRef.current || 1,
+            storageEpoch: lastAppliedStorageEpochRef.current || 'local_epoch',
+            cloudRevision: nextRevision,
+            pinRecords,
+            allowEmptyOverwrite: explicitOperationalClearRef.current,
+          });
+        }
 
         // Tier 2: Sync to Backend SQLite WAL + Local SSOT Mirror + Cloudflare Edge + Supabase
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -4989,7 +5225,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           body: JSON.stringify({ reason: forceFull ? 'manual_sync' : 'auto_1min_live_backup' }),
         });
 
-        let payloadForDrive: SsotBackupPayloadShape | null = null;
+        let serverPayload: SsotBackupPayloadShape | null = null;
         if (ssotRes.ok) {
           const ssotJson = (await ssotRes.json()) as {
             ok?: boolean;
@@ -5000,10 +5236,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               stateVersion: number;
               lastSyncedAt: number | null;
             };
-            payload?: SsotBackupPayloadShape;
+            payload?: SsotBackupPayloadShape | null;
           };
           if (ssotJson.payload) {
-            payloadForDrive = ssotJson.payload;
+            serverPayload = ssotJson.payload;
           }
           if (ssotJson.status) {
             ordersCount = Math.max(ordersCount, ssotJson.status.ordersCount);
@@ -5016,17 +5252,73 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
 
-        if (!payloadForDrive) {
-          payloadForDrive = {
-            backupFormat: 'RESHOES_FULL_DB_V2',
-            version: 1,
-            exportedAt: Date.now(),
-            workshopName: stateRef.current.settings.shopName || 'ReShoes Banjarbaru',
-            stateVersion: lastAppliedStateVersionRef.current || 1,
-            cloudRevision: nextRevision,
-            snapshot: { ...(stateRef.current as unknown as Record<string, unknown>) },
-            pinRecords: pinRecords ?? [],
-          };
+        const clientMemoryPayload: SsotBackupPayloadShape = {
+          backupFormat: 'RESHOES_FULL_DB_V2',
+          version: 2,
+          exportedAt: Date.now(),
+          workshopName: stateRef.current.settings.shopName || 'ReShoes Banjarbaru',
+          stateVersion: lastAppliedStateVersionRef.current || 1,
+          cloudRevision: nextRevision,
+          snapshot: { ...(stateRef.current as unknown as Record<string, unknown>) },
+          pinRecords: pinRecords ?? [],
+        };
+
+        // Pick the strictly newest non-empty database across Client Memory, IndexedDB Vault, Staging, and Server SSOT
+        const freshestNonEmpty = selectFreshestNonEmptyBackupCandidate([
+          {
+            source: 'CLIENT_MEMORY',
+            payload: clientMemoryPayload as unknown as Record<string, unknown>,
+            savedAtFallback: Date.now(),
+          },
+          {
+            source: 'INDEXEDDB_VAULT',
+            payload: vault as unknown as Record<string, unknown> | null,
+          },
+          {
+            source: 'INDEXEDDB_STAGING',
+            payload: staged?.payload as unknown as Record<string, unknown> | null,
+          },
+          {
+            source: 'SERVER_SSOT',
+            payload: serverPayload as unknown as Record<string, unknown> | null,
+          },
+        ]);
+
+        // If every single source is completely empty and no explicit clear occurred, NEVER execute an empty auto-backup
+        if (!freshestNonEmpty && !explicitOperationalClearRef.current) {
+          if (firestoreMutationEpochRef.current === syncStartEpoch) {
+            firestoreDirtyRef.current = false;
+          }
+          setFirestoreSyncStatus((prev) => ({
+            ...prev,
+            status: 'synced',
+            error: null,
+            quotaUrl: isFirestoreQuotaPaused() ? FIRESTORE_QUOTA_UPGRADE_URL : null,
+          }));
+          return { ok: true };
+        }
+
+        const payloadForDrive: SsotBackupPayloadShape = freshestNonEmpty
+          ? {
+              ...(freshestNonEmpty.payload as SsotBackupPayloadShape),
+              exportedAt: Date.now(),
+              pinRecords:
+                pinRecords && pinRecords.length > 0
+                  ? pinRecords
+                  : ((freshestNonEmpty.payload as SsotBackupPayloadShape).pinRecords ?? []),
+            }
+          : clientMemoryPayload;
+
+        const stateForBackup = (
+          freshestNonEmpty?.payload &&
+          typeof (freshestNonEmpty.payload as SsotBackupPayloadShape).snapshot === 'object'
+            ? (freshestNonEmpty.payload as SsotBackupPayloadShape).snapshot
+            : stateRef.current
+        ) as PersistedState;
+
+        if (freshestNonEmpty) {
+          ordersCount = Math.max(ordersCount, freshestNonEmpty.freshness.ordersCount);
+          shoesCount = Math.max(shoesCount, freshestNonEmpty.freshness.shoesCount);
         }
 
         // Tier 3: Zero-Popup Multi-Device Cloud Sharded Backup (throttled & quota-safe)
@@ -5034,16 +5326,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const currentFirebaseUser = firebaseAuth.currentUser;
         const shouldPushFirestoreNow =
           Boolean(currentFirebaseUser?.emailVerified) &&
-          (stateRef.current.orders.length > 0 ||
-            hasDurableMembersOrData(stateRef.current) ||
+          (typeof navigator === 'undefined' || navigator.onLine) &&
+          (hasDurableSnapshotData(
+            stateForBackup as unknown as Record<string, unknown>,
+            pinRecords?.length ?? 0
+          ) ||
             explicitOperationalClearRef.current) &&
           (forceFull ||
-            (!firestoreQuotaLimited && Date.now() - lastFirestoreCloudPushAtRef.current >= 30_000));
+            Boolean(options?.bypassCooldown && !firestoreQuotaLimited) ||
+            (!firestoreQuotaLimited && Date.now() - lastFirestoreCloudPushAtRef.current >= 8_000));
         if (shouldPushFirestoreNow && currentFirebaseUser) {
           try {
             const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
             const cloudRes = await syncWorkshopStateToFirestore({
-              state: stateRef.current,
+              state: stateForBackup,
               actorName:
                 currentMember?.displayName ||
                 currentFirebaseUser.displayName ||
@@ -5051,6 +5347,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 'Workshop User',
               pinRecords,
               forceFull,
+              allowEmpty: explicitOperationalClearRef.current,
             });
             if (cloudRes.synced) {
               lastFirestoreCloudPushAtRef.current = Date.now();
@@ -5069,15 +5366,40 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
 
-        // Tier 4: Google Drive Live Database (reshoes-ssot-live-database.json) live auto-backup
-        if (hasActiveGoogleWorkspaceToken() || forceFull) {
-          try {
-            await syncLiveDatabaseToGoogleDrive(payloadForDrive, {
-              interactive: Boolean(forceFull),
-            });
-          } catch (driveErr) {
-            if (forceFull && !firebaseAuth.currentUser?.emailVerified) {
-              throw driveErr;
+        // Tier 4: Google Drive Live Database (reshoes-ssot-live-database.json) live auto-backup (zero-popup)
+        if (
+          hasActiveGoogleWorkspaceToken() &&
+          (autoPushDriveEnabledRef.current || forceFull) &&
+          (Boolean(freshestNonEmpty) || explicitOperationalClearRef.current)
+        ) {
+          if (drivePushInFlightRef.current) {
+            await drivePushInFlightRef.current.catch(() => undefined);
+          } else {
+            try {
+              const prePushStaging = await loadDriveStagingRecord();
+              const driveResult = await syncLiveDatabaseToGoogleDrive(payloadForDrive, {
+                interactive: false,
+                allowEmptyOverwrite: explicitOperationalClearRef.current,
+              });
+              driveAutoPushBackoffMsRef.current = 10_000;
+              driveAutoPushNextRetryAtRef.current = 0;
+              const updatedStaging = await markDriveStagingPushed({
+                expectedStagedRevision: prePushStaging?.stagedRevision ?? 0,
+                fileId: driveResult.fileId,
+                name: driveResult.name,
+                webViewLink: driveResult.webViewLink,
+                syncedAt: driveResult.syncedAt,
+                markSynced: true,
+              });
+              if (updatedStaging) {
+                applyStagingRecordToSummary(updatedStaging);
+              }
+            } catch (driveErr) {
+              const driveMsg = driveErr instanceof Error ? driveErr.message : 'Gagal mengirim ke Google Drive.';
+              if (driveMsg !== 'EMPTY_DATABASE_BACKUP_BLOCKED' && driveMsg !== 'DRIVE_HAS_NEWER_DATABASE' && driveMsg !== 'STALE_DATABASE_BACKUP_BLOCKED') {
+                const errored = await markDriveStagingError(driveMsg);
+                if (errored) applyStagingRecordToSummary(errored);
+              }
             }
           }
         }
@@ -5124,13 +5446,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           pendingCloudResyncRef.current = false;
           setTimeout(() => {
             if (firestoreDirtyRef.current && !autoRestoreRunningRef.current) {
-              void syncNowToFirestore(false);
+              void syncNowToFirestore(false, { bypassCooldown: true });
             }
           }, 750);
         }
       }
     },
-    [buildApiUrl, fetchOwnerPinRecordsIfChanged]
+    [applyStagingRecordToSummary, buildApiUrl, fetchOwnerPinRecordsIfChanged]
   );
 
   useEffect(() => {
@@ -5223,14 +5545,16 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     try {
       let payload: SsotBackupPayloadShape | null = null;
 
-      // 1. Check Google Drive Live Database
-      try {
-        const driveRes = await fetchLiveDatabaseFromGoogleDrive({ interactive: true });
-        if (driveRes.summary.found && driveRes.payload && typeof driveRes.payload === 'object') {
-          payload = driveRes.payload as SsotBackupPayloadShape;
+      // 1. Check Google Drive Live Database (zero-popup when Drive is connected)
+      if (hasActiveGoogleWorkspaceToken()) {
+        try {
+          const driveRes = await fetchLiveDatabaseFromGoogleDrive({ interactive: false });
+          if (driveRes.summary.found && driveRes.payload && typeof driveRes.payload === 'object') {
+            payload = driveRes.payload as SsotBackupPayloadShape;
+          }
+        } catch {
+          // Fallback to Cloud Sharded Store / IndexedDB Vault / Server SSOT Mirror
         }
-      } catch {
-        // Fallback to Cloud Sharded Store / IndexedDB Vault / Server SSOT Mirror
       }
 
       // 2. Check Zero-Popup Cloud Sharded Store (includes custom user emails & invites even at 0 orders)
@@ -5282,6 +5606,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: notFoundMsg };
       }
 
+      suppressNextDriveStagingRef.current = true;
       const res = await restoreDatabaseBackup(payload as Parameters<ReShoesContextValue['restoreDatabaseBackup']>[0]);
       if (!res.ok) {
         setFirestoreSyncStatus((prev) => ({ ...prev, status: 'error', error: res.error || 'Gagal memulihkan backup SSOT.' }));
@@ -5316,37 +5641,436 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [buildApiUrl, restoreDatabaseBackup, showToast]);
 
+  const pushIndexedDbStagingToDrive = useCallback(
+    async (options?: { syncAfterPush?: boolean; interactive?: boolean; quiet?: boolean }): Promise<ActionResult> => {
+      if (drivePushInFlightRef.current) {
+        return drivePushInFlightRef.current;
+      }
+      const interactive = options?.interactive ?? false;
+      const syncAfterPush = Boolean(options?.syncAfterPush);
+      const quiet = Boolean(options?.quiet);
+
+      const task = (async (): Promise<ActionResult> => {
+        setDriveStagingStatus((prev) => ({
+          ...prev,
+          syncState: 'PUSHING_TO_DRIVE',
+          lastError: null,
+        }));
+        try {
+          const pinRecords = await fetchOwnerPinRecordsIfChanged();
+          let staged = await loadDriveStagingRecord();
+          const vault = await loadStateFromIndexedDbVault();
+          const memoryCandidate: SsotBackupPayloadShape = {
+            backupFormat: 'RESHOES_FULL_DB_V2',
+            version: 2,
+            exportedAt: Date.now(),
+            workshopName: stateRef.current.settings.shopName || 'ReShoes Banjarbaru',
+            stateVersion: lastAppliedStateVersionRef.current || 1,
+            cloudRevision: Math.max(lastKnownCloudRevisionRef.current, lastAppliedStateVersionRef.current, 1),
+            snapshot: stateRef.current as unknown as Record<string, unknown>,
+            pinRecords: pinRecords ?? [],
+          };
+          const freshestCandidate = selectFreshestNonEmptyBackupCandidate([
+            { source: 'INDEXEDDB_STAGING', payload: staged?.payload as unknown as Record<string, unknown> | null },
+            { source: 'INDEXEDDB_VAULT', payload: vault as unknown as Record<string, unknown> | null },
+            { source: 'CLIENT_MEMORY', payload: memoryCandidate as unknown as Record<string, unknown>, savedAtFallback: Date.now() },
+          ]);
+
+          if (freshestCandidate && (!staged?.payload || freshestCandidate.source !== 'INDEXEDDB_STAGING')) {
+            const bestSnap = ((freshestCandidate.payload as SsotBackupPayloadShape).snapshot ??
+              stateRef.current) as PersistedState;
+            const refreshedStage = await stageLocalSnapshotForDrive({
+              state: bestSnap,
+              stateVersion:
+                Number((freshestCandidate.payload as SsotBackupPayloadShape).stateVersion || lastAppliedStateVersionRef.current || 1) || 1,
+              storageEpoch: String(vault?.storageEpoch || lastAppliedStorageEpochRef.current || 'local_epoch'),
+              cloudRevision:
+                Number((freshestCandidate.payload as SsotBackupPayloadShape).cloudRevision || lastKnownCloudRevisionRef.current || 1) || 1,
+              pinRecords: pinRecords ?? (freshestCandidate.payload as SsotBackupPayloadShape).pinRecords ?? [],
+              allowEmptyOverwrite: explicitOperationalClearRef.current,
+              reason: staged?.payload ? 'fresher_snapshot_sync' : 'manual_drive_stage',
+            });
+            if (refreshedStage) {
+              staged = refreshedStage;
+            }
+          }
+
+          if ((!staged?.payload || (!freshestCandidate && !explicitOperationalClearRef.current))) {
+            const emptyMsg = 'Belum ada data terbaru di IndexedDB sementara yang siap dicadangkan (database masih kosong).';
+            await refreshDriveStagingStatus();
+            if (!quiet) showToast(emptyMsg, 'warning');
+            return { ok: false, error: emptyMsg };
+          }
+
+          if (!interactive && !hasActiveGoogleWorkspaceToken()) {
+            flushBackendPersistenceNowRef.current?.('zero_popup_web_backup', false);
+            await syncNowToFirestore(false, { bypassCooldown: true });
+            await refreshDriveStagingStatus();
+            if (!quiet) {
+              showToast(
+                `Backup web (${staged.ordersCount} order) tersimpan ke IndexedDB, Server & Firestore tanpa Sign Account.`,
+                'success'
+              );
+            }
+            return { ok: true };
+          }
+
+          const payloadToPush: SsotBackupPayloadShape = {
+            ...(freshestCandidate ? (freshestCandidate.payload as SsotBackupPayloadShape) : staged.payload),
+            snapshot: (freshestCandidate
+              ? ((freshestCandidate.payload as SsotBackupPayloadShape).snapshot ?? staged.payload.snapshot)
+              : staged.payload.snapshot) as unknown as Record<string, unknown>,
+            exportedAt: Date.now(),
+            pinRecords: pinRecords ?? staged.payload.pinRecords ?? [],
+          };
+
+          const driveResult = await syncLiveDatabaseToGoogleDrive(payloadToPush, {
+            interactive,
+            allowEmptyOverwrite: explicitOperationalClearRef.current,
+          });
+          driveAutoPushBackoffMsRef.current = 10_000;
+          driveAutoPushNextRetryAtRef.current = 0;
+
+          const pushedRecord = await markDriveStagingPushed({
+            expectedStagedRevision: staged.stagedRevision,
+            fileId: driveResult.fileId,
+            name: driveResult.name,
+            webViewLink: driveResult.webViewLink,
+            syncedAt: driveResult.syncedAt,
+            markSynced: syncAfterPush,
+          });
+          if (pushedRecord) {
+            applyStagingRecordToSummary(pushedRecord);
+          }
+
+          if (syncAfterPush) {
+            flushBackendPersistenceNowRef.current?.('drive_staging_push_sync', false);
+            if (firebaseAuth.currentUser?.emailVerified) {
+              await syncNowToFirestore(false, { bypassCooldown: true });
+            }
+            const syncedRec = await markDriveStagingSynced({
+              expectedStagedRevision: pushedRecord?.stagedRevision ?? staged.stagedRevision,
+              fileId: driveResult.fileId,
+              name: driveResult.name,
+              webViewLink: driveResult.webViewLink,
+            });
+            if (syncedRec) {
+              applyStagingRecordToSummary(syncedRec);
+            }
+            if (!quiet) {
+              showToast(
+                `Data sementara IndexedDB (${staged.ordersCount} order) berhasil di-push ke Google Drive & disinkronkan.`,
+                'success'
+              );
+            }
+          } else if (!quiet) {
+            showToast(
+              `Data sementara IndexedDB (${staged.ordersCount} order) berhasil di-push ke Google Drive.`,
+              'success'
+            );
+          }
+          return { ok: true };
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Gagal mengirim penyimpanan sementara IndexedDB ke Google Drive.';
+          driveAutoPushNextRetryAtRef.current = Date.now() + driveAutoPushBackoffMsRef.current;
+          driveAutoPushBackoffMsRef.current = Math.min(120_000, driveAutoPushBackoffMsRef.current * 2);
+          const errored = await markDriveStagingError(msg);
+          if (errored) applyStagingRecordToSummary(errored);
+          else await refreshDriveStagingStatus();
+          if (!quiet) showToast(msg, 'error');
+          return { ok: false, error: msg };
+        } finally {
+          drivePushInFlightRef.current = null;
+        }
+      })();
+
+      drivePushInFlightRef.current = task;
+      return task;
+    },
+    [
+      applyStagingRecordToSummary,
+      fetchOwnerPinRecordsIfChanged,
+      refreshDriveStagingStatus,
+      showToast,
+      syncNowToFirestore,
+    ]
+  );
+
+  const autoFlushPendingDriveStaging = useCallback(
+    async (_reason: string): Promise<void> => {
+      if (!autoPushDriveEnabledRef.current) return;
+      if (!hasActiveGoogleWorkspaceToken()) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (autoRestoreRunningRef.current) return;
+      if (Date.now() < driveAutoPushNextRetryAtRef.current) return;
+      if (drivePushInFlightRef.current) {
+        await drivePushInFlightRef.current.catch(() => undefined);
+        return;
+      }
+
+      const staged = await loadDriveStagingRecord();
+      if (!staged || staged.syncState !== 'PENDING_DRIVE_PUSH' || !staged.payload) {
+        return;
+      }
+      await pushIndexedDbStagingToDrive({ syncAfterPush: true, interactive: false, quiet: true });
+    },
+    [pushIndexedDbStagingToDrive]
+  );
+
+  useEffect(() => {
+    autoFlushPendingDriveStagingRef.current = autoFlushPendingDriveStaging;
+  }, [autoFlushPendingDriveStaging]);
+
+  const setAutoPushDriveEnabled = useCallback(
+    (enabled: boolean) => {
+      autoPushDriveEnabledRef.current = enabled;
+      setAutoPushDriveEnabledState(enabled);
+      if (typeof window !== 'undefined' && window.localStorage) {
+        try {
+          window.localStorage.setItem(AUTO_PUSH_DRIVE_STORAGE_KEY, enabled ? 'true' : 'false');
+        } catch {
+          // Ignore storage error
+        }
+      }
+      setDriveStagingStatus((prev) => ({ ...prev, autoPushEnabled: enabled }));
+      if (enabled) {
+        driveAutoPushNextRetryAtRef.current = 0;
+        driveAutoPushBackoffMsRef.current = 10_000;
+        if (hasActiveGoogleWorkspaceToken()) {
+          void autoFlushPendingDriveStaging('auto_push_enabled');
+        }
+      }
+      showToast(
+        enabled
+          ? 'Push otomatis IndexedDB ke Google Drive diaktifkan.'
+          : 'Push otomatis ke Google Drive dinonaktifkan (mode manual).',
+        'info'
+      );
+    },
+    [autoFlushPendingDriveStaging, showToast]
+  );
+
+  const syncIndexedDbWithDrive = useCallback(
+    async (options?: { interactive?: boolean }): Promise<ActionResult> => {
+      const interactive = options?.interactive ?? false;
+      setDriveStagingStatus((prev) => ({
+        ...prev,
+        syncState: 'PUSHING_TO_DRIVE',
+        lastError: null,
+      }));
+      try {
+        if (!interactive && !hasActiveGoogleWorkspaceToken()) {
+          flushBackendPersistenceNowRef.current?.('zero_popup_web_sync', false);
+          const fsRes = await syncNowToFirestore(false, { bypassCooldown: true });
+          await refreshDriveStagingStatus();
+          if (!fsRes.ok && fsRes.error) {
+            showToast(fsRes.error, 'error');
+            return fsRes;
+          }
+          showToast(
+            'Sinkronisasi backup web berhasil melalui IndexedDB, Server & Firestore tanpa Sign Account.',
+            'success'
+          );
+          return { ok: true };
+        }
+
+        const [staged, vault] = await Promise.all([
+          loadDriveStagingRecord(),
+          loadStateFromIndexedDbVault(),
+        ]);
+        const localPayload = staged?.payload ?? vault ?? null;
+        const hasPendingLocalPush =
+          staged?.syncState === 'PENDING_DRIVE_PUSH' || (staged?.pendingChangesCount ?? 0) > 0;
+
+        const driveRes = await fetchLiveDatabaseFromGoogleDrive({ interactive });
+        const drivePayloadObj =
+          driveRes.payload && typeof driveRes.payload === 'object'
+            ? (driveRes.payload as Record<string, unknown>)
+            : null;
+        const driveModifiedMs = driveRes.summary.modifiedTime
+          ? Date.parse(driveRes.summary.modifiedTime) || 0
+          : 0;
+
+        const { direction } = resolveDriveSyncDirection({
+          localPayload,
+          drivePayload: drivePayloadObj,
+          hasPendingLocalPush,
+          driveModifiedTimeMs: driveModifiedMs,
+        });
+
+        if (direction === 'NO_DATA') {
+          await refreshDriveStagingStatus();
+          const noDataMsg = 'Belum ada data di IndexedDB lokal maupun Google Drive untuk disinkronkan.';
+          showToast(noDataMsg, 'info');
+          return { ok: true };
+        }
+
+        if (direction === 'PUSH_LOCAL_TO_DRIVE') {
+          return await pushIndexedDbStagingToDrive({ syncAfterPush: true, interactive });
+        }
+
+        if (direction === 'PULL_DRIVE_TO_LOCAL' && drivePayloadObj) {
+          suppressNextDriveStagingRef.current = true;
+          suppressNextFirestorePushAfterCloudPullRef.current = true;
+          autoRestoreRunningRef.current = true;
+          try {
+            const restored = await restoreDatabaseBackup(drivePayloadObj);
+            if (!restored.ok) {
+              const errMsg = restored.error || 'Gagal menyinkronkan data dari Google Drive ke aplikasi.';
+              await markDriveStagingError(errMsg);
+              await refreshDriveStagingStatus();
+              return { ok: false, error: errMsg };
+            }
+            const snapObj = ((drivePayloadObj.snapshot && typeof drivePayloadObj.snapshot === 'object'
+              ? drivePayloadObj.snapshot
+              : drivePayloadObj) ?? stateRef.current) as PersistedState;
+            const syncedStaging = await stageLocalSnapshotForDrive({
+              state: snapObj,
+              stateVersion:
+                Number(driveRes.summary.stateVersion || lastAppliedStateVersionRef.current || 1) || 1,
+              storageEpoch: String(driveRes.summary.storageEpoch || lastAppliedStorageEpochRef.current || 'drive_sync'),
+              cloudRevision: Number(driveRes.summary.cloudRevision || lastKnownCloudRevisionRef.current || 1) || 1,
+              pinRecords: Array.isArray(drivePayloadObj.pinRecords)
+                ? (drivePayloadObj.pinRecords as PinRecordEntry[])
+                : undefined,
+              reason: 'drive_pull_sync',
+              markAsAlreadySynced: true,
+            });
+            const finalRec = await markDriveStagingSynced({
+              expectedStagedRevision: syncedStaging?.stagedRevision,
+              fileId: driveRes.summary.fileId,
+              name: driveRes.summary.fileName,
+              webViewLink: driveRes.summary.webViewLink,
+            });
+            if (finalRec) {
+              applyStagingRecordToSummary(finalRec);
+            } else {
+              await refreshDriveStagingStatus();
+            }
+            showToast(
+              `Data dari Google Drive (${driveRes.summary.ordersCount} order) berhasil disinkronkan ke IndexedDB & workshop.`,
+              'success'
+            );
+            return { ok: true };
+          } finally {
+            autoRestoreRunningRef.current = false;
+          }
+        }
+
+        // ALREADY_IN_SYNC
+        const syncedRec = await markDriveStagingSynced({
+          expectedStagedRevision: staged?.stagedRevision,
+          fileId: driveRes.summary.fileId,
+          name: driveRes.summary.fileName,
+          webViewLink: driveRes.summary.webViewLink,
+        });
+        if (syncedRec) {
+          applyStagingRecordToSummary(syncedRec);
+        } else {
+          await refreshDriveStagingStatus();
+        }
+        showToast('Penyimpanan sementara IndexedDB dan Google Drive sudah sinkron.', 'success');
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan IndexedDB lokal dengan Google Drive.';
+        const errored = await markDriveStagingError(msg);
+        if (errored) applyStagingRecordToSummary(errored);
+        else await refreshDriveStagingStatus();
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [
+      applyStagingRecordToSummary,
+      pushIndexedDbStagingToDrive,
+      refreshDriveStagingStatus,
+      restoreDatabaseBackup,
+      showToast,
+      syncNowToFirestore,
+    ]
+  );
+
+  const connectGoogleDriveForSync = useCallback(async (): Promise<ActionResult> => {
+    try {
+      const info = await signInWithGoogleWorkspace();
+      await refreshDriveStagingStatus();
+      const syncResult = await syncIndexedDbWithDrive({ interactive: false });
+      if (!syncResult.ok) {
+        return syncResult;
+      }
+      showToast(
+        `Google Drive terhubung (${info.email || 'akun Google'}). Push otomatis & pemulihan Drive aktif.`,
+        'success'
+      );
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghubungkan akun Google Drive.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+  }, [refreshDriveStagingStatus, showToast, syncIndexedDbWithDrive]);
+
   // Verify Single Source of Truth (SSOT) live storage status at startup
   useEffect(() => {
     void refreshFirestoreSummary();
   }, [refreshFirestoreSummary]);
 
   const runBootCloudRecovery = useCallback(
-    async (member: WorkshopMember, needsRestore: boolean, _mode: CloudRestoreMode): Promise<void> => {
-      if (!needsRestore) return;
+    async (
+      member: WorkshopMember,
+      needsRestore: boolean,
+      _mode: CloudRestoreMode,
+      options?: {
+        forceCheck?: boolean;
+        serverSnapshot?: Partial<PersistedState> & {
+          serverTimestamp?: number;
+          stateVersion?: number;
+          cloudRevision?: number;
+          explicitOperationalClearAt?: number;
+        };
+      }
+    ): Promise<void> => {
+      const forceCheck = Boolean(options?.forceCheck);
+      if (!needsRestore && !forceCheck) return;
       if (bootRecoveryPromiseRef.current) {
         return bootRecoveryPromiseRef.current;
       }
       const fbUid = firebaseAuth.currentUser?.uid ?? 'no_fb';
       const attemptKey = `${member.id}:${fbUid}:ssot_boot`;
-      if (cloudRestoreAttemptedKeyRef.current === attemptKey) {
+      if (!forceCheck && cloudRestoreAttemptedKeyRef.current === attemptKey) {
         return;
       }
       const task = (async () => {
         autoRestoreRunningRef.current = true;
         setCloudRestoringBoot(true);
         try {
+          const currentServerFreshness = computeSnapshotFreshness(
+            (options?.serverSnapshot ?? stateRef.current) as unknown as Record<string, unknown>,
+            {
+              stateVersion:
+                Number(options?.serverSnapshot?.stateVersion ?? lastAppliedStateVersionRef.current ?? 0) || 0,
+              cloudRevision:
+                Number(options?.serverSnapshot?.cloudRevision ?? lastKnownCloudRevisionRef.current ?? 0) || 0,
+              savedAt:
+                Number(options?.serverSnapshot?.serverTimestamp ?? lastSnapshotReceivedAtRef.current ?? 0) || 0,
+              explicitOperationalClearAt:
+                Number(options?.serverSnapshot?.explicitOperationalClearAt ?? 0) || 0,
+            }
+          );
+
           const candidates: Array<{
-            ordersCount: number;
-            customEmailsCount: number;
-            cloudRevision: number;
+            source: string;
+            freshness: SnapshotFreshnessMetrics;
             payload: SsotBackupPayloadShape;
           }> = [];
           let anyTierHadDummySimulation = false;
 
           const pushScrubbedCandidate = (
+            source: string,
             rawPayload: SsotBackupPayloadShape | null | undefined,
-            fallbackRevision: number
+            fallbackRevision: number,
+            fallbackSavedAt = 0
           ) => {
             if (!rawPayload || !rawPayload.snapshot || typeof rawPayload.snapshot !== 'object') return;
             const { scrubbed, hadDummyRecords } = scrubDummySimulationFromSnapshot(
@@ -5360,15 +6084,18 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               : 0;
             const scrubbedPartial = scrubbed as Partial<PersistedState>;
             const hasDurableStaff = hasDurableMembersOrData(scrubbedPartial);
-            const customEmailsCount = countCustomizedMemberEmails(scrubbedPartial.members);
             if (cleanOrders > 0 || hasDurableStaff) {
-              candidates.push({
-                ordersCount: cleanOrders,
-                customEmailsCount,
+              const freshness = computeSnapshotFreshness(scrubbed, {
+                stateVersion: Number(rawPayload.stateVersion ?? fallbackRevision ?? 0) || 0,
                 cloudRevision: Math.max(
-                  Number(rawPayload.cloudRevision || rawPayload.stateVersion || fallbackRevision || 1),
+                  Number(rawPayload.cloudRevision ?? rawPayload.stateVersion ?? fallbackRevision ?? 1),
                   1
                 ),
+                savedAt: Number(rawPayload.exportedAt ?? fallbackSavedAt ?? 0) || 0,
+              });
+              candidates.push({
+                source,
+                freshness,
                 payload: {
                   ...rawPayload,
                   snapshot: scrubbed,
@@ -5383,17 +6110,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             !explicitOperationalClearRef.current
           ) {
             pushScrubbedCandidate(
+              'MEMORY',
               {
                 backupFormat: 'RESHOES_FULL_DB_V2',
                 version: 1,
-                exportedAt: Date.now(),
+                exportedAt: lastSnapshotReceivedAtRef.current || Date.now(),
                 workshopName: stateRef.current.settings.shopName || 'ReShoes Banjarbaru',
                 stateVersion: lastAppliedStateVersionRef.current || 1,
                 cloudRevision: Math.max(lastKnownCloudRevisionRef.current, 1),
                 snapshot: { ...(stateRef.current as unknown as Record<string, unknown>) },
                 pinRecords: cachedPinRecordsRef.current?.records ?? [],
               },
-              Math.max(lastKnownCloudRevisionRef.current, lastAppliedStateVersionRef.current, 1)
+              Math.max(lastKnownCloudRevisionRef.current, lastAppliedStateVersionRef.current, 1),
+              lastSnapshotReceivedAtRef.current || 0
             );
           }
 
@@ -5401,26 +6130,48 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const vault = await loadStateFromIndexedDbVault();
           if (vault && (vault.ordersCount > 0 || hasDurableMembersOrData(vault.snapshot))) {
             pushScrubbedCandidate(
+              'INDEXEDDB_VAULT',
               vault as unknown as SsotBackupPayloadShape,
-              Math.max(vault.cloudRevision, vault.stateVersion, 1)
+              Math.max(vault.cloudRevision, vault.stateVersion, 1),
+              vault.savedAt || 0
             );
           }
 
           // Tier 3: Zero-Popup Multi-Device Cloud Sharded Store
-          // Only read full Firestore snapshot when local Tier 1/2 have no data AND quota is not paused
-          if (
-            candidates.length === 0 &&
-            firebaseAuth.currentUser?.emailVerified &&
-            !isFirestoreQuotaPaused()
-          ) {
+          // Always perform a lightweight 1-read metadata probe when Firebase Gmail is verified,
+          // and only pull full shards if Firestore appears newer/more complete than local tiers or server is empty.
+          if (firebaseAuth.currentUser?.emailVerified && !isFirestoreQuotaPaused()) {
             try {
               const meta = await fetchWorkshopCloudMeta();
               if (meta.exists) {
-                const cloudPayload = await loadBackupPayloadFromFirestore();
-                pushScrubbedCandidate(
-                  cloudPayload as unknown as SsotBackupPayloadShape,
-                  Math.max(meta.cloudRevision, 1)
+                const bestLocalSoFar = [...candidates].sort((a, b) =>
+                  compareSnapshotFreshness(a.freshness, b.freshness)
+                )[0];
+                const metaOrders = Number(meta.ordersCount ?? 0);
+                const metaRev = Number(meta.cloudRevision ?? 0);
+                const metaUpdatedAt = Number(meta.updatedAtMillis ?? 0);
+                const localOrders = bestLocalSoFar?.freshness.ordersCount ?? 0;
+                const localRev = bestLocalSoFar?.freshness.cloudRevision ?? 0;
+                const localUpdatedAt = Math.max(
+                  bestLocalSoFar?.freshness.latestMutationAt ?? 0,
+                  bestLocalSoFar?.freshness.savedAt ?? 0
                 );
+                const shouldLoadFullFirestore =
+                  !bestLocalSoFar ||
+                  (localOrders === 0 && metaOrders > 0) ||
+                  metaOrders > localOrders ||
+                  metaRev > localRev ||
+                  metaUpdatedAt > localUpdatedAt + 2_000 ||
+                  (currentServerFreshness.ordersCount === 0 && metaOrders > 0);
+                if (shouldLoadFullFirestore) {
+                  const cloudPayload = await loadBackupPayloadFromFirestore();
+                  pushScrubbedCandidate(
+                    'FIRESTORE_CLOUD',
+                    cloudPayload as unknown as SsotBackupPayloadShape,
+                    Math.max(meta.cloudRevision, 1),
+                    metaUpdatedAt
+                  );
+                }
               }
             } catch (bootFsErr) {
               if (isFirestoreQuotaError(bootFsErr)) {
@@ -5439,8 +6190,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               const driveRes = await fetchLiveDatabaseFromGoogleDrive({ interactive: false });
               if (driveRes.summary.found && driveRes.payload && typeof driveRes.payload === 'object') {
                 pushScrubbedCandidate(
+                  'GOOGLE_DRIVE',
                   driveRes.payload as SsotBackupPayloadShape,
-                  Math.max(driveRes.summary.cloudRevision, driveRes.summary.stateVersion, 1)
+                  Math.max(driveRes.summary.cloudRevision, driveRes.summary.stateVersion, 1),
+                  driveRes.summary.modifiedTime ? Date.parse(driveRes.summary.modifiedTime) || 0 : 0
                 );
               }
             } catch {
@@ -5448,7 +6201,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }
           }
 
-          // Tier 5: Remote Edge / Server SSOT Mirror
+          // Tier 5: Remote Edge / Supabase / Server SSOT Mirror
           try {
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
             if (authTokenRef.current) {
@@ -5462,8 +6215,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               const remoteJson = (await remoteRes.json()) as { payload?: SsotBackupPayloadShape };
               if (remoteJson.payload) {
                 pushScrubbedCandidate(
+                  'REMOTE_SSOT',
                   remoteJson.payload,
-                  Number(remoteJson.payload.cloudRevision || remoteJson.payload.stateVersion || 1)
+                  Number(remoteJson.payload.cloudRevision || remoteJson.payload.stateVersion || 1),
+                  Number(remoteJson.payload.exportedAt ?? 0) || 0
                 );
               }
             }
@@ -5471,12 +6226,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             // Non-fatal
           }
 
-          // Sort candidates: prefer highest ordersCount, then highest custom user emails count, then cloudRevision
-          candidates.sort((a, b) => {
-            if (b.ordersCount !== a.ordersCount) return b.ordersCount - a.ordersCount;
-            if (b.customEmailsCount !== a.customEmailsCount) return b.customEmailsCount - a.customEmailsCount;
-            return b.cloudRevision - a.cloudRevision;
-          });
+          candidates.sort((a, b) => compareSnapshotFreshness(a.freshness, b.freshness));
 
           const best = candidates[0];
           // Merge custom user emails from ALL recovery tiers into `best` so no user's email is ever lost
@@ -5500,10 +6250,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               };
             }
           }
-          if (
-            best &&
-            (best.ordersCount > 0 || hasDurableMembersOrData(best.payload.snapshot as Partial<PersistedState>))
-          ) {
+
+          const shouldRestoreBest =
+            Boolean(best) &&
+            (best!.freshness.ordersCount > 0 ||
+              hasDurableMembersOrData(best!.payload.snapshot as Partial<PersistedState>)) &&
+            isCandidateSnapshotFresher(currentServerFreshness, best!.freshness);
+
+          if (best && shouldRestoreBest) {
+            suppressNextDriveStagingRef.current = best.source === 'GOOGLE_DRIVE';
             suppressNextFirestorePushAfterCloudPullRef.current = !anyTierHadDummySimulation;
             const restored = await restoreDatabaseBackup(
               best.payload as Parameters<ReShoesContextValue['restoreDatabaseBackup']>[0]
@@ -5514,8 +6269,6 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               setCloudPreview(null);
             }
           } else if (anyTierHadDummySimulation) {
-            // All stored orders in cloud/vault were dummy simulation records and have been scrubbed!
-            // Overwrite cloud & local vault with the clean 0-order state so dummy data never returns.
             cloudRestoreAttemptedKeyRef.current = attemptKey;
             updateCloudRestoreState(false, 'NONE');
             setCloudPreview(null);
@@ -5523,8 +6276,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setTimeout(() => {
               void syncNowToFirestore(false);
             }, 200);
-          } else if (firebaseAuth.currentUser?.emailVerified) {
-            // Only mark attempted if Gmail auth was already verified and genuinely had 0 orders
+          } else if (currentServerFreshness.ordersCount > 0 || firebaseAuth.currentUser?.emailVerified) {
             cloudRestoreAttemptedKeyRef.current = attemptKey;
             updateCloudRestoreState(false, 'NONE');
           }
@@ -5613,7 +6365,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             ownerMemberId?: string | null;
             needsCloudRestore?: boolean;
             cloudRestoreMode?: CloudRestoreMode;
-            snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+            snapshot?: Partial<PersistedState> & {
+              serverTimestamp?: number;
+              stateVersion?: number;
+              cloudRevision?: number;
+              explicitOperationalClearAt?: number;
+            };
           };
           if (!res.ok || !json.token || !json.member) {
             return false;
@@ -5640,9 +6397,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
           setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
           setConnectionStatus('online');
-          if (needsRestore) {
-            await runBootCloudRecovery(json.member, needsRestore, nextMode);
-          }
+          cloudRestoreAttemptedKeyRef.current = null;
+          await runBootCloudRecovery(json.member, needsRestore, nextMode, {
+            forceCheck: true,
+            serverSnapshot: json.snapshot,
+          });
           return true;
         } catch {
           return false;
@@ -5901,6 +6660,159 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [buildApiUrl]
   );
 
+  useEffect(() => {
+    flushBackendPersistenceNowRef.current = flushBackendPersistenceNow;
+  }, [flushBackendPersistenceNow]);
+
+  const runEmergencyFullSave = useCallback(
+    async (
+      reason: string,
+      options?: { keepalive?: boolean; refreshTokens?: boolean; forceFirestore?: boolean }
+    ): Promise<boolean> => {
+      const hasLocalDurable =
+        stateRef.current.orders.length > 0 ||
+        hasDurableMembersOrData(stateRef.current) ||
+        explicitOperationalClearRef.current;
+
+      if (options?.keepalive) {
+        if (hasLocalDurable) {
+          void saveStateToIndexedDbVault({
+            state: stateRef.current,
+            stateVersion: lastAppliedStateVersionRef.current,
+            storageEpoch: lastAppliedStorageEpochRef.current,
+            cloudRevision: lastKnownCloudRevisionRef.current,
+            allowEmptyOverwrite: explicitOperationalClearRef.current,
+          });
+        }
+        const token = authTokenRef.current;
+        if (token && (typeof navigator === 'undefined' || navigator.onLine)) {
+          lastFlushedServerVersionRef.current = lastAppliedStateVersionRef.current;
+          void fetch(buildApiUrl('/api/persistence/emergency-save'), {
+            method: 'POST',
+            keepalive: true,
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ reason }),
+          }).catch(() => undefined);
+        }
+        if (
+          firestoreDirtyRef.current &&
+          stateRef.current.activeMemberId &&
+          !autoRestoreRunningRef.current &&
+          (!needsCloudRestoreRef.current || cloudRestoreModeRef.current === 'PARTIAL_TECH') &&
+          (stateRef.current.settings.autoSyncFirestore ?? true) !== false &&
+          (typeof navigator === 'undefined' || navigator.onLine)
+        ) {
+          void syncNowToFirestoreRef.current?.(Boolean(options?.forceFirestore), { bypassCooldown: true });
+        }
+        return true;
+      }
+
+      if (emergencySaveInFlightRef.current) {
+        return emergencySaveInFlightRef.current;
+      }
+      if (Date.now() - lastEmergencyClientSaveAtRef.current < 4_000 && !options?.refreshTokens) {
+        return true;
+      }
+
+      const task = (async () => {
+        try {
+          if (hasLocalDurable) {
+            await saveStateToIndexedDbVault({
+              state: stateRef.current,
+              stateVersion: lastAppliedStateVersionRef.current || 1,
+              storageEpoch: lastAppliedStorageEpochRef.current || 'local_epoch',
+              cloudRevision: Math.max(
+                lastKnownCloudRevisionRef.current,
+                lastAppliedStateVersionRef.current,
+                1
+              ),
+              allowEmptyOverwrite: explicitOperationalClearRef.current,
+            });
+          }
+
+          const token = authTokenRef.current;
+          if (token && (typeof navigator === 'undefined' || navigator.onLine)) {
+            try {
+              await fetch(buildApiUrl('/api/persistence/emergency-save'), {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ reason }),
+              });
+              lastFlushedServerVersionRef.current = lastAppliedStateVersionRef.current;
+            } catch {
+              // Non-blocking if backend container is already rotating
+            }
+          }
+
+          if (
+            hasLocalDurable &&
+            stateRef.current.activeMemberId &&
+            !autoRestoreRunningRef.current &&
+            (!needsCloudRestoreRef.current || cloudRestoreModeRef.current === 'PARTIAL_TECH') &&
+            (stateRef.current.settings.autoSyncFirestore ?? true) !== false &&
+            (typeof navigator === 'undefined' || navigator.onLine)
+          ) {
+            await syncNowToFirestoreRef.current?.(Boolean(options?.forceFirestore), { bypassCooldown: true });
+          }
+
+          if (
+            options?.refreshTokens &&
+            authTokenRef.current &&
+            Date.now() - lastTokenRefreshAtRef.current > 60_000
+          ) {
+            lastTokenRefreshAtRef.current = Date.now();
+            try {
+              if (firebaseAuth.currentUser) {
+                await firebaseAuth.currentUser.getIdToken(true);
+              }
+            } catch {
+              // Ignore Firebase refresh failure
+            }
+            try {
+              const refreshRes = await fetch(buildApiUrl('/api/auth/refresh-session'), {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${authTokenRef.current}`,
+                },
+              });
+              if (refreshRes.ok) {
+                const refreshed = (await refreshRes.json()) as { token?: string };
+                if (refreshed.token) {
+                  authTokenRef.current = refreshed.token;
+                  setAuthToken(refreshed.token);
+                }
+              }
+            } catch {
+              // Non-fatal session refresh error
+            }
+          }
+
+          lastEmergencyClientSaveAtRef.current = Date.now();
+          return true;
+        } catch {
+          return false;
+        } finally {
+          emergencySaveInFlightRef.current = null;
+        }
+      })();
+
+      emergencySaveInFlightRef.current = task;
+      return task;
+    },
+    [buildApiUrl]
+  );
+
+  useEffect(() => {
+    runEmergencyFullSaveRef.current = runEmergencyFullSave;
+  }, [runEmergencyFullSave]);
+
   // Debounced incremental auto-sync to Single Source of Truth (IndexedDB Durable Vault + Multi-Device Cloud Store + Google Drive Live + Server SQLite WAL + Cloudflare Edge)
   useEffect(() => {
     if (initialFirestoreSyncMountRef.current) {
@@ -5909,14 +6821,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     const timers: Array<ReturnType<typeof setTimeout>> = [];
-    let idleCallbackId: number | null = null;
 
-    // Tier 1: Save immediately (300ms debounce) to Browser IndexedDB Durable Vault on every state mutation (including OPEX/Biaya when orders=0)
+    // Tier 1: Save immediately (300ms debounce) to Browser IndexedDB Durable Vault + Drive Staging Outbox on every local mutation
     if (
       stateRef.current.orders.length > 0 ||
       hasDurableMembersOrData(stateRef.current) ||
       explicitOperationalClearRef.current
     ) {
+      const skipStagingMark = suppressNextDriveStagingRef.current || autoRestoreRunningRef.current;
+      suppressNextDriveStagingRef.current = false;
       timers.push(
         setTimeout(() => {
           void saveStateToIndexedDbVault({
@@ -5926,6 +6839,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             cloudRevision: lastKnownCloudRevisionRef.current,
             allowEmptyOverwrite: explicitOperationalClearRef.current,
           });
+          if (!skipStagingMark) {
+            void stageLocalSnapshotForDrive({
+              state: stateRef.current,
+              stateVersion: lastAppliedStateVersionRef.current,
+              storageEpoch: lastAppliedStorageEpochRef.current,
+              cloudRevision: lastKnownCloudRevisionRef.current,
+              allowEmptyOverwrite: explicitOperationalClearRef.current,
+              reason: 'local_mutation',
+            }).then((stagedRec) => {
+              if (stagedRec) {
+                applyStagingRecordToSummary(stagedRec);
+              }
+            });
+          }
         }, 300)
       );
     }
@@ -5949,19 +6876,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (autoSyncEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
       timers.push(
         setTimeout(() => {
-          const runSync = () => {
-            void syncNowToFirestore(false);
-          };
-          if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-            idleCallbackId = (
-              window as unknown as {
-                requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
-              }
-            ).requestIdleCallback(runSync, { timeout: 3000 });
-          } else {
-            runSync();
-          }
-        }, 2500)
+          void syncNowToFirestore(false);
+        }, 1200)
+      );
+    }
+    if (
+      autoPushDriveEnabledRef.current &&
+      hasActiveGoogleWorkspaceToken() &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
+      timers.push(
+        setTimeout(() => {
+          void autoFlushPendingDriveStagingRef.current?.('local_mutation_auto_push');
+        }, 1600)
       );
     }
     // Idle backend WAL + SSOT mirror flush after 20s of inactivity post-mutation
@@ -5974,12 +6901,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
     return () => {
       timers.forEach((t) => clearTimeout(t));
-      if (idleCallbackId !== null && typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
-        (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idleCallbackId);
-      }
     };
   }, [
     activeMember,
+    applyStagingRecordToSummary,
     cloudRestoreMode,
     connectedGmail.connected,
     flushBackendPersistenceNow,
@@ -5989,7 +6914,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     syncNowToFirestore,
   ]);
 
-  // Periodic Live Database Backup (only syncs to cloud when dirty; avoids idle Firestore read/write quota burn)
+  // Periodic Live Database Backup + Automatic Drive Staging Push (only syncs when dirty)
   useEffect(() => {
     const timer = setInterval(() => {
       if (
@@ -6007,9 +6932,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!stateRef.current.activeMemberId || autoRestoreRunningRef.current) return;
       if (needsCloudRestoreRef.current && cloudRestoreModeRef.current !== 'PARTIAL_TECH') return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      if ((stateRef.current.settings.autoSyncFirestore ?? true) === false) return;
 
       if (
+        (stateRef.current.settings.autoSyncFirestore ?? true) !== false &&
         firestoreDirtyRef.current &&
         !cloudSyncInFlightRef.current &&
         Date.now() >= nextCloudRetryAtRef.current
@@ -6017,43 +6942,101 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         void syncNowToFirestore(false);
       }
 
+      if (autoPushDriveEnabledRef.current && hasActiveGoogleWorkspaceToken()) {
+        void autoFlushPendingDriveStagingRef.current?.('periodic_auto_push');
+      }
+
       if (authTokenRef.current && lastAppliedStateVersionRef.current > lastFlushedServerVersionRef.current) {
         flushBackendPersistenceNow('auto_1min_live_backup', false);
       }
-    }, 60_000);
+    }, 30_000);
     return () => clearInterval(timer);
   }, [flushBackendPersistenceNow, syncNowToFirestore]);
 
-  // Flush pending IndexedDB, Cloud Store & backend persistence immediately when tab hides, unloads, or wakes back up
+  // Proactive pre-expiry watchdog: monitor session token, Firebase ID token, and server container lifetime
   useEffect(() => {
-    const flushIfDirty = (reason: string, keepalive: boolean) => {
-      if (
-        stateRef.current.orders.length > 0 ||
-        hasDurableMembersOrData(stateRef.current) ||
-        explicitOperationalClearRef.current
-      ) {
-        void saveStateToIndexedDbVault({
-          state: stateRef.current,
-          stateVersion: lastAppliedStateVersionRef.current,
-          storageEpoch: lastAppliedStorageEpochRef.current,
-          cloudRevision: lastKnownCloudRevisionRef.current,
-          allowEmptyOverwrite: explicitOperationalClearRef.current,
-        });
-      }
-      if (authTokenRef.current && lastAppliedStateVersionRef.current > lastFlushedServerVersionRef.current) {
-        flushBackendPersistenceNow(reason, keepalive);
-      }
-      if (!firestoreDirtyRef.current) return;
-      if (!stateRef.current.activeMemberId || autoRestoreRunningRef.current) return;
-      if (needsCloudRestoreRef.current && cloudRestoreModeRef.current !== 'PARTIAL_TECH') return;
-      if ((stateRef.current.settings.autoSyncFirestore ?? true) === false) return;
+    if (!authToken) {
+      containerExpiringSoonRef.current = false;
+      return;
+    }
+
+    let lastLifecycleCheckAt = 0;
+    const inspectTokensAndContainer = async () => {
+      const token = authTokenRef.current;
+      if (!token || autoRestoreRunningRef.current) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      void syncNowToFirestore(false);
+
+      const sessionRemainingMs = getJwtRemainingMs(token);
+      if (sessionRemainingMs !== null && sessionRemainingMs <= 12 * 3600_000) {
+        await runEmergencyFullSave('session_token_pre_expiry', {
+          refreshTokens: true,
+          forceFirestore: true,
+        });
+        return;
+      }
+
+      const firebaseRemainingMs = await getCurrentFirebaseTokenRemainingMs();
+      if (firebaseRemainingMs !== null && firebaseRemainingMs <= 10 * 60_000) {
+        await runEmergencyFullSave('firebase_token_pre_expiry', {
+          refreshTokens: true,
+          forceFirestore: true,
+        });
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastLifecycleCheckAt >= 120_000 || containerExpiringSoonRef.current) {
+        lastLifecycleCheckAt = now;
+        try {
+          const res = await fetch(buildApiUrl('/api/runtime/lifecycle'), {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const info = (await res.json()) as {
+              containerLifecycle?: { expiringSoon?: boolean };
+              sessionExpiringSoon?: boolean;
+            };
+            if (info.containerLifecycle?.expiringSoon || info.sessionExpiringSoon) {
+              containerExpiringSoonRef.current = true;
+              await runEmergencyFullSave(
+                info.containerLifecycle?.expiringSoon ? 'container_pre_expiry' : 'session_token_pre_expiry',
+                { refreshTokens: true, forceFirestore: true }
+              );
+            }
+          }
+        } catch {
+          // Non-fatal lifecycle poll
+        }
+      }
     };
-    const handlePageHide = () => flushIfDirty('pagehide_idle', true);
+
+    const initialProbe = setTimeout(() => {
+      void inspectTokensAndContainer();
+    }, 5_000);
+    const interval = setInterval(() => {
+      void inspectTokensAndContainer();
+    }, 30_000);
+
+    return () => {
+      clearTimeout(initialProbe);
+      clearInterval(interval);
+    };
+  }, [authToken, buildApiUrl, runEmergencyFullSave]);
+
+  // Flush pending IndexedDB, Cloud Store & backend persistence immediately when tab hides, unloads, freezes, or wakes back up
+  useEffect(() => {
+    const flushUrgent = (reason: string, keepalive: boolean) => {
+      void runEmergencyFullSave(reason, { keepalive, forceFirestore: !keepalive });
+      if (autoPushDriveEnabledRef.current && hasActiveGoogleWorkspaceToken()) {
+        void autoFlushPendingDriveStagingRef.current?.(reason);
+      }
+    };
+    const handlePageHide = () => flushUrgent('pagehide_idle', true);
+    const handleBeforeUnload = () => flushUrgent('beforeunload_emergency', true);
+    const handleFreeze = () => flushUrgent('page_freeze_emergency', true);
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        flushIfDirty('visibility_hidden', true);
+        flushUrgent('visibility_hidden', true);
       } else if (document.visibilityState === 'visible') {
         if (
           firestoreDirtyRef.current &&
@@ -6063,21 +7046,35 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           (stateRef.current.settings.autoSyncFirestore ?? true) !== false &&
           (typeof navigator === 'undefined' || navigator.onLine)
         ) {
-          void syncNowToFirestore(false);
+          void syncNowToFirestore(false, { bypassCooldown: true });
+        }
+        if (autoPushDriveEnabledRef.current && hasActiveGoogleWorkspaceToken()) {
+          void autoFlushPendingDriveStagingRef.current?.('visibility_visible');
         }
       }
     };
-    const handleOnlineFlush = () => flushIfDirty('online_resume', false);
+    const handleOnlineFlush = () => {
+      driveAutoPushNextRetryAtRef.current = 0;
+      if (firestoreDirtyRef.current || lastAppliedStateVersionRef.current > lastFlushedServerVersionRef.current) {
+        flushUrgent('online_resume', false);
+      } else if (autoPushDriveEnabledRef.current && hasActiveGoogleWorkspaceToken()) {
+        void autoFlushPendingDriveStagingRef.current?.('online_resume');
+      }
+    };
 
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    document.addEventListener('freeze', handleFreeze);
     window.addEventListener('online', handleOnlineFlush);
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      document.removeEventListener('freeze', handleFreeze);
       window.removeEventListener('online', handleOnlineFlush);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [flushBackendPersistenceNow, syncNowToFirestore]);
+  }, [runEmergencyFullSave, syncNowToFirestore]);
 
   const getSupabaseBackupStatus = useCallback<ReShoesContextValue['getSupabaseBackupStatus']>(async () => {
     const res = await apiRequest<SupabaseBackupStatusInfo>('/api/backup/supabase/status', { method: 'GET' });
@@ -6246,6 +7243,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       syncNowToFirestore,
       restoreFromFirestoreCloud,
       refreshFirestoreSummary,
+      driveStagingStatus,
+      setAutoPushDriveEnabled,
+      connectGoogleDriveForSync,
+      pushIndexedDbStagingToDrive,
+      syncIndexedDbWithDrive,
+      refreshDriveStagingStatus,
       setServerUrl,
       resetServerUrlToDefault,
       testServerConnection,
@@ -6424,6 +7427,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       syncNowToFirestore,
       restoreFromFirestoreCloud,
       refreshFirestoreSummary,
+      driveStagingStatus,
+      setAutoPushDriveEnabled,
+      connectGoogleDriveForSync,
+      pushIndexedDbStagingToDrive,
+      syncIndexedDbWithDrive,
+      refreshDriveStagingStatus,
       setServerUrl,
       resetServerUrlToDefault,
       testServerConnection,

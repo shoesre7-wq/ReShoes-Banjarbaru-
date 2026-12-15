@@ -1,6 +1,9 @@
 node_modules
 dist
 data
+backups
+audit-engine/data
+test-results
 release-assets
 android/.gradle
 android/build
@@ -10,3 +13,6 @@ android/app/src/main/res/mipmap-*
 .git
 .env
 *.apk
+*.db
+*.db-wal
+*.db-shm

@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ServerStateSnapshot } from './queueEngine.ts';
+import { hasCustomizedMemberDirectory } from '../src/data/masterData.ts';
 import {
-  countCustomizedMemberEmails,
-  hasCustomizedMemberDirectory,
-} from '../src/data/masterData.ts';
+  compareSnapshotFreshness,
+  computeSnapshotFreshness,
+  isCandidateSnapshotFresher,
+  type SnapshotFreshnessMetrics,
+} from '../src/utils/formatters.ts';
 
 export interface SsotLiveStorageStatus {
   providerLabel: string;
@@ -35,6 +38,7 @@ let lastAutoBackupAt: number | null = null;
 let lastRemotePushAt: number | null = null;
 let lastBackupReason: string | null = 'boot_init';
 let lastError: string | null = null;
+let lastRemotePushedFreshness: SnapshotFreshnessMetrics | null = null;
 
 function getConfiguredRemoteUrl(snapshot?: ServerStateSnapshot): {
   url: string | null;
@@ -97,9 +101,43 @@ export function writeLocalSsotMirror(snapshot: ServerStateSnapshot, reason: stri
 } {
   const now = Date.now();
   const isExplicitClear = reason === 'operational:cleared' || reason === 'demo:cleared';
-  if (snapshot.orders.length === 0 && !hasMirrorDurableStaffOrData(snapshot) && !isExplicitClear) {
-    const existing = readLocalSsotMirror();
-    if (existing.found && (existing.ordersCount > 0 || hasMirrorDurableStaffOrData(existing.snapshot))) {
+  const hasDurable = snapshot.orders.length > 0 || hasMirrorDurableStaffOrData(snapshot);
+  const existing = readLocalSsotMirror();
+
+  // Never create or overwrite local SSOT mirror with an empty database unless explicitly cleared by Owner
+  if (!hasDurable && !isExplicitClear) {
+    return {
+      sizeBytes: 0,
+      syncedAt: existing.syncedAt ?? now,
+    };
+  }
+
+  // Never overwrite a strictly newer / richer existing mirror with an older snapshot
+  if (
+    !isExplicitClear &&
+    existing.found &&
+    existing.snapshot &&
+    (existing.ordersCount > 0 || hasMirrorDurableStaffOrData(existing.snapshot))
+  ) {
+    const incomingFreshness = computeSnapshotFreshness(
+      snapshot as unknown as Record<string, unknown>,
+      {
+        stateVersion: snapshot.stateVersion ?? 1,
+        cloudRevision: snapshot.cloudRevision ?? snapshot.stateVersion ?? 1,
+        savedAt: now,
+        explicitOperationalClearAt: snapshot.explicitOperationalClearAt ?? 0,
+      }
+    );
+    const existingFreshness = computeSnapshotFreshness(
+      existing.snapshot as unknown as Record<string, unknown>,
+      {
+        stateVersion: existing.stateVersion,
+        cloudRevision: existing.cloudRevision,
+        savedAt: existing.syncedAt ?? 0,
+        explicitOperationalClearAt: existing.snapshot.explicitOperationalClearAt ?? 0,
+      }
+    );
+    if (isCandidateSnapshotFresher(incomingFreshness, existingFreshness)) {
       return {
         sizeBytes: 0,
         syncedAt: existing.syncedAt ?? now,
@@ -113,6 +151,7 @@ export function writeLocalSsotMirror(snapshot: ServerStateSnapshot, reason: stri
     stateVersion: snapshot.stateVersion ?? 1,
     storageEpoch: snapshot.storageEpoch ?? 'epoch_initial',
     cloudRevision: snapshot.cloudRevision ?? snapshot.stateVersion ?? 1,
+    explicitOperationalClearAt: snapshot.explicitOperationalClearAt ?? 0,
     ordersCount: snapshot.orders.length,
     shoesCount: snapshot.shoes.length,
     snapshot,
@@ -171,6 +210,7 @@ export function readLocalSsotMirror(): {
 
   const candidates = [FALLBACK_MIRROR_PATH, PRIMARY_MIRROR_PATH];
   let best = emptyResult;
+  let bestFreshness = computeSnapshotFreshness(null);
 
   for (const candidatePath of candidates) {
     try {
@@ -181,6 +221,7 @@ export function readLocalSsotMirror(): {
         stateVersion?: number;
         storageEpoch?: string;
         cloudRevision?: number;
+        explicitOperationalClearAt?: number;
         snapshot?: ServerStateSnapshot;
       };
       const snap = parsed.snapshot ?? null;
@@ -195,17 +236,15 @@ export function readLocalSsotMirror(): {
         shoesCount: snap.shoes.length,
         snapshot: snap,
       };
-      const entryCustomEmails = countCustomizedMemberEmails(snap.members);
-      const bestCustomEmails = countCustomizedMemberEmails(best.snapshot?.members);
-      if (
-        !best.found ||
-        entry.ordersCount > best.ordersCount ||
-        (entry.ordersCount === best.ordersCount && entryCustomEmails > bestCustomEmails) ||
-        (entry.ordersCount === best.ordersCount &&
-          entryCustomEmails === bestCustomEmails &&
-          entry.stateVersion > best.stateVersion)
-      ) {
+      const entryFreshness = computeSnapshotFreshness(snap as unknown as Record<string, unknown>, {
+        stateVersion: entry.stateVersion,
+        cloudRevision: entry.cloudRevision,
+        savedAt: entry.syncedAt ?? 0,
+        explicitOperationalClearAt: parsed.explicitOperationalClearAt ?? snap.explicitOperationalClearAt ?? 0,
+      });
+      if (!best.found || compareSnapshotFreshness(entryFreshness, bestFreshness) < 0) {
         best = entry;
+        bestFreshness = entryFreshness;
       }
     } catch {
       // Ignore unreadable candidate
@@ -227,6 +266,24 @@ export async function pushSsotToRemoteEndpoint(
     return { pushed: false, endpointType: remote.type, error: null };
   }
 
+  const now = Date.now();
+  const candidateFreshness = computeSnapshotFreshness(
+    snapshot as unknown as Record<string, unknown>,
+    {
+      stateVersion: snapshot.stateVersion ?? 1,
+      cloudRevision: snapshot.cloudRevision ?? snapshot.stateVersion ?? 1,
+      savedAt: now,
+      explicitOperationalClearAt: snapshot.explicitOperationalClearAt ?? 0,
+    }
+  );
+  if (
+    !isExplicitClear &&
+    lastRemotePushedFreshness &&
+    isCandidateSnapshotFresher(candidateFreshness, lastRemotePushedFreshness)
+  ) {
+    return { pushed: false, endpointType: remote.type, error: null };
+  }
+
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12_000);
@@ -244,7 +301,7 @@ export async function pushSsotToRemoteEndpoint(
       body: JSON.stringify({
         action: 'SSOT_LIVE_BACKUP',
         reason,
-        syncedAt: Date.now(),
+        syncedAt: now,
         stateVersion: snapshot.stateVersion ?? 1,
         storageEpoch: snapshot.storageEpoch ?? 'epoch_initial',
         cloudRevision: snapshot.cloudRevision ?? snapshot.stateVersion ?? 1,
@@ -263,6 +320,7 @@ export async function pushSsotToRemoteEndpoint(
     }
 
     lastRemotePushAt = Date.now();
+    lastRemotePushedFreshness = isExplicitClear ? null : candidateFreshness;
     lastError = null;
     return { pushed: true, endpointType: remote.type, error: null };
   } catch (err: unknown) {
@@ -273,7 +331,8 @@ export async function pushSsotToRemoteEndpoint(
 }
 
 export async function pullSsotFromRemoteEndpoint(
-  snapshot?: ServerStateSnapshot
+  snapshot?: ServerStateSnapshot,
+  timeoutMs = 12_000
 ): Promise<{ found: boolean; payload: unknown | null; error: string | null }> {
   const remote = getConfiguredRemoteUrl(snapshot);
   if (!remote.url) {
@@ -282,7 +341,7 @@ export async function pullSsotFromRemoteEndpoint(
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     const cfToken = (process.env.CLOUDFLARE_API_TOKEN ?? '').trim();
     const headers: Record<string, string> = {
       Accept: 'application/json',

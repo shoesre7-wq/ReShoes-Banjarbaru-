@@ -14,7 +14,15 @@ import {
   PaymentTransaction,
   Shoe,
 } from '../types/models';
-import { formatDateTime, formatRupiah } from '../utils/formatters';
+import {
+  computeSnapshotFreshness,
+  formatDateTime,
+  formatRupiah,
+  hasDurableSnapshotData,
+  isCandidateSnapshotFresher,
+  scrubDummySimulationFromSnapshot,
+  type SnapshotFreshnessMetrics,
+} from '../utils/formatters';
 
 const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/documents',
@@ -26,10 +34,33 @@ const auth = firebaseAuth;
 
 // Strictly kept in JS module memory — NEVER persisted to localStorage or sessionStorage.
 let memoryAccessToken: string | null = null;
+let lastUploadedDriveFreshness: SnapshotFreshnessMetrics | null = null;
+let hasVerifiedRemoteDriveFreshness = false;
+const tokenListeners = new Set<() => void>();
+
+function notifyWorkspaceTokenChanged(): void {
+  tokenListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // Ignore subscriber error
+    }
+  });
+}
+
+export function subscribeGoogleWorkspaceTokenChange(listener: () => void): () => void {
+  tokenListeners.add(listener);
+  return () => {
+    tokenListeners.delete(listener);
+  };
+}
 
 onAuthStateChanged(auth, (user) => {
   if (!user) {
     memoryAccessToken = null;
+    lastUploadedDriveFreshness = null;
+    hasVerifiedRemoteDriveFreshness = false;
+    notifyWorkspaceTokenChanged();
   }
 });
 
@@ -53,7 +84,10 @@ export function getGoogleWorkspaceSession(): GoogleWorkspaceSessionInfo {
 export async function signInWithGoogleWorkspace(): Promise<GoogleWorkspaceSessionInfo> {
   const provider = new GoogleAuthProvider();
   WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
-  provider.setCustomParameters({ prompt: 'consent' });
+  const currentEmail = auth.currentUser?.email?.trim();
+  if (currentEmail) {
+    provider.setCustomParameters({ login_hint: currentEmail });
+  }
 
   const result = await signInWithPopup(auth, provider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
@@ -62,25 +96,30 @@ export async function signInWithGoogleWorkspace(): Promise<GoogleWorkspaceSessio
     throw new Error('Token akses Google Workspace tidak diterima dari popup OAuth.');
   }
   memoryAccessToken = token;
+  notifyWorkspaceTokenChanged();
   return getGoogleWorkspaceSession();
 }
 
 export async function signOutGoogleWorkspace(): Promise<void> {
   memoryAccessToken = null;
+  notifyWorkspaceTokenChanged();
   await signOut(auth);
 }
 
-async function ensureAccessToken(): Promise<string> {
+async function ensureAccessToken(interactive = false): Promise<string> {
   if (memoryAccessToken) return memoryAccessToken;
+  if (!interactive) {
+    throw new Error('DRIVE_TOKEN_NOT_CONNECTED');
+  }
   await signInWithGoogleWorkspace();
   if (!memoryAccessToken) {
-    throw new Error('Silakan login Google Workspace terlebih dahulu.');
+    throw new Error('Silakan hubungkan Google Drive terlebih dahulu.');
   }
   return memoryAccessToken;
 }
 
-async function googleFetch<T>(url: string, init: RequestInit): Promise<T> {
-  const token = await ensureAccessToken();
+async function googleFetch<T>(url: string, init: RequestInit, interactive = false): Promise<T> {
+  const token = await ensureAccessToken(interactive);
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -363,9 +402,10 @@ export interface LiveDriveDatabaseSummary {
 
 export async function uploadBackupToGoogleDrive(
   backupPayload: unknown,
-  fileName: string
+  fileName: string,
+  options?: { interactive?: boolean }
 ): Promise<{ fileId: string; name: string; webViewLink: string }> {
-  const token = await ensureAccessToken();
+  const token = await ensureAccessToken(options?.interactive ?? false);
   const boundary = `reshoes_backup_${Date.now()}`;
   const metadata = JSON.stringify({
     name: fileName,
@@ -418,7 +458,7 @@ export async function uploadBackupToGoogleDrive(
  */
 export async function syncLiveDatabaseToGoogleDrive(
   backupPayload: unknown,
-  options?: { interactive?: boolean }
+  options?: { interactive?: boolean; allowEmptyOverwrite?: boolean; forceOverwrite?: boolean }
 ): Promise<{
   fileId: string;
   name: string;
@@ -426,12 +466,89 @@ export async function syncLiveDatabaseToGoogleDrive(
   syncedAt: number;
 }> {
   const interactive = options?.interactive ?? false;
+  const allowEmptyOverwrite = Boolean(options?.allowEmptyOverwrite);
+  const forceOverwrite = Boolean(options?.forceOverwrite);
+
+  const rawPayload =
+    backupPayload && typeof backupPayload === 'object'
+      ? (backupPayload as Record<string, unknown>)
+      : null;
+  if (!rawPayload) {
+    throw new Error('EMPTY_DATABASE_BACKUP_BLOCKED');
+  }
+  const rawSnapshot =
+    rawPayload.snapshot && typeof rawPayload.snapshot === 'object'
+      ? (rawPayload.snapshot as Record<string, unknown>)
+      : rawPayload;
+  const { scrubbed, hadDummyRecords } = scrubDummySimulationFromSnapshot(rawSnapshot);
+  const pinCount = Array.isArray(rawPayload.pinRecords) ? rawPayload.pinRecords.length : 0;
+  const hasDurable = hasDurableSnapshotData(scrubbed, pinCount);
+
+  if (!hasDurable && !allowEmptyOverwrite) {
+    throw new Error('EMPTY_DATABASE_BACKUP_BLOCKED');
+  }
+
+  const candidateFreshness = computeSnapshotFreshness(scrubbed, {
+    stateVersion: Number(rawPayload.stateVersion ?? scrubbed.stateVersion ?? 0) || 0,
+    cloudRevision: Number(rawPayload.cloudRevision ?? scrubbed.cloudRevision ?? 0) || 0,
+    savedAt: Number(rawPayload.exportedAt ?? rawPayload.savedAt ?? Date.now()) || Date.now(),
+    explicitOperationalClearAt:
+      Number(rawPayload.explicitOperationalClearAt ?? scrubbed.explicitOperationalClearAt ?? 0) || 0,
+  });
+
+  if (
+    !allowEmptyOverwrite &&
+    !forceOverwrite &&
+    lastUploadedDriveFreshness &&
+    isCandidateSnapshotFresher(candidateFreshness, lastUploadedDriveFreshness)
+  ) {
+    throw new Error('STALE_DATABASE_BACKUP_BLOCKED');
+  }
+
   let token = memoryAccessToken;
   if (!token) {
     if (!interactive) {
       throw new Error('DRIVE_TOKEN_NOT_CONNECTED');
     }
-    token = await ensureAccessToken();
+    token = await ensureAccessToken(true);
+  }
+
+  // On the first automatic Drive push of a session, verify we aren't overwriting a strictly newer Drive database
+  if (!allowEmptyOverwrite && !forceOverwrite && !interactive && !hasVerifiedRemoteDriveFreshness) {
+    try {
+      const existingRemote = await fetchLiveDatabaseFromGoogleDrive({ interactive: false });
+      hasVerifiedRemoteDriveFreshness = true;
+      if (existingRemote.summary.found && existingRemote.payload && typeof existingRemote.payload === 'object') {
+        const remoteObj = existingRemote.payload as Record<string, unknown>;
+        const remoteRawSnap =
+          remoteObj.snapshot && typeof remoteObj.snapshot === 'object'
+            ? (remoteObj.snapshot as Record<string, unknown>)
+            : remoteObj;
+        const { scrubbed: remoteScrubbed } = scrubDummySimulationFromSnapshot(remoteRawSnap);
+        const remotePinCount = Array.isArray(remoteObj.pinRecords) ? remoteObj.pinRecords.length : 0;
+        if (hasDurableSnapshotData(remoteScrubbed, remotePinCount)) {
+          const remoteModifiedMs = existingRemote.summary.modifiedTime
+            ? Date.parse(existingRemote.summary.modifiedTime) || 0
+            : 0;
+          const remoteFreshness = computeSnapshotFreshness(remoteScrubbed, {
+            stateVersion: Number(remoteObj.stateVersion ?? remoteScrubbed.stateVersion ?? 0) || 0,
+            cloudRevision: Number(remoteObj.cloudRevision ?? remoteScrubbed.cloudRevision ?? 0) || 0,
+            savedAt: Number(remoteObj.exportedAt ?? remoteObj.savedAt ?? remoteModifiedMs) || 0,
+            explicitOperationalClearAt:
+              Number(remoteObj.explicitOperationalClearAt ?? remoteScrubbed.explicitOperationalClearAt ?? 0) || 0,
+          });
+          lastUploadedDriveFreshness = remoteFreshness;
+          if (isCandidateSnapshotFresher(candidateFreshness, remoteFreshness)) {
+            throw new Error('DRIVE_HAS_NEWER_DATABASE');
+          }
+        }
+      }
+    } catch (verifyErr) {
+      if (verifyErr instanceof Error && verifyErr.message === 'DRIVE_HAS_NEWER_DATABASE') {
+        throw verifyErr;
+      }
+      // Best-effort check; proceed only if Drive lookup wasn't an explicit newer-DB conflict
+    }
   }
 
   // 1. Locate existing canonical live database file in Google Drive if not cached
@@ -459,13 +576,24 @@ export async function syncLiveDatabaseToGoogleDrive(
     }
   }
 
+  const sanitizedPayload = hadDummyRecords
+    ? rawPayload.snapshot && typeof rawPayload.snapshot === 'object'
+      ? {
+          ...rawPayload,
+          ordersCount: Array.isArray(scrubbed.orders) ? scrubbed.orders.length : 0,
+          shoesCount: Array.isArray(scrubbed.shoes) ? scrubbed.shoes.length : 0,
+          snapshot: scrubbed,
+        }
+      : scrubbed
+    : rawPayload;
+
   const boundary = `reshoes_ssot_live_${Date.now()}`;
   const metadata = JSON.stringify({
     name: LIVE_DRIVE_DB_FILENAME,
     mimeType: 'application/json',
     description: 'ReShoes Banjarbaru Single Source of Truth (SSOT) Live Database (Auto-Synced Every Minute)',
   });
-  const body = JSON.stringify(backupPayload);
+  const body = JSON.stringify(sanitizedPayload);
   const multipartBody = [
     `--${boundary}`,
     'Content-Type: application/json; charset=UTF-8',
@@ -495,7 +623,7 @@ export async function syncLiveDatabaseToGoogleDrive(
   if (res.status === 404 && isUpdate) {
     // File was deleted externally from Drive; recreate it
     cachedLiveDriveFileId = null;
-    return syncLiveDatabaseToGoogleDrive(backupPayload, options);
+    return syncLiveDatabaseToGoogleDrive(sanitizedPayload, options);
   }
 
   if (res.status === 401) {
@@ -515,6 +643,8 @@ export async function syncLiveDatabaseToGoogleDrive(
   }
 
   cachedLiveDriveFileId = parsed.id;
+  lastUploadedDriveFreshness = candidateFreshness;
+  hasVerifiedRemoteDriveFreshness = true;
   return {
     fileId: parsed.id,
     name: parsed.name || LIVE_DRIVE_DB_FILENAME,
@@ -523,21 +653,26 @@ export async function syncLiveDatabaseToGoogleDrive(
   };
 }
 
-export async function listDriveBackups(): Promise<DriveBackupFileEntry[]> {
+export async function listDriveBackups(options?: { interactive?: boolean }): Promise<DriveBackupFileEntry[]> {
   const q = encodeURIComponent(
     `(name = '${LIVE_DRIVE_DB_FILENAME}' or name contains 'reshoes-database-backup') and trashed = false`
   );
   const data = await googleFetch<{ files?: DriveBackupFileEntry[] }>(
     `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&pageSize=8&fields=files(id,name,modifiedTime,size)`,
-    { method: 'GET' }
+    { method: 'GET' },
+    options?.interactive ?? false
   );
   return data.files ?? [];
 }
 
-export async function downloadBackupFromGoogleDrive(fileId: string): Promise<unknown> {
+export async function downloadBackupFromGoogleDrive(
+  fileId: string,
+  options?: { interactive?: boolean }
+): Promise<unknown> {
   return googleFetch<unknown>(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
-    { method: 'GET' }
+    { method: 'GET' },
+    options?.interactive ?? false
   );
 }
 
@@ -567,7 +702,7 @@ export async function fetchLiveDatabaseFromGoogleDrive(options?: {
         payload: null,
       };
     }
-    token = await ensureAccessToken();
+    token = await ensureAccessToken(true);
   }
 
   const q = encodeURIComponent(
@@ -665,7 +800,7 @@ export async function uploadSopFileToGoogleDrive(
     throw new Error('Ukuran file melebihi batas 25 MB. Kompres file atau unggah manual ke Google Drive lalu tempel link-nya.');
   }
 
-  const token = await ensureAccessToken();
+  const token = await ensureAccessToken(true);
   const safeName = (customTitle?.trim() ? `${customTitle.trim()} - ${file.name}` : file.name).slice(0, 180);
   const mimeType = file.type || 'application/octet-stream';
 

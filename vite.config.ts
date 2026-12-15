@@ -4,6 +4,11 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    sourcemap: false,
+    target: 'es2022',
+    chunkSizeWarningLimit: 1500,
+  },
   optimizeDeps: {
     include: ['react', 'react-dom', 'lucide-react', 'qrcode.react', 'firebase/app', 'firebase/auth'],
   },

@@ -1,4 +1,6 @@
 import {
+  countCustomizedMemberEmails,
+  hasCustomizedMemberDirectory,
   DEFAULT_INVENTORY_ITEMS,
   INV_CUSTOM_KULIT_DOMBA,
   INV_CUSTOM_KULIT_SAPI,
@@ -840,3 +842,339 @@ export function scrubDummySimulationFromSnapshot<T extends Record<string, unknow
     hadDummyRecords,
   };
 }
+
+export interface SnapshotFreshnessMetrics {
+  ordersCount: number;
+  shoesCount: number;
+  assignmentsCount: number;
+  earningsCount: number;
+  durableFinanceCount: number;
+  customEmailsCount: number;
+  invitesCount: number;
+  latestMutationAt: number;
+  savedAt: number;
+  cloudRevision: number;
+  stateVersion: number;
+  explicitOperationalClearAt: number;
+}
+
+export function computeSnapshotFreshness(
+  snapshot: Record<string, unknown> | null | undefined,
+  fallback?: {
+    stateVersion?: number;
+    cloudRevision?: number;
+    savedAt?: number;
+    explicitOperationalClearAt?: number;
+  }
+): SnapshotFreshnessMetrics {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return {
+      ordersCount: 0,
+      shoesCount: 0,
+      assignmentsCount: 0,
+      earningsCount: 0,
+      durableFinanceCount: 0,
+      customEmailsCount: 0,
+      invitesCount: 0,
+      latestMutationAt: 0,
+      savedAt: Number(fallback?.savedAt ?? 0) || 0,
+      cloudRevision: Number(fallback?.cloudRevision ?? 0) || 0,
+      stateVersion: Number(fallback?.stateVersion ?? 0) || 0,
+      explicitOperationalClearAt: Number(fallback?.explicitOperationalClearAt ?? 0) || 0,
+    };
+  }
+
+  const arr = (key: string): unknown[] => (Array.isArray(snapshot[key]) ? (snapshot[key] as unknown[]) : []);
+  const orders = arr('orders');
+  const shoes = arr('shoes');
+  const assignments = arr('assignments');
+  const earnings = arr('earnings');
+  const invites = arr('invites');
+  const members = arr('members') as Array<{ email?: string; updatedAt?: number }>;
+
+  const durableFinanceCount =
+    arr('operatingExpenses').length +
+    arr('otherFinancialEntries').length +
+    arr('cashTransactions').length +
+    arr('payrolls').length +
+    arr('payrollPayments').length +
+    arr('paymentTransactions').length +
+    arr('customers').length +
+    arr('financialSnapshots').length +
+    arr('inventoryMovements').length +
+    arr('sopDocuments').length;
+
+  let latestMutationAt = 0;
+  const trackTs = (val: unknown) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > latestMutationAt && n < 4_102_444_800_000) {
+      latestMutationAt = n;
+    }
+  };
+
+  for (const key of [
+    'orders',
+    'shoes',
+    'assignments',
+    'earnings',
+    'operatingExpenses',
+    'otherFinancialEntries',
+    'cashTransactions',
+    'payrolls',
+    'payrollPayments',
+    'paymentTransactions',
+    'customers',
+    'workPhotos',
+    'orderPhotos',
+    'qcInspections',
+    'invites',
+    'sopDocuments',
+  ]) {
+    for (const item of arr(key)) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      trackTs(r.updatedAt);
+      trackTs(r.createdAt);
+      trackTs(r.approvedAtMillis);
+      trackTs(r.completedAtMillis);
+      trackTs(r.transactionDateMillis);
+    }
+  }
+
+  for (const m of members) {
+    if (m && typeof m === 'object') {
+      trackTs(m.updatedAt);
+    }
+  }
+  if (snapshot.settings && typeof snapshot.settings === 'object') {
+    trackTs((snapshot.settings as { updatedAt?: number }).updatedAt);
+  }
+
+  const savedAt = Number(fallback?.savedAt ?? snapshot.exportedAt ?? snapshot.serverTimestamp ?? 0) || 0;
+  const explicitClear =
+    Number(snapshot.explicitOperationalClearAt ?? fallback?.explicitOperationalClearAt ?? 0) || 0;
+
+  return {
+    ordersCount: orders.length,
+    shoesCount: shoes.length,
+    assignmentsCount: assignments.length,
+    earningsCount: earnings.length,
+    durableFinanceCount,
+    customEmailsCount: countCustomizedMemberEmails(members as Parameters<typeof countCustomizedMemberEmails>[0]),
+    invitesCount: invites.length,
+    latestMutationAt,
+    savedAt,
+    cloudRevision: Number(snapshot.cloudRevision ?? fallback?.cloudRevision ?? 0) || 0,
+    stateVersion: Number(snapshot.stateVersion ?? fallback?.stateVersion ?? 0) || 0,
+    explicitOperationalClearAt: explicitClear,
+  };
+}
+
+export function compareSnapshotFreshness(a: SnapshotFreshnessMetrics, b: SnapshotFreshnessMetrics): number {
+  if (b.ordersCount !== a.ordersCount) return b.ordersCount - a.ordersCount;
+  if (b.shoesCount !== a.shoesCount) return b.shoesCount - a.shoesCount;
+  if (b.earningsCount !== a.earningsCount) return b.earningsCount - a.earningsCount;
+  if (b.customEmailsCount !== a.customEmailsCount) return b.customEmailsCount - a.customEmailsCount;
+  if (b.durableFinanceCount !== a.durableFinanceCount) return b.durableFinanceCount - a.durableFinanceCount;
+  if (b.latestMutationAt !== a.latestMutationAt) return b.latestMutationAt - a.latestMutationAt;
+  if (b.cloudRevision !== a.cloudRevision) return b.cloudRevision - a.cloudRevision;
+  if (b.stateVersion !== a.stateVersion) return b.stateVersion - a.stateVersion;
+  return b.savedAt - a.savedAt;
+}
+
+export function isCandidateSnapshotFresher(
+  current: SnapshotFreshnessMetrics,
+  candidate: SnapshotFreshnessMetrics
+): boolean {
+  const candidateHasDurable =
+    candidate.ordersCount > 0 ||
+    candidate.durableFinanceCount > 0 ||
+    candidate.customEmailsCount > 0 ||
+    candidate.invitesCount > 0;
+  if (!candidateHasDurable) return false;
+
+  // Respect explicit Owner operational clear if candidate predates the clear action
+  if (
+    current.explicitOperationalClearAt > 0 &&
+    candidate.ordersCount > 0 &&
+    candidate.latestMutationAt <= current.explicitOperationalClearAt &&
+    candidate.savedAt <= current.explicitOperationalClearAt
+  ) {
+    return false;
+  }
+
+  // Empty/fresh server vs populated backup
+  if (current.ordersCount === 0 && candidate.ordersCount > 0) {
+    return true;
+  }
+  if (current.ordersCount > 0 && candidate.ordersCount === 0) {
+    return false;
+  }
+
+  // Zero-order comparison: custom emails, invites, OPEX, cash accounts/tx
+  if (current.ordersCount === 0 && candidate.ordersCount === 0) {
+    if (candidate.customEmailsCount > current.customEmailsCount) return true;
+    if (candidate.invitesCount > current.invitesCount) return true;
+    if (candidate.durableFinanceCount > current.durableFinanceCount) return true;
+    if (candidate.latestMutationAt > current.latestMutationAt + 1000) return true;
+    return false;
+  }
+
+  // Both have orders > 0
+  if (candidate.ordersCount > current.ordersCount) {
+    const serverExplicitlyNewer =
+      current.cloudRevision > candidate.cloudRevision &&
+      current.latestMutationAt > candidate.latestMutationAt + 5000;
+    return !serverExplicitlyNewer;
+  }
+  if (candidate.ordersCount === current.ordersCount) {
+    if (candidate.shoesCount > current.shoesCount) return true;
+    if (candidate.earningsCount > current.earningsCount) return true;
+    if (candidate.customEmailsCount > current.customEmailsCount) return true;
+    if (candidate.durableFinanceCount > current.durableFinanceCount && candidate.latestMutationAt >= current.latestMutationAt - 5000) {
+      return true;
+    }
+    if (candidate.latestMutationAt > current.latestMutationAt + 1000) return true;
+    if (candidate.cloudRevision > current.cloudRevision && candidate.latestMutationAt >= current.latestMutationAt) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const DEFAULT_WORKSHOP_CASH_ACCOUNT_IDS = new Set([
+  'cash_acc_drawer',
+  'cash_acc_bank',
+  'cash_acc_qris',
+]);
+
+export function hasDurableSnapshotData(
+  snapshot: Record<string, unknown> | null | undefined,
+  pinRecordsCount = 0
+): boolean {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return pinRecordsCount > 0;
+  }
+  if (pinRecordsCount > 0) return true;
+
+  const hasNonEmptyArray = (key: string): boolean =>
+    Array.isArray(snapshot[key]) && (snapshot[key] as unknown[]).length > 0;
+
+  if (
+    hasNonEmptyArray('orders') ||
+    hasNonEmptyArray('invites') ||
+    hasNonEmptyArray('customers') ||
+    hasNonEmptyArray('sopDocuments') ||
+    hasNonEmptyArray('operatingExpenses') ||
+    hasNonEmptyArray('otherFinancialEntries') ||
+    hasNonEmptyArray('cashTransactions') ||
+    hasNonEmptyArray('financialBudgets') ||
+    hasNonEmptyArray('budgetRevisions') ||
+    hasNonEmptyArray('financialSnapshots') ||
+    hasNonEmptyArray('inventoryMovements') ||
+    hasNonEmptyArray('pairInventoryUsage') ||
+    hasNonEmptyArray('materialConsumptionRecords') ||
+    hasNonEmptyArray('payrolls') ||
+    hasNonEmptyArray('payrollPayments') ||
+    hasNonEmptyArray('adjustments') ||
+    hasNonEmptyArray('paymentTransactions')
+  ) {
+    return true;
+  }
+
+  const cashAccounts = Array.isArray(snapshot.cashAccounts)
+    ? (snapshot.cashAccounts as Array<{ id?: string; openingBalanceRp?: number }>)
+    : [];
+  if (
+    cashAccounts.length > 3 ||
+    cashAccounts.some(
+      (acc) =>
+        Boolean(acc?.id && !DEFAULT_WORKSHOP_CASH_ACCOUNT_IDS.has(acc.id)) ||
+        Math.round(Number(acc?.openingBalanceRp ?? 0)) > 0
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    Array.isArray(snapshot.members) &&
+    hasCustomizedMemberDirectory(snapshot.members as Parameters<typeof hasCustomizedMemberDirectory>[0])
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export interface BackupCandidateInput<T = unknown> {
+  source: string;
+  payload: T | null | undefined;
+  savedAtFallback?: number;
+}
+
+export function selectFreshestNonEmptyBackupCandidate<T extends Record<string, unknown>>(
+  candidates: Array<BackupCandidateInput<T>>
+): {
+  source: string;
+  payload: T;
+  freshness: SnapshotFreshnessMetrics;
+} | null {
+  let best: {
+    source: string;
+    payload: T;
+    freshness: SnapshotFreshnessMetrics;
+  } | null = null;
+
+  for (const candidate of candidates) {
+    const raw = candidate.payload;
+    if (!raw || typeof raw !== 'object') continue;
+
+    const rawSnapshot =
+      raw.snapshot && typeof raw.snapshot === 'object'
+        ? (raw.snapshot as Record<string, unknown>)
+        : (raw as Record<string, unknown>);
+    const { scrubbed, hadDummyRecords } = scrubDummySimulationFromSnapshot(rawSnapshot);
+    const pinCount = Array.isArray(raw.pinRecords) ? raw.pinRecords.length : 0;
+    if (!hasDurableSnapshotData(scrubbed, pinCount)) {
+      continue;
+    }
+
+    const freshness = computeSnapshotFreshness(scrubbed, {
+      stateVersion: Number(raw.stateVersion ?? scrubbed.stateVersion ?? 0) || 0,
+      cloudRevision: Number(raw.cloudRevision ?? scrubbed.cloudRevision ?? 0) || 0,
+      savedAt:
+        Number(
+          raw.exportedAt ??
+            raw.savedAt ??
+            raw.syncedAt ??
+            candidate.savedAtFallback ??
+            scrubbed.serverTimestamp ??
+            0
+        ) || 0,
+      explicitOperationalClearAt:
+        Number(raw.explicitOperationalClearAt ?? scrubbed.explicitOperationalClearAt ?? 0) || 0,
+    });
+
+    const normalizedPayload: T = hadDummyRecords
+      ? raw.snapshot && typeof raw.snapshot === 'object'
+        ? ({
+            ...raw,
+            ordersCount: Array.isArray(scrubbed.orders) ? scrubbed.orders.length : 0,
+            shoesCount: Array.isArray(scrubbed.shoes) ? scrubbed.shoes.length : 0,
+            snapshot: scrubbed,
+          } as T)
+        : (scrubbed as T)
+      : raw;
+
+    if (!best || compareSnapshotFreshness(freshness, best.freshness) < 0) {
+      best = {
+        source: candidate.source,
+        payload: normalizedPayload,
+        freshness,
+      };
+    }
+  }
+
+  return best;
+}
+

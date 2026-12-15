@@ -18,6 +18,7 @@ import {
   where,
   writeBatch,
   getFirestore,
+  initializeFirestore,
   DocumentData,
   FieldValue,
   QueryDocumentSnapshot,
@@ -96,10 +97,28 @@ import type {
   MarketingAgentSettings,
   MarketingAgentLog,
 } from '../types/models';
+import { hasDurableSnapshotData } from '../utils/formatters';
 import { firebaseApp, firebaseAuth } from './gmailAuth';
 
 // CRITICAL: Connect to the named Firestore database provisioned in firebase-applet-config.json
-export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+function createResilientFirestoreDb() {
+  if (typeof window === 'undefined') {
+    return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+  }
+  try {
+    return initializeFirestore(
+      firebaseApp,
+      {
+        experimentalForceLongPolling: true,
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createResilientFirestoreDb();
 
 export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
 
@@ -143,6 +162,21 @@ export class FirestoreQuotaExceededError extends Error {
     this.operationType = operationType;
     this.path = path;
     this.quotaUrl = FIRESTORE_QUOTA_UPGRADE_URL;
+  }
+}
+
+export class FirestoreOfflineError extends Error {
+  public readonly operationType: OperationType;
+  public readonly path: string | null;
+
+  constructor(operationType: OperationType, path: string | null, rawMessage?: string) {
+    super(
+      rawMessage ||
+        'Koneksi ke Cloud Firestore sedang offline atau lambat. Penyimpanan lokal, IndexedDB, SQLite, dan Google Drive tetap aktif.'
+    );
+    this.name = 'FirestoreOfflineError';
+    this.operationType = operationType;
+    this.path = path;
   }
 }
 
@@ -253,6 +287,21 @@ export function isFirestoreQuotaError(error: unknown): boolean {
   );
 }
 
+export function isFirestoreOfflineError(error: unknown): boolean {
+  if (error instanceof FirestoreOfflineError) return true;
+  const code = String((error as { code?: unknown })?.code ?? '').toLowerCase();
+  if (code === 'unavailable' || code === 'failed-precondition') {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (code === 'unavailable' || /offline|network|backend|reach cloud firestore/i.test(msg)) {
+      return true;
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  return /the client is offline|client is offline|could not reach cloud firestore|backend didn't respond|network-request-failed|unavailable/i.test(
+    msg
+  );
+}
+
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
   if (isFirestoreQuotaError(error)) {
     markFirestoreQuotaExceeded(error);
@@ -260,6 +309,13 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
       operationType,
       path,
       'Kuota harian gratis Firestore tercapai (reset besok tengah malam waktu Pasifik). Penyimpanan lokal, SQLite, dan Google Drive tetap aktif.'
+    );
+  }
+  if (isFirestoreOfflineError(error)) {
+    throw new FirestoreOfflineError(
+      operationType,
+      path,
+      error instanceof Error ? error.message : String(error)
     );
   }
   const user = firebaseAuth.currentUser;
@@ -670,8 +726,8 @@ export async function testFirestoreConnection(): Promise<{ ok: boolean; offline:
         return { ok: false, offline: false, error: 'QUOTA_EXCEEDED' };
       }
       const msg = error instanceof Error ? error.message : String(error);
-      if (msg.includes('the client is offline')) {
-        console.error('Please check your Firebase configuration (Firestore offline).');
+      if (isFirestoreOfflineError(error)) {
+        console.warn('[Firestore] Client sedang offline atau backend belum merespons; penyimpanan lokal tetap aktif.');
         return { ok: false, offline: true, error: msg };
       }
       // Permission-denied when signed out is expected for protected test doc; network is reachable.
@@ -679,6 +735,10 @@ export async function testFirestoreConnection(): Promise<{ ok: boolean; offline:
     }
   })();
   return connectionTestRunPromise;
+}
+
+if (typeof window !== 'undefined') {
+  void testFirestoreConnection();
 }
 
 // =========================================================================
@@ -1469,8 +1529,8 @@ function restoreDigestCacheFromStorage(expectedSessionKey: string): boolean {
     if (!raw) return false;
     const parsed = JSON.parse(raw) as Partial<PersistedDigestCacheShape>;
     if (!parsed || parsed.sessionKey !== expectedSessionKey) return false;
-    // Expire persistent cache after 12 hours so cross-device updates reconcile cleanly
-    if (!parsed.savedAt || Date.now() - parsed.savedAt > 12 * 60 * 60 * 1000) return false;
+    // Expire persistent cache after 24 hours so cross-device updates reconcile cleanly
+    if (!parsed.savedAt || Date.now() - parsed.savedAt > 24 * 60 * 60 * 1000) return false;
     knownDocPaths.clear();
     knownArchivedPaths.clear();
     knownCloudMemberEmails.clear();
@@ -2233,6 +2293,7 @@ export interface SyncToFirestoreParams {
   actorName: string;
   pinRecords?: PinRecordEntry[];
   forceFull?: boolean;
+  allowEmpty?: boolean;
   workshopId?: string;
 }
 
@@ -2256,6 +2317,23 @@ export async function syncWorkshopStateToFirestore(
     return {
       synced: false,
       reason: 'AUTH_REQUIRED',
+      writtenCount: 0,
+      deletedCount: 0,
+      skippedOversizedPhotos: 0,
+      cloudRevision: cloudRevisionCounter,
+      ordersCount: params.state.orders.length,
+      shoesCount: params.state.shoes.length,
+    };
+  }
+
+  const hasDurableState = hasDurableSnapshotData(
+    params.state as unknown as Record<string, unknown>,
+    params.pinRecords?.length ?? 0
+  );
+  if (!hasDurableState && !params.allowEmpty) {
+    return {
+      synced: false,
+      reason: 'EMPTY_STATE_GUARD',
       writtenCount: 0,
       deletedCount: 0,
       skippedOversizedPhotos: 0,
@@ -2292,15 +2370,48 @@ export async function syncWorkshopStateToFirestore(
     restoreDigestCacheFromStorage(`${workshopId}:${user.uid}:${probableRoleHint}`);
   }
 
-  await ensureUserProfileDoc(
-    user.uid,
-    user.email,
-    user.displayName || params.actorName || user.email,
-    user.photoURL ?? null,
-    workshopId
-  );
+  try {
+    await ensureUserProfileDoc(
+      user.uid,
+      user.email,
+      user.displayName || params.actorName || user.email,
+      user.photoURL ?? null,
+      workshopId
+    );
+  } catch (err) {
+    if (isFirestoreOfflineError(err)) {
+      return {
+        synced: false,
+        reason: 'OFFLINE',
+        writtenCount: 0,
+        deletedCount: 0,
+        skippedOversizedPhotos: 0,
+        cloudRevision: cloudRevisionCounter,
+        ordersCount: params.state.orders.length,
+        shoesCount: params.state.shoes.length,
+      };
+    }
+    throw err;
+  }
 
-  const access = await resolveVerifiedRoleForCurrentUser(workshopId, Boolean(params.forceFull));
+  let access: Awaited<ReturnType<typeof resolveVerifiedRoleForCurrentUser>>;
+  try {
+    access = await resolveVerifiedRoleForCurrentUser(workshopId, Boolean(params.forceFull));
+  } catch (err) {
+    if (isFirestoreOfflineError(err)) {
+      return {
+        synced: false,
+        reason: 'OFFLINE',
+        writtenCount: 0,
+        deletedCount: 0,
+        skippedOversizedPhotos: 0,
+        cloudRevision: cloudRevisionCounter,
+        ordersCount: params.state.orders.length,
+        shoesCount: params.state.shoes.length,
+      };
+    }
+    throw err;
+  }
   if (!access.effectiveRole) {
     return {
       synced: false,
@@ -3170,9 +3281,11 @@ export async function syncWorkshopStateToFirestore(
     }
   }
 
-  // 6. On forceFull or delete by OWNER: prune stale operational docs (NEVER auto-delete members/emails!)
+  // 6. On forceFull or delete by OWNER: prune stale operational docs (NEVER auto-delete members/emails or wipe populated orders with empty state!)
   let deletedCount = 0;
-  if (role === 'OWNER' && params.forceFull) {
+  const cloudHasOrders = Array.from(knownDocPaths).some((p) => p.includes(`/workshops/${workshopId}/orders/`));
+  const safeToPrune = params.state.orders.length > 0 || !cloudHasOrders || Boolean(params.allowEmpty);
+  if (role === 'OWNER' && params.forceFull && safeToPrune) {
     const deletablePrefixes = [
       `workshops/${workshopId}/orders/`,
       `workshops/${workshopId}/shoes/`,

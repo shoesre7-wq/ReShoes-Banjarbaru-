@@ -7,10 +7,28 @@ import test from 'node:test';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { MAX_OPEN_QUEUE_PAIRS, ProductionQueueEngine, QueueEngineError } from '../server/queueEngine.ts';
-import { hasMirrorDurableStaffOrData } from '../server/ssotLiveStorage.ts';
+import {
+  hasMirrorDurableStaffOrData,
+  readLocalSsotMirror,
+  writeLocalSsotMirror,
+} from '../server/ssotLiveStorage.ts';
+import { pushSupabaseBackup } from '../server/supabaseBackup.ts';
 import { DEFAULT_TECHNICIAN_LEVEL_RATES_RP } from '../src/data/masterData.ts';
-import { hasDurableMembersOrData } from '../src/services/indexedDbVault.ts';
-import type { NewShoeInput, PosOrderBillingInput } from '../src/types/models.ts';
+import {
+  buildNextDriveStagingRecord,
+  buildPushedDriveStagingRecord,
+  type DurableVaultPayload,
+  hasDurableMembersOrData,
+  resolveDriveSyncDirection,
+} from '../src/services/indexedDbVault.ts';
+import {
+  compareSnapshotFreshness,
+  computeSnapshotFreshness,
+  hasDurableSnapshotData,
+  isCandidateSnapshotFresher,
+  selectFreshestNonEmptyBackupCandidate,
+} from '../src/utils/formatters.ts';
+import type { NewShoeInput, PersistedState, PosOrderBillingInput } from '../src/types/models.ts';
 
 const SAMPLE_PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
@@ -1270,3 +1288,524 @@ test('TEST 31: OPEX & Biaya persist durably at 0 orders across restarts, mirror/
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('TEST 32: Panca stage wages accrue from order approvals and missing earnings restore automatically', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    // Rename tech_01 / acc_tek_01 to Panca (matching live workshop setup)
+    engine.upsertWorkshopMember('acc_owner', {
+      id: 'acc_tek_01',
+      email: 'pancaapda@gmail.com',
+      displayName: 'Panca',
+      role: 'TECHNICIAN',
+      slotCode: 'TEK-01',
+      linkedTechnicianId: 'tech_01',
+      active: true,
+    });
+    const currentTechs = engine.getFullSnapshot().technicians.map((t) =>
+      t.id === 'tech_01'
+        ? { ...t, name: 'Panca', baseWageRateRp: 20_000 }
+        : t.id === 'tech_02'
+          ? { ...t, skills: Array.from(new Set([...t.skills, 'REGLUE' as const])) }
+          : t
+    );
+    engine.syncNonQueueCollections('acc_owner', { technicians: currentTechs });
+
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Panca Order Wage Test',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Nike')],
+      billing: makeBilling(),
+    });
+    const shoeAssignments = created.snapshot.assignments
+      .filter((a) => a.orderId === created.order.id)
+      .sort((a, b) => a.sequenceOrder - b.sequenceOrder);
+    assert.ok(shoeAssignments.length >= 2);
+
+    const firstStage = shoeAssignments[0]!;
+    const secondStage = shoeAssignments[1]!;
+
+    // Stage 1 done by Panca -> must accrue Rp20.000 from order QC approval
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: firstStage.id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: firstStage.id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', firstStage.id, 'Panca stage');
+    const afterPancaQc = engine.qcDecision({
+      actorId: 'acc_admin',
+      assignmentId: firstStage.id,
+      approved: true,
+      notes: 'OK Panca',
+    });
+    const pancaEarning = afterPancaQc.earnings.find((e) => e.assignmentId === firstStage.id);
+    assert.ok(pancaEarning, 'Panca wajib menerima upah dari tahap order yang disetujui');
+    assert.equal(pancaEarning!.amountRp, 20_000);
+    assert.equal(afterPancaQc.assignments.find((a) => a.id === firstStage.id)?.wageSnapshotRp, 20_000);
+
+    // Stage 2 done by non-Panca technician (acc_tek_02 -> tech_02) -> earns Rp20.000
+    engine.claimStageTask({ actorId: 'acc_tek_02', assignmentId: secondStage.id });
+    engine.startStageTask({ actorId: 'acc_tek_02', assignmentId: secondStage.id });
+    completeWithRequiredPhotos(engine, 'acc_tek_02', secondStage.id, 'Non-Panca stage');
+    const afterTech2Qc = engine.qcDecision({
+      actorId: 'acc_admin',
+      assignmentId: secondStage.id,
+      approved: true,
+      notes: 'OK Tech 2',
+    });
+    const tech2Earning = afterTech2Qc.earnings.find((e) => e.assignmentId === secondStage.id)!;
+    assert.equal(tech2Earning.amountRp, 20_000);
+
+    // Simulate previous excluded state (Panca baseWageRateRp=0, missing technician_earnings) -> generateMonthlyPayroll & backup restore recover Panca's wages from order data
+    const zeroPancaTechs = engine.getFullSnapshot().technicians.map((t) =>
+      t.id === 'tech_01' ? { ...t, baseWageRateRp: 0 } : t
+    );
+    engine.syncNonQueueCollections('acc_owner', { technicians: zeroPancaTechs });
+    const rawDb = (engine as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    rawDb.prepare('DELETE FROM technician_earnings').run();
+    assert.equal(engine.getFullSnapshot().earnings.length, 0);
+
+    const genRes = engine.generateMonthlyPayroll('acc_owner', pancaEarning!.periodMonth);
+    assert.equal(genRes.generatedCount, 2, 'Baik Panca maupun teknisi lain otomatis pulih upahnya dari data order');
+    assert.equal(genRes.snapshot.technicians.find((t) => t.id === 'tech_01')?.baseWageRateRp, 20_000);
+    const restoredPancaEarning = genRes.snapshot.earnings.find((e) => e.technicianId === 'tech_01');
+    assert.ok(restoredPancaEarning);
+    assert.equal(restoredPancaEarning!.amountRp, 20_000);
+    const pancaPayroll = genRes.snapshot.payrolls.find((p) => p.technicianId === 'tech_01');
+    assert.ok(pancaPayroll);
+    assert.equal(pancaPayroll!.grossEarningsRp, 20_000);
+    assert.equal(pancaPayroll!.stageCount, 1);
+  } finally {
+    engine.close();
+  }
+});
+
+test('TEST 33: Snapshot freshness & explicit-clear guard restore latest workshop data when any user logs in after container rotation', () => {
+  const sourceEngine = new ProductionQueueEngine(':memory:');
+  const rotatedEngine = new ProductionQueueEngine(':memory:');
+  try {
+    // 1. Source container creates real orders & stage completion before container token expires
+    const order1 = sourceEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Container Save Customer 1',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'New Balance')],
+      billing: makeBilling(),
+    });
+    const firstStage = order1.snapshot.assignments.find((a) => a.orderId === order1.order.id && a.status === 'READY')!;
+    sourceEngine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: firstStage.id });
+    sourceEngine.startStageTask({ actorId: 'acc_tek_01', assignmentId: firstStage.id });
+    completeWithRequiredPhotos(sourceEngine, 'acc_tek_01', firstStage.id, 'Saved before container expiry');
+    sourceEngine.qcDecision({ actorId: 'acc_admin', assignmentId: firstStage.id, approved: true, notes: 'QC Pass' });
+
+    // Pre-expiry export snapshot (with normalized explicitOperationalClearAt = 0)
+    const exportedPayload = sourceEngine.exportSystemBackupPayload();
+    const exportedFreshness = computeSnapshotFreshness(
+      exportedPayload.snapshot as unknown as Record<string, unknown>,
+      {
+        stateVersion: exportedPayload.snapshot.stateVersion,
+        cloudRevision: exportedPayload.snapshot.cloudRevision,
+        savedAt: exportedPayload.exportedAt,
+      }
+    );
+    assert.equal(exportedFreshness.ordersCount, 1);
+    assert.equal(exportedFreshness.earningsCount, 1);
+
+    // 2. Rotated cold container already seeded default PINs (hasDurableWorkshopData() might be false, orders=0)
+    rotatedEngine.setupInitialOwnerPin('123456');
+    const rotatedEmptyFreshness = rotatedEngine.getSnapshotFreshness();
+    assert.equal(rotatedEmptyFreshness.ordersCount, 0);
+    assert.equal(rotatedEmptyFreshness.explicitOperationalClearAt, 0);
+    assert.equal(
+      isCandidateSnapshotFresher(rotatedEmptyFreshness, exportedFreshness),
+      true,
+      'Cold rotated container must accept latest saved snapshot'
+    );
+
+    // 3. Regardless of whether Technician or Owner logs in first, immediate recovery restores latest data
+    const restoredOnLogin = rotatedEngine.restoreSystemBackupPayload(
+      exportedPayload,
+      'Local SSOT Mirror (login_google)'
+    );
+    assert.equal(restoredOnLogin.orders.length, 1);
+    assert.equal(restoredOnLogin.orders[0]?.customerName, 'Container Save Customer 1');
+    assert.equal(restoredOnLogin.earnings.length, 1);
+
+    // 4. Tie-breaker: equal order count but newer mutation timestamp must still prefer the newer candidate
+    const olderSameOrderFreshness = computeSnapshotFreshness(
+      exportedPayload.snapshot as unknown as Record<string, unknown>,
+      { savedAt: exportedPayload.exportedAt }
+    );
+    const newerOrderRes = sourceEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Container Save Customer 2',
+      deadlineHours: 24,
+      shoes: [makeShoe('DEEP_CLEAN', 'Asics')],
+      billing: makeBilling(),
+    });
+    const newerPayload = sourceEngine.exportSystemBackupPayload();
+    const newerFreshness = computeSnapshotFreshness(
+      newerPayload.snapshot as unknown as Record<string, unknown>,
+      {
+        stateVersion: newerOrderRes.snapshot.stateVersion,
+        cloudRevision: newerOrderRes.snapshot.cloudRevision,
+        savedAt: Date.now() + 2_000,
+      }
+    );
+    assert.ok(compareSnapshotFreshness(newerFreshness, olderSameOrderFreshness) < 0);
+    assert.equal(isCandidateSnapshotFresher(olderSameOrderFreshness, newerFreshness), true);
+
+    // 5. Explicit Owner operational clear blocks older pre-clear backups from coming back
+    rotatedEngine.clearAllOperationalData('acc_owner');
+    const clearedFreshness = rotatedEngine.getSnapshotFreshness();
+    assert.ok(clearedFreshness.explicitOperationalClearAt > 0);
+    const preClearStaleFreshness = {
+      ...exportedFreshness,
+      latestMutationAt: clearedFreshness.explicitOperationalClearAt - 5_000,
+      savedAt: clearedFreshness.explicitOperationalClearAt - 5_000,
+    };
+    assert.equal(
+      isCandidateSnapshotFresher(clearedFreshness, preClearStaleFreshness),
+      false,
+      'Pre-clear backup must NOT resurrect after explicit Owner clear'
+    );
+
+    // Creating a new order clears explicitOperationalClearAt again
+    rotatedEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Post Clear Customer',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Puma')],
+      billing: makeBilling(),
+    });
+    assert.equal(rotatedEngine.getExplicitOperationalClearAt(), 0);
+  } finally {
+    sourceEngine.close();
+    rotatedEngine.close();
+  }
+});
+
+test('TEST 34: 24-hour idle reopen & multi-restart SQLite WAL durability preserves all orders, expenses, and staff without reset', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes-24h-persist-'));
+  const dbPath = path.join(tempDir, 'workshop-24h.db');
+
+  try {
+    // Session 1: Create operational data + expense and flush WAL cleanly before closing
+    const boot1 = new ProductionQueueEngine(dbPath);
+    const created = boot1.createOrderWithShoes('acc_admin', {
+      customerName: 'Pelanggan 24 Jam',
+      deadlineHours: 48,
+      shoes: [makeShoe('REGLUE', 'Vans')],
+      billing: makeBilling(120_000),
+    });
+    const firstStage = created.snapshot.assignments.find((a) => a.orderId === created.order.id && a.status === 'READY')!;
+    boot1.claimStageTask({ actorId: 'acc_tek_01', assignmentId: firstStage.id });
+    boot1.startStageTask({ actorId: 'acc_tek_01', assignmentId: firstStage.id });
+    completeWithRequiredPhotos(boot1, 'acc_tek_01', firstStage.id, 'Selesai sebelum web ditutup');
+    boot1.qcDecision({ actorId: 'acc_admin', assignmentId: firstStage.id, approved: true, notes: 'QC OK 24h' });
+
+    const cp1 = boot1.checkpointDatabase();
+    assert.equal(cp1.ok, true);
+    const exportBeforeClose = boot1.exportSystemBackupPayload();
+    boot1.closeGracefully();
+
+    // Session 2: Simulate reopening after being closed/idle for 24 hours on the same persisted DB file
+    const boot2 = new ProductionQueueEngine(dbPath);
+    assert.equal(boot2.freshDatabaseOnBoot, false, 'Reopen pada DB yang sama tidak boleh dianggap database kosong');
+    const snap2 = boot2.getFullSnapshot();
+    assert.equal(snap2.orders.length, 1);
+    assert.equal(snap2.orders[0]?.customerName, 'Pelanggan 24 Jam');
+    assert.equal(snap2.earnings.length, 1);
+    assert.equal(boot2.getExplicitOperationalClearAt(), 0);
+
+    // Even if a backup/snapshot timestamp is 24 hours older than a fresh empty server, freshness check preserves it over empty boot
+    const emptyEngine = new ProductionQueueEngine(':memory:');
+    try {
+      const emptyFreshness = emptyEngine.getSnapshotFreshness();
+      const aged24hFreshness = computeSnapshotFreshness(
+        exportBeforeClose.snapshot as unknown as Record<string, unknown>,
+        {
+          stateVersion: exportBeforeClose.snapshot.stateVersion,
+          cloudRevision: exportBeforeClose.snapshot.cloudRevision,
+          savedAt: Date.now() - 24 * 60 * 60 * 1000,
+        }
+      );
+      assert.equal(
+        isCandidateSnapshotFresher(emptyFreshness, aged24hFreshness),
+        true,
+        'Data berumur 24 jam tetap lebih prioritas dibanding boot kosong'
+      );
+    } finally {
+      emptyEngine.close();
+    }
+
+    // Session 3: Verify another mutation + graceful close persists cleanly again
+    boot2.createOrderWithShoes('acc_admin', {
+      customerName: 'Pelanggan Hari Berikutnya',
+      deadlineHours: 24,
+      shoes: [makeShoe('DEEP_CLEAN', 'Converse')],
+      billing: makeBilling(90_000),
+    });
+    boot2.closeGracefully();
+
+    const boot3 = new ProductionQueueEngine(dbPath);
+    assert.equal(boot3.getFullSnapshot().orders.length, 2);
+    assert.equal(boot3.getFullSnapshot().shoes.length, 2);
+    boot3.closeGracefully();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('TEST 35: Local IndexedDB Drive staging outbox tracks pending push, preserves mid-upload edits, and resolves 2-way Drive sync direction', () => {
+  const localEngine = new ProductionQueueEngine(':memory:');
+  const remoteDriveEngine = new ProductionQueueEngine(':memory:');
+  try {
+    const r1 = localEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Staging Order 1',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Nike')],
+      billing: makeBilling(120_000),
+    });
+
+    const makeVaultPayload = (
+      snap: ReturnType<ProductionQueueEngine['getFullSnapshot']>,
+      savedAt: number
+    ): DurableVaultPayload => ({
+      backupFormat: 'RESHOES_FULL_DB_V2',
+      version: 2,
+      savedAt,
+      workshopName: snap.settings.shopName,
+      stateVersion: snap.stateVersion,
+      storageEpoch: snap.storageEpoch,
+      cloudRevision: snap.cloudRevision,
+      ordersCount: snap.orders.length,
+      shoesCount: snap.shoes.length,
+      snapshot: snap as unknown as PersistedState,
+      pinRecords: [],
+    });
+
+    const t0 = Date.now() - 10_000;
+    const payload1 = makeVaultPayload(r1.snapshot, t0);
+    const staged1 = buildNextDriveStagingRecord(null, payload1, 'local_mutation');
+    assert.equal(staged1.syncState, 'PENDING_DRIVE_PUSH');
+    assert.equal(staged1.stagedRevision, 1);
+    assert.equal(staged1.pendingChangesCount, 1);
+    assert.equal(staged1.ordersCount, 1);
+
+    // If Drive is still empty, bidirectional sync must push local IndexedDB staging to Drive
+    const dirWhenDriveEmpty = resolveDriveSyncDirection({
+      localPayload: staged1.payload,
+      drivePayload: null,
+      hasPendingLocalPush: true,
+    });
+    assert.equal(dirWhenDriveEmpty.direction, 'PUSH_LOCAL_TO_DRIVE');
+
+    // Simulate another mutation arriving WHILE the push to Drive was in flight
+    const r2 = localEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Staging Order 2',
+      deadlineHours: 24,
+      shoes: [makeShoe('DEEP_CLEAN', 'Adidas')],
+      billing: makeBilling(120_000),
+    });
+    const payload2 = makeVaultPayload(r2.snapshot, t0 + 2_000);
+    const staged2 = buildNextDriveStagingRecord(staged1, payload2, 'local_mutation');
+    assert.equal(staged2.stagedRevision, 2);
+    assert.equal(staged2.pendingChangesCount, 2);
+
+    // Finishing upload for stagedRevision 1 must NOT wipe PENDING_DRIVE_PUSH because revision 2 already arrived
+    const afterRacePush = buildPushedDriveStagingRecord(
+      staged2,
+      1,
+      {
+        fileId: 'drive_file_123',
+        name: 'reshoes-ssot-live-database.json',
+        webViewLink: 'https://drive.google.com/file/d/drive_file_123/view',
+        syncedAt: t0 + 2_500,
+      },
+      { markSynced: true }
+    );
+    assert.equal(afterRacePush.syncState, 'PENDING_DRIVE_PUSH');
+    assert.equal(afterRacePush.driveFileId, 'drive_file_123');
+    assert.ok(afterRacePush.pendingChangesCount >= 1);
+
+    // Finishing upload for latest stagedRevision 2 transitions cleanly to SYNCED
+    const afterLatestPush = buildPushedDriveStagingRecord(
+      afterRacePush,
+      2,
+      {
+        fileId: 'drive_file_123',
+        name: 'reshoes-ssot-live-database.json',
+        webViewLink: 'https://drive.google.com/file/d/drive_file_123/view',
+        syncedAt: t0 + 3_000,
+      },
+      { markSynced: true }
+    );
+    assert.equal(afterLatestPush.syncState, 'SYNCED');
+    assert.equal(afterLatestPush.pendingChangesCount, 0);
+
+    // When another device updated Drive with a newer order and local staging is not ahead, sync pulls Drive -> local
+    remoteDriveEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Remote Device Order A',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Puma')],
+      billing: makeBilling(120_000),
+    });
+    remoteDriveEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Remote Device Order B',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Vans')],
+      billing: makeBilling(120_000),
+    });
+    const remote3 = remoteDriveEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Remote Device Order C',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'NB')],
+      billing: makeBilling(120_000),
+    });
+    const remoteExport = {
+      ...remoteDriveEngine.exportSystemBackupPayload(),
+      exportedAt: t0 + 9_000,
+      stateVersion: remote3.snapshot.stateVersion,
+      cloudRevision: remote3.snapshot.cloudRevision + 10,
+    };
+    const dirWhenDriveNewer = resolveDriveSyncDirection({
+      localPayload: afterLatestPush.payload,
+      drivePayload: remoteExport as unknown as Record<string, unknown>,
+      hasPendingLocalPush: false,
+      driveModifiedTimeMs: t0 + 9_000,
+    });
+    assert.equal(dirWhenDriveNewer.direction, 'PULL_DRIVE_TO_LOCAL');
+
+    // When both match identically, sync reports ALREADY_IN_SYNC
+    const dirSame = resolveDriveSyncDirection({
+      localPayload: afterLatestPush.payload,
+      drivePayload: afterLatestPush.payload as unknown as Record<string, unknown>,
+      hasPendingLocalPush: false,
+      driveModifiedTimeMs: afterLatestPush.payload?.savedAt,
+    });
+    assert.equal(dirSame.direction, 'ALREADY_IN_SYNC');
+  } finally {
+    localEngine.close();
+    remoteDriveEngine.close();
+  }
+});
+
+test('TEST 36: Auto-backup guards reject empty databases and always select strictly newest populated snapshot', async () => {
+  const emptyEngine = new ProductionQueueEngine(':memory:');
+  const olderEngine = new ProductionQueueEngine(':memory:');
+  const newerEngine = new ProductionQueueEngine(':memory:');
+
+  const mirrorPath = path.resolve(process.cwd(), 'data', 'reshoes_ssot_live_mirror.json');
+  const tmpMirrorPath = path.join(os.tmpdir(), 'reshoes_data', 'reshoes_ssot_live_mirror.json');
+  const backupExistingMirror = (p: string): string | null => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null);
+  const prevPrimaryMirror = backupExistingMirror(mirrorPath);
+  const prevTmpMirror = backupExistingMirror(tmpMirrorPath);
+
+  const restoreMirror = (p: string, content: string | null) => {
+    if (content === null) {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } else {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, content, 'utf8');
+    }
+  };
+
+  try {
+    if (fs.existsSync(mirrorPath)) fs.unlinkSync(mirrorPath);
+    if (fs.existsSync(tmpMirrorPath)) fs.unlinkSync(tmpMirrorPath);
+
+    const emptySnap = emptyEngine.getFullSnapshot();
+    assert.equal(hasDurableSnapshotData(emptySnap as unknown as Record<string, unknown>), false);
+
+    // 1. selectFreshestNonEmptyBackupCandidate returns null when all candidates are empty
+    const onlyEmptySelected = selectFreshestNonEmptyBackupCandidate([
+      {
+        source: 'CLIENT_MEMORY',
+        payload: { snapshot: emptySnap, stateVersion: 1, cloudRevision: 1, exportedAt: Date.now() },
+      },
+      { source: 'SERVER_SSOT', payload: emptyEngine.exportSystemBackupPayload() as unknown as Record<string, unknown> },
+    ]);
+    assert.equal(onlyEmptySelected, null);
+
+    // 2. writeLocalSsotMirror refuses to create an empty mirror file even when none exists yet
+    const emptyWriteRes = writeLocalSsotMirror(emptySnap, 'auto_1min_live_backup');
+    assert.equal(emptyWriteRes.sizeBytes, 0);
+    assert.equal(fs.existsSync(mirrorPath), false);
+    assert.equal(readLocalSsotMirror().found, false);
+
+    // 3. pushSupabaseBackup rejects empty database for automatic backup
+    const emptySupaRes = await pushSupabaseBackup({
+      workshopId: 'reshoes_main',
+      label: 'auto_sync',
+      appBuildTag: 'test',
+      createdBy: 'Test',
+      payload: emptyEngine.exportPortableBackup('acc_owner'),
+    });
+    assert.equal(emptySupaRes.ok, false);
+
+    // 4. Populate olderEngine (1 order) and newerEngine (2 orders)
+    const oldRes = olderEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Older Customer',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Nike')],
+      billing: makeBilling(120_000),
+    });
+
+    newerEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Newer Customer A',
+      deadlineHours: 24,
+      shoes: [makeShoe('REGLUE', 'Adidas')],
+      billing: makeBilling(120_000),
+    });
+    const newRes = newerEngine.createOrderWithShoes('acc_admin', {
+      customerName: 'Newer Customer B',
+      deadlineHours: 24,
+      shoes: [makeShoe('DEEP_CLEAN', 'New Balance')],
+      billing: makeBilling(120_000),
+    });
+
+    // 5. selectFreshestNonEmptyBackupCandidate ignores empty client memory & older vault, picking strictly newest populated DB
+    const freshest = selectFreshestNonEmptyBackupCandidate([
+      {
+        source: 'CLIENT_MEMORY',
+        payload: { snapshot: emptySnap, stateVersion: 99, cloudRevision: 99, exportedAt: Date.now() },
+      },
+      {
+        source: 'INDEXEDDB_VAULT',
+        payload: {
+          snapshot: oldRes.snapshot,
+          stateVersion: oldRes.snapshot.stateVersion,
+          cloudRevision: oldRes.snapshot.cloudRevision,
+          savedAt: Date.now() - 5_000,
+        },
+      },
+      {
+        source: 'INDEXEDDB_STAGING',
+        payload: {
+          snapshot: newRes.snapshot,
+          stateVersion: newRes.snapshot.stateVersion,
+          cloudRevision: newRes.snapshot.cloudRevision,
+          savedAt: Date.now(),
+        },
+      },
+    ]);
+    assert.ok(freshest);
+    assert.equal(freshest.source, 'INDEXEDDB_STAGING');
+    assert.equal(freshest.freshness.ordersCount, 2);
+
+    // 6. writeLocalSsotMirror saves the newer mirror (2 orders) and refuses overwriting it with older (1 order) or empty DB
+    const newerWriteRes = writeLocalSsotMirror(newRes.snapshot, 'auto_1min_live_backup');
+    assert.ok(newerWriteRes.sizeBytes > 0);
+    const staleOverwriteRes = writeLocalSsotMirror(oldRes.snapshot, 'auto_1min_live_backup');
+    assert.equal(staleOverwriteRes.sizeBytes, 0);
+    const emptyOverwriteRes = writeLocalSsotMirror(emptySnap, 'auto_1min_live_backup');
+    assert.equal(emptyOverwriteRes.sizeBytes, 0);
+
+    const mirrorAfter = readLocalSsotMirror();
+    assert.equal(mirrorAfter.found, true);
+    assert.equal(mirrorAfter.ordersCount, 2);
+  } finally {
+    restoreMirror(mirrorPath, prevPrimaryMirror);
+    restoreMirror(tmpMirrorPath, prevTmpMirror);
+    emptyEngine.close();
+    olderEngine.close();
+    newerEngine.close();
+  }
+});
+
+

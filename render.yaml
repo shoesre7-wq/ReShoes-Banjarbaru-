@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: reshoes-banjarbaru
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RESHOES_DB_PATH
+        value: /app/data/reshoes_production.db
+      - key: RESHOES_CONTAINER_LIFETIME_MS
+        value: "86400000"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false

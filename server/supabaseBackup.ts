@@ -1,10 +1,22 @@
 import type { ServerStateSnapshot } from './queueEngine.ts';
+import {
+  hasDurableSnapshotData,
+  selectFreshestNonEmptyBackupCandidate,
+} from '../src/utils/formatters.ts';
 
 export interface PortableBackupPayload {
   exportedAt: number;
   schemaVersion: number;
   snapshot: ServerStateSnapshot;
   pinRecords: Array<{ memberId: string; pinHash: string; updatedAt: number }>;
+}
+
+export function hasPortablePayloadDurableData(payload: PortableBackupPayload | null | undefined): boolean {
+  if (!payload || !payload.snapshot) return false;
+  return hasDurableSnapshotData(
+    payload.snapshot as unknown as Record<string, unknown>,
+    Array.isArray(payload.pinRecords) ? payload.pinRecords.length : 0
+  );
 }
 
 export interface SupabaseBackupSummary {
@@ -301,8 +313,16 @@ export async function pushSupabaseBackup(input: {
   appBuildTag: string;
   createdBy: string;
   payload: PortableBackupPayload;
+  allowEmpty?: boolean;
 }): Promise<{ ok: true; backup: SupabaseBackupSummary } | { ok: false; error: string; needsTableSetup?: boolean }> {
   const safeLabel = input.label.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'manual';
+  const isExplicitClearLabel = safeLabel === 'operational_cleared' || safeLabel === 'demo_cleared';
+  if (!input.allowEmpty && !isExplicitClearLabel && !hasPortablePayloadDurableData(input.payload)) {
+    return {
+      ok: false,
+      error: 'Database masih kosong (0 order & belum ada data operasional). Backup otomatis ke Supabase dilewati.',
+    };
+  }
   const id = `supabk_${safeLabel}_${Date.now()}`;
   const row = {
     id,
@@ -385,35 +405,59 @@ export async function fetchLatestPopulatedSupabaseBackup(workshopId: string): Pr
 } | null> {
   if (!isSupabaseBackupConfigured()) return null;
 
-  // Prefer newest snapshot that actually contains orders
+  // Prefer the strictly freshest & most populated snapshot among recent backups with orders > 0
   const withOrdersParams = new URLSearchParams({
     select: '*',
     workshop_id: `eq.${workshopId}`,
     orders_count: 'gt.0',
     order: 'created_at.desc',
-    limit: '1',
+    limit: '5',
   });
   const resOrders = await supabaseRestFetch<SupabaseBackupRow[]>(`?${withOrdersParams.toString()}`, { method: 'GET' });
-  if (resOrders.ok && Array.isArray(resOrders.data) && resOrders.data[0]?.payload_json) {
-    return {
-      summary: mapSummary(resOrders.data[0]),
-      payload: resOrders.data[0].payload_json,
-    };
+  if (resOrders.ok && Array.isArray(resOrders.data) && resOrders.data.length > 0) {
+    const validRows = resOrders.data.filter((r) => Boolean(r.payload_json));
+    if (validRows.length > 0) {
+      const selected = selectFreshestNonEmptyBackupCandidate(
+        validRows.map((r) => ({
+          source: r.id,
+          payload: r.payload_json as unknown as Record<string, unknown>,
+          savedAtFallback: Date.parse(r.created_at) || 0,
+        }))
+      );
+      if (selected) {
+        const matchedRow = validRows.find((r) => r.id === selected.source) ?? validRows[0];
+        return {
+          summary: mapSummary(matchedRow),
+          payload: selected.payload as unknown as PortableBackupPayload,
+        };
+      }
+    }
   }
 
-  // Fallback: newest snapshot even with 0 orders (preserves customized settings & PINs)
+  // Fallback: newest snapshot even with 0 orders only if it contains durable workshop data (custom staff/OPEX/PINs)
   const latestParams = new URLSearchParams({
     select: '*',
     workshop_id: `eq.${workshopId}`,
     order: 'created_at.desc',
-    limit: '1',
+    limit: '5',
   });
   const resLatest = await supabaseRestFetch<SupabaseBackupRow[]>(`?${latestParams.toString()}`, { method: 'GET' });
-  if (resLatest.ok && Array.isArray(resLatest.data) && resLatest.data[0]?.payload_json) {
-    return {
-      summary: mapSummary(resLatest.data[0]),
-      payload: resLatest.data[0].payload_json,
-    };
+  if (resLatest.ok && Array.isArray(resLatest.data) && resLatest.data.length > 0) {
+    const validRows = resLatest.data.filter((r) => Boolean(r.payload_json));
+    const selected = selectFreshestNonEmptyBackupCandidate(
+      validRows.map((r) => ({
+        source: r.id,
+        payload: r.payload_json as unknown as Record<string, unknown>,
+        savedAtFallback: Date.parse(r.created_at) || 0,
+      }))
+    );
+    if (selected) {
+      const matchedRow = validRows.find((r) => r.id === selected.source) ?? validRows[0];
+      return {
+        summary: mapSummary(matchedRow),
+        payload: selected.payload as unknown as PortableBackupPayload,
+      };
+    }
   }
 
   return null;

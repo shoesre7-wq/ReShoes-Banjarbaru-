@@ -45,7 +45,13 @@ import {
   generateCustomAiVisualBlueprint,
   runEconomicAndFrameworkResearch,
 } from './server/marketing/economicAndFrameworkEngine.ts';
-import { generateId } from './src/utils/formatters.ts';
+import {
+  compareSnapshotFreshness,
+  computeSnapshotFreshness,
+  generateId,
+  isCandidateSnapshotFresher,
+  type SnapshotFreshnessMetrics,
+} from './src/utils/formatters.ts';
 import { computeFullAnalytics } from './src/domain/financialEngine.ts';
 import {
   computeBreakEvenAnalysis,
@@ -98,6 +104,17 @@ const SESSION_SECRET =
     .update(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID)
     .digest('hex');
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+const SESSION_PRE_EXPIRY_REFRESH_WINDOW_MS = 1000 * 60 * 60 * 12;
+const CONTAINER_BOOT_AT = Date.now();
+const CONTAINER_LIFETIME_MS = Math.max(
+  120_000,
+  Number(process.env.RESHOES_CONTAINER_LIFETIME_MS) || 24 * 60 * 60_000
+);
+const CONTAINER_PRE_EXPIRY_WARNING_MS = Math.max(
+  60_000,
+  Number(process.env.RESHOES_CONTAINER_PRE_EXPIRY_WARNING_MS) || 30 * 60_000
+);
+const KEEPALIVE_PING_INTERVAL_MS = 4 * 60_000;
 const revokedTokenIds = new Set<string>();
 
 interface SessionPayload {
@@ -235,6 +252,14 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-actor-id, Authorization');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  const fwdProtoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || '').split(',')[0]?.trim().toLowerCase();
+  const fwdHostRaw = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0]?.trim();
+  if (fwdProtoRaw === 'https' && fwdHostRaw && !fwdHostRaw.includes('localhost') && !fwdHostRaw.startsWith('127.')) {
+    const candidateOrigin = `https://${fwdHostRaw}`;
+    if (isAllowedProductionOrigin(candidateOrigin, fwdHostRaw)) {
+      lastKnownPublicOrigin = candidateOrigin;
+    }
+  }
   if (req.method === 'OPTIONS') {
     res.sendStatus(204);
     return;
@@ -288,6 +313,9 @@ app.use('/api/backup', sensitiveEndpointRateLimiter);
 
 const queueEngine = new ProductionQueueEngine();
 const httpServer = http.createServer(app);
+httpServer.keepAliveTimeout = 65_000;
+httpServer.headersTimeout = 66_000;
+httpServer.requestTimeout = 120_000;
 const wss = new WebSocketServer({
   noServer: true,
   perMessageDeflate: {
@@ -297,6 +325,7 @@ const wss = new WebSocketServer({
 const wsClients = new Set<WebSocket>();
 
 let supabaseSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let localMirrorFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSupabaseAutoSyncAt = 0;
 let lastServerMutationAt = Date.now();
 let lastCheckpointedStateVersion = queueEngine.getStateVersion();
@@ -305,29 +334,93 @@ let lastIdleSafetyBackupVersion = queueEngine.getStateVersion();
 let lastIdleSafetyBackupAt = Date.now();
 let persistenceFlushInFlight: Promise<{ checkpointed: boolean; supabaseSynced: boolean }> | null = null;
 let isShuttingDown = false;
+let lastEmergencySaveAt = 0;
+let lastEmergencySaveReason: string | null = null;
+let lastEmergencySaveVersion = 0;
+let lastPreExpiryBroadcastAt = 0;
+let preAuthRecoveryInFlight: Promise<{ restored: boolean; source: string | null; ordersCount: number }> | null = null;
+let lastPreAuthRecoveryCheckAt = 0;
+let lastKeepAlivePingAt: number | null = null;
+let lastKeepAliveStatus = 'standby';
+let lastKnownPublicOrigin: string | null = null;
+
+function getContainerLifecycleStatus() {
+  const now = Date.now();
+  const uptimeMs = Math.max(0, now - CONTAINER_BOOT_AT);
+  const remainingMs = Math.max(0, CONTAINER_LIFETIME_MS - uptimeMs);
+  const expiringSoon = remainingMs <= CONTAINER_PRE_EXPIRY_WARNING_MS;
+  return {
+    bootAt: CONTAINER_BOOT_AT,
+    uptimeMs,
+    lifetimeMs: CONTAINER_LIFETIME_MS,
+    targetHours: Math.round((CONTAINER_LIFETIME_MS / 3600_000) * 10) / 10,
+    remainingMs,
+    expiringSoon,
+    lastSavedAt: lastEmergencySaveAt || null,
+    lastSavedReason: lastEmergencySaveReason,
+    lastKeepAlivePingAt,
+    lastKeepAliveStatus,
+    keepAliveEndpoint: '/api/keepalive',
+    stateVersion: queueEngine.getStateVersion(),
+    cloudRevision: queueEngine.getCloudRevision(),
+  };
+}
+
+function broadcastUrgentContainerSave(reason: string): void {
+  lastPreExpiryBroadcastAt = Date.now();
+  const payload = JSON.stringify({
+    type: 'container:pre_expiry_save',
+    reason,
+    timestamp: lastPreExpiryBroadcastAt,
+    stateVersion: queueEngine.getStateVersion(),
+    lifecycle: getContainerLifecycleStatus(),
+  });
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      try {
+        client.send(payload);
+      } catch {
+        // Ignore individual send error
+      }
+    }
+  }
+}
 
 async function flushBackendPersistence(
   reason: string,
-  options?: { pushSupabase?: boolean; localSafetySnapshot?: boolean }
+  options?: { pushSupabase?: boolean; localSafetySnapshot?: boolean; force?: boolean }
 ): Promise<{ checkpointed: boolean; supabaseSynced: boolean; stateVersion: number }> {
   if (persistenceFlushInFlight) {
     const pending = await persistenceFlushInFlight;
-    return { ...pending, stateVersion: queueEngine.getStateVersion() };
+    if (!options?.force || queueEngine.getStateVersion() <= lastEmergencySaveVersion) {
+      return { ...pending, stateVersion: queueEngine.getStateVersion() };
+    }
   }
+
+  const isUrgentPreExpiryOrShutdown =
+    Boolean(options?.force) ||
+    reason === 'shutdown' ||
+    reason === 'container_pre_expiry' ||
+    reason === 'token_pre_expiry' ||
+    reason === 'token_pre_expiry_save' ||
+    reason === 'emergency_save';
 
   const task = (async () => {
     let checkpointed = false;
     let supabaseSynced = false;
     const currentVersion = queueEngine.getStateVersion();
 
+    const hasDurable = queueEngine.hasDurableWorkshopData();
+    const isExplicitClear = reason === 'demo:cleared' || reason === 'operational:cleared';
+
     if (
-      currentVersion > lastCheckpointedStateVersion ||
-      hasPendingSsotChanges(currentVersion) ||
-      reason === 'shutdown' ||
-      reason === 'client_flush' ||
-      reason === 'live_1min_autobackup' ||
-      reason === 'demo:cleared' ||
-      reason === 'operational:cleared'
+      (hasDurable || isExplicitClear) &&
+      (isUrgentPreExpiryOrShutdown ||
+        currentVersion > lastCheckpointedStateVersion ||
+        hasPendingSsotChanges(currentVersion) ||
+        reason === 'client_flush' ||
+        reason === 'live_1min_autobackup' ||
+        isExplicitClear)
     ) {
       const cp = queueEngine.checkpointDatabase();
       if (cp.ok) {
@@ -338,18 +431,23 @@ async function flushBackendPersistence(
         const snap = queueEngine.getFullSnapshot();
         writeLocalSsotMirror(snap, reason);
         await pushSsotToRemoteEndpoint(snap, reason);
+        lastEmergencySaveAt = Date.now();
+        lastEmergencySaveReason = reason;
+        lastEmergencySaveVersion = currentVersion;
       } catch {
         // Non-blocking SSOT mirror & remote edge sync
       }
     }
 
     if (
-      options?.localSafetySnapshot &&
-      currentVersion > lastIdleSafetyBackupVersion &&
-      queueEngine.hasDurableWorkshopData()
+      (options?.localSafetySnapshot || isUrgentPreExpiryOrShutdown) &&
+      (currentVersion > lastIdleSafetyBackupVersion || isUrgentPreExpiryOrShutdown) &&
+      hasDurable
     ) {
       try {
-        const created = queueEngine.createSafetyBackup('auto_idle');
+        const created = queueEngine.createSafetyBackup(
+          isUrgentPreExpiryOrShutdown ? 'pre_expiry_auto' : 'auto_idle'
+        );
         if (created) {
           lastIdleSafetyBackupVersion = currentVersion;
           lastIdleSafetyBackupAt = Date.now();
@@ -364,7 +462,10 @@ async function flushBackendPersistence(
       isSupabaseBackupConfigured() &&
       queueEngine.isAutoBackupSupabaseEnabled() &&
       queueEngine.hasDurableWorkshopData() &&
-      (currentVersion > lastSupabaseSyncedVersion || supabaseSyncTimer !== null);
+      (currentVersion > lastSupabaseSyncedVersion ||
+        supabaseSyncTimer !== null ||
+        (isUrgentPreExpiryOrShutdown &&
+          (currentVersion > lastSupabaseSyncedVersion || lastSupabaseAutoSyncAt === 0)));
 
     if (shouldPushSupabase) {
       if (supabaseSyncTimer) {
@@ -377,7 +478,7 @@ async function flushBackendPersistence(
           workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
           label: reason,
           appBuildTag: queueEngine.getAppBuildTag(),
-          createdBy: 'Auto-Persistence',
+          createdBy: isUrgentPreExpiryOrShutdown ? 'Container Pre-Expiry Guard' : 'Auto-Persistence',
           payload,
         });
         if (pushed.ok) {
@@ -410,6 +511,14 @@ function scheduleSupabaseAutoBackup(snapshot: PartialStateSnapshot | ServerState
 
   lastServerMutationAt = Date.now();
 
+  if (localMirrorFlushTimer) {
+    clearTimeout(localMirrorFlushTimer);
+  }
+  localMirrorFlushTimer = setTimeout(() => {
+    localMirrorFlushTimer = null;
+    void flushBackendPersistence(`mutation_${event}`, { pushSupabase: false });
+  }, 1_500);
+
   if (!isSupabaseBackupConfigured()) return;
   const autoEnabled =
     snapshot.settings && typeof snapshot.settings.autoBackupSupabase === 'boolean'
@@ -426,7 +535,7 @@ function scheduleSupabaseAutoBackup(snapshot: PartialStateSnapshot | ServerState
   if (supabaseSyncTimer) {
     clearTimeout(supabaseSyncTimer);
   }
-  const delayMs = Date.now() - lastSupabaseAutoSyncAt < 30_000 ? 30_000 : 8_000;
+  const delayMs = Date.now() - lastSupabaseAutoSyncAt < 15_000 ? 15_000 : 4_000;
   supabaseSyncTimer = setTimeout(() => {
     supabaseSyncTimer = null;
     void flushBackendPersistence('auto_sync', { pushSupabase: true });
@@ -513,19 +622,43 @@ wss.on('connection', (ws, req) => {
       }, 4000);
 
   ws.on('message', (raw) => {
-    if (authenticated) return;
     try {
-      const msg = JSON.parse(raw.toString()) as { type?: string; token?: string };
-      if (msg.type === 'auth' && msg.token) {
-        authenticated = authorizeSocket(msg.token);
-        if (authenticated && authTimer) {
-          clearTimeout(authTimer);
-        } else if (!authenticated && ws.readyState === WebSocket.OPEN) {
-          ws.close(1008, 'Invalid token');
+      const msg = JSON.parse(raw.toString()) as { type?: string; token?: string; reason?: string };
+      if (!authenticated) {
+        if (msg.type === 'auth' && msg.token) {
+          authenticated = authorizeSocket(msg.token);
+          if (authenticated && authTimer) {
+            clearTimeout(authTimer);
+          } else if (!authenticated && ws.readyState === WebSocket.OPEN) {
+            ws.close(1008, 'Invalid token');
+          }
         }
+        return;
+      }
+      if (msg.type === 'persistence:emergency_save') {
+        const reason = typeof msg.reason === 'string' && msg.reason.trim()
+          ? msg.reason.trim().slice(0, 40)
+          : 'ws_emergency_save';
+        void flushBackendPersistence(reason, {
+          pushSupabase: true,
+          localSafetySnapshot: true,
+          force: true,
+        }).then((saved) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'persistence:saved',
+                reason,
+                savedAt: Date.now(),
+                ...saved,
+                lifecycle: getContainerLifecycleStatus(),
+              })
+            );
+          }
+        });
       }
     } catch {
-      // Ignore malformed auth packet
+      // Ignore malformed message packet
     }
   });
 
@@ -575,7 +708,23 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, clients: wsClients.size, timestamp: Date.now() });
+  res.json({
+    ok: true,
+    clients: wsClients.size,
+    timestamp: Date.now(),
+    containerLifecycle: getContainerLifecycleStatus(),
+  });
+});
+
+app.get('/api/keepalive', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    alive: true,
+    clients: wsClients.size,
+    timestamp: Date.now(),
+    containerLifecycle: getContainerLifecycleStatus(),
+  });
 });
 
 app.get('/api/auth/accounts', (_req, res) => {
@@ -597,6 +746,177 @@ app.post('/api/auth/setup-owner-pin', (req, res) => {
     handleRouteError(res, err);
   }
 });
+
+async function ensureLatestServerStateRestoredBeforeAuth(
+  triggerReason: string,
+  options?: { fast?: boolean }
+): Promise<{ restored: boolean; source: string | null; ordersCount: number }> {
+  if (preAuthRecoveryInFlight) {
+    return preAuthRecoveryInFlight;
+  }
+
+  const fast = Boolean(options?.fast);
+  const initialFreshness = queueEngine.getSnapshotFreshness();
+  const now = Date.now();
+  if (fast && initialFreshness.ordersCount > 0 && now - lastPreAuthRecoveryCheckAt < 5_000) {
+    return {
+      restored: false,
+      source: null,
+      ordersCount: initialFreshness.ordersCount,
+    };
+  }
+
+  const task = (async () => {
+    try {
+      const currentSnap = queueEngine.getFullSnapshot();
+      const currentFreshness = queueEngine.getSnapshotFreshness();
+
+      type CandidateEntry = {
+        source: 'LOCAL_SSOT_MIRROR' | 'REMOTE_ENDPOINT' | 'SUPABASE_BACKUP';
+        freshness: SnapshotFreshnessMetrics;
+        payload: {
+          snapshot: Partial<ServerStateSnapshot>;
+          pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+        };
+      };
+      const candidates: CandidateEntry[] = [];
+
+      const tryAdd = (
+        source: CandidateEntry['source'],
+        rawPayload: unknown,
+        savedAtFallback?: number
+      ) => {
+        try {
+          const normalized = queueEngine.normalizePortablePayload(rawPayload);
+          const rawObj =
+            rawPayload && typeof rawPayload === 'object' ? (rawPayload as Record<string, unknown>) : {};
+          const freshness = computeSnapshotFreshness(
+            normalized.snapshot as unknown as Record<string, unknown>,
+            {
+              stateVersion: Number(rawObj.stateVersion ?? normalized.snapshot.stateVersion ?? 0) || 0,
+              cloudRevision: Number(rawObj.cloudRevision ?? normalized.snapshot.cloudRevision ?? 0) || 0,
+              savedAt: Number(rawObj.syncedAt ?? rawObj.exportedAt ?? savedAtFallback ?? 0) || 0,
+              explicitOperationalClearAt:
+                Number(
+                  rawObj.explicitOperationalClearAt ??
+                    normalized.snapshot.explicitOperationalClearAt ??
+                    0
+                ) || 0,
+            }
+          );
+          const hasDurable =
+            freshness.ordersCount > 0 ||
+            freshness.durableFinanceCount > 0 ||
+            freshness.customEmailsCount > 0 ||
+            freshness.invitesCount > 0;
+          if (hasDurable) {
+            candidates.push({ source, freshness, payload: normalized });
+          }
+        } catch {
+          // Ignore malformed candidate
+        }
+      };
+
+      // Tier A: Local SSOT Mirror (instant disk read)
+      const localMirror = readLocalSsotMirror();
+      if (
+        localMirror.found &&
+        localMirror.snapshot &&
+        (localMirror.ordersCount > 0 || hasMirrorDurableStaffOrData(localMirror.snapshot))
+      ) {
+        tryAdd(
+          'LOCAL_SSOT_MIRROR',
+          {
+            snapshot: localMirror.snapshot,
+            stateVersion: localMirror.stateVersion,
+            cloudRevision: localMirror.cloudRevision,
+            syncedAt: localMirror.syncedAt ?? undefined,
+          },
+          localMirror.syncedAt ?? undefined
+        );
+      }
+
+      // Tier B & C: Remote Edge SSOT + Supabase Cloud Backup (run in parallel with fast cap during login)
+      const networkFetch = Promise.allSettled([
+        pullSsotFromRemoteEndpoint(currentSnap, fast ? 4_000 : 12_000).then((remoteRes) => {
+          if (remoteRes.found && remoteRes.payload) {
+            tryAdd('REMOTE_ENDPOINT', remoteRes.payload);
+          }
+        }),
+        isSupabaseBackupConfigured()
+          ? fetchLatestPopulatedSupabaseBackup(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID).then((latest) => {
+              if (latest) {
+                const createdMs = Date.parse(latest.summary.createdAt) || 0;
+                tryAdd('SUPABASE_BACKUP', latest.payload, createdMs);
+              }
+            })
+          : Promise.resolve(),
+      ]);
+
+      if (fast) {
+        await Promise.race([
+          networkFetch,
+          new Promise<void>((resolve) => setTimeout(resolve, 4_500)),
+        ]);
+      } else {
+        await networkFetch;
+      }
+
+      lastPreAuthRecoveryCheckAt = Date.now();
+      if (candidates.length === 0) {
+        return {
+          restored: false,
+          source: null,
+          ordersCount: currentFreshness.ordersCount,
+        };
+      }
+
+      candidates.sort((a, b) => compareSnapshotFreshness(a.freshness, b.freshness));
+      const best = candidates[0];
+      if (!isCandidateSnapshotFresher(currentFreshness, best.freshness)) {
+        return {
+          restored: false,
+          source: null,
+          ordersCount: currentFreshness.ordersCount,
+        };
+      }
+
+      const sourceLabel =
+        best.source === 'LOCAL_SSOT_MIRROR'
+          ? `Local SSOT Mirror (${triggerReason})`
+          : best.source === 'REMOTE_ENDPOINT'
+            ? `Remote Edge SSOT (${triggerReason})`
+            : `Supabase Auto-Restore (${triggerReason})`;
+
+      const restoredSnap = queueEngine.restoreSystemBackupPayload(best.payload, sourceLabel);
+      try {
+        writeLocalSsotMirror(restoredSnap, `auto_recover_${triggerReason}`);
+      } catch {
+        // Non-blocking mirror sync
+      }
+      broadcastSnapshot('database:restored', restoredSnap);
+      console.log(
+        `[Auto-Recovery:${triggerReason}] Restored ${restoredSnap.orders.length} orders from ${best.source}`
+      );
+      return {
+        restored: true,
+        source: best.source,
+        ordersCount: restoredSnap.orders.length,
+      };
+    } catch {
+      return {
+        restored: false,
+        source: null,
+        ordersCount: queueEngine.getSnapshotFreshness().ordersCount,
+      };
+    } finally {
+      preAuthRecoveryInFlight = null;
+    }
+  })();
+
+  preAuthRecoveryInFlight = task;
+  return task;
+}
 
 async function authenticateEmailWithCloudFallback(params: {
   email: string;
@@ -709,6 +1029,7 @@ app.post('/api/auth/login-google', async (req, res) => {
       return;
     }
 
+    await ensureLatestServerStateRestoredBeforeAuth('login_google', { fast: true });
     const result = await authenticateEmailWithCloudFallback({
       email: verifiedEmail,
       uid: verifiedUid,
@@ -730,6 +1051,7 @@ app.post('/api/auth/login-google', async (req, res) => {
       ownerMemberId: result.ownerMemberId,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
       cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+      containerLifecycle: getContainerLifecycleStatus(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -759,6 +1081,7 @@ app.post('/api/auth/login-email', async (req, res) => {
     return;
   }
   try {
+    await ensureLatestServerStateRestoredBeforeAuth('login_email', { fast: true });
     const rawIdToken = String(idToken).trim();
     const claims = await verifyFirebaseGoogleIdToken(rawIdToken);
     const result = await authenticateEmailWithCloudFallback({
@@ -782,6 +1105,7 @@ app.post('/api/auth/login-email', async (req, res) => {
       ownerMemberId: result.ownerMemberId,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
       cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+      containerLifecycle: getContainerLifecycleStatus(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -799,6 +1123,7 @@ app.post('/api/auth/login', async (req, res) => {
       clientInvites?: Partial<WorkshopInvite>[];
       clientPinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
     }) ?? {};
+    await ensureLatestServerStateRestoredBeforeAuth('login_pin_or_token', { fast: true });
     if (idToken) {
       const rawIdToken = String(idToken).trim();
       const claims = await verifyFirebaseGoogleIdToken(rawIdToken);
@@ -822,6 +1147,7 @@ app.post('/api/auth/login', async (req, res) => {
         ownerMemberId: result.ownerMemberId,
         needsCloudRestore: queueEngine.getNeedsCloudRestore(),
         cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+        containerLifecycle: getContainerLifecycleStatus(),
         snapshot: result.snapshot,
       });
       return;
@@ -850,6 +1176,7 @@ app.post('/api/auth/login', async (req, res) => {
       ownerMemberId: isOwner ? result.member.id : null,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
       cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+      containerLifecycle: getContainerLifecycleStatus(),
       snapshot: result.snapshot,
     });
   } catch (err) {
@@ -860,6 +1187,7 @@ app.post('/api/auth/login', async (req, res) => {
 app.use('/api', (req, res, next) => {
   if (
     req.path === '/health' ||
+    req.path === '/keepalive' ||
     req.path === '/auth/accounts' ||
     req.path === '/auth/setup-owner-pin' ||
     req.path === '/auth/login' ||
@@ -902,7 +1230,59 @@ app.get('/api/auth/session', (req, res) => {
       ownerMemberId,
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
       cloudRestoreMode: queueEngine.getCloudRestoreMode(),
+      containerLifecycle: getContainerLifecycleStatus(),
+      sessionExp: session?.exp ?? null,
+      sessionExpiringSoon: Boolean(
+        session?.exp && session.exp - Date.now() <= SESSION_PRE_EXPIRY_REFRESH_WINDOW_MS
+      ),
       snapshot,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/runtime/lifecycle', (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  const now = Date.now();
+  const sessionExp = session?.exp ?? null;
+  const sessionRemainingMs = sessionExp ? Math.max(0, sessionExp - now) : null;
+  res.json({
+    ok: true,
+    containerLifecycle: getContainerLifecycleStatus(),
+    sessionExp,
+    sessionRemainingMs,
+    sessionExpiringSoon: Boolean(
+      sessionRemainingMs !== null && sessionRemainingMs <= SESSION_PRE_EXPIRY_REFRESH_WINDOW_MS
+    ),
+  });
+});
+
+app.post('/api/auth/refresh-session', async (req, res) => {
+  try {
+    const session = (req as AuthenticatedRequest).authSession;
+    const actorId = actorIdFromReq(req);
+    const snapshot = queueEngine.getFullSnapshot();
+    const member = snapshot.members.find((m) => m.id === actorId && m.active);
+    if (!session || !member) {
+      res.status(401).json({ error: 'Sesi tidak ditemukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    await flushBackendPersistence('token_pre_expiry_save', {
+      pushSupabase: true,
+      localSafetySnapshot: true,
+      force: true,
+    });
+    const isOwnerSession = Boolean(session.isOwnerSession || member.role === 'OWNER');
+    const ownerMemberId = session.ownerMemberId ?? (member.role === 'OWNER' ? member.id : null);
+    const nextToken = createSessionToken(member, { isOwnerSession, ownerMemberId });
+    res.json({
+      token: nextToken,
+      member,
+      isOwnerSession,
+      ownerMemberId,
+      containerLifecycle: getContainerLifecycleStatus(),
+      snapshot: queueEngine.getFullSnapshot(),
     });
   } catch (err) {
     handleRouteError(res, err);
@@ -998,6 +1378,7 @@ app.get('/api/state', (_req, res) => {
       cloudRestoreMode: queueEngine.getCloudRestoreMode(),
       storageEpoch: queueEngine.getStorageEpoch(),
       cloudRevision: queueEngine.getCloudRevision(),
+      containerLifecycle: getContainerLifecycleStatus(),
     });
   } catch (err) {
     handleRouteError(res, err);
@@ -1577,15 +1958,46 @@ app.post('/api/persistence/flush', async (req, res) => {
     return;
   }
   try {
-    const reason =
-      typeof (req.body as { reason?: unknown } | undefined)?.reason === 'string'
-        ? String((req.body as { reason: string }).reason).slice(0, 40)
-        : 'client_flush';
-    const result = await flushBackendPersistence(reason, { pushSupabase: true });
+    const body = (req.body as { reason?: unknown; force?: unknown } | undefined) ?? {};
+    const reason = typeof body.reason === 'string' ? body.reason.slice(0, 40) : 'client_flush';
+    const result = await flushBackendPersistence(reason, {
+      pushSupabase: true,
+      localSafetySnapshot: Boolean(body.force),
+      force: Boolean(body.force),
+    });
     res.json({
       ok: true,
       ...result,
       flushedAt: Date.now(),
+      containerLifecycle: getContainerLifecycleStatus(),
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/persistence/emergency-save', async (req, res) => {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session) {
+    res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+    return;
+  }
+  try {
+    const body = (req.body as { reason?: unknown } | undefined) ?? {};
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 40)
+        : 'emergency_save';
+    const result = await flushBackendPersistence(reason, {
+      pushSupabase: true,
+      localSafetySnapshot: true,
+      force: true,
+    });
+    res.json({
+      ok: true,
+      ...result,
+      savedAt: Date.now(),
+      containerLifecycle: getContainerLifecycleStatus(),
     });
   } catch (err) {
     handleRouteError(res, err);
@@ -1771,11 +2183,13 @@ app.post('/api/ssot/sync-now', async (req, res) => {
     const { reason } = (req.body as { reason?: string } | undefined) ?? {};
     const safeReason = typeof reason === 'string' && reason.trim() ? reason.trim() : 'live_1min_autobackup';
     await flushBackendPersistence(safeReason, { pushSupabase: true });
-    const payload = queueEngine.exportSystemBackupPayload();
+    const hasDurable = queueEngine.hasDurableWorkshopData();
+    const payload = hasDurable ? queueEngine.exportSystemBackupPayload() : null;
     const snapshot = queueEngine.getFullSnapshot();
     const status = getSsotLiveStorageStatus(snapshot);
     res.json({
       ok: true,
+      hasDurableData: hasDurable,
       status,
       payload,
     });
@@ -1787,32 +2201,94 @@ app.post('/api/ssot/sync-now', async (req, res) => {
 app.post('/api/ssot/pull-remote', async (req, res) => {
   try {
     const currentSnap = queueEngine.getFullSnapshot();
+    const currentFreshness = queueEngine.getSnapshotFreshness();
+    const candidates: Array<{
+      source: 'REMOTE_ENDPOINT' | 'LOCAL_SSOT_MIRROR' | 'SUPABASE_BACKUP';
+      freshness: SnapshotFreshnessMetrics;
+      payload: unknown;
+    }> = [];
+
+    const tryAdd = (
+      source: 'REMOTE_ENDPOINT' | 'LOCAL_SSOT_MIRROR' | 'SUPABASE_BACKUP',
+      rawPayload: unknown,
+      savedAtFallback?: number
+    ) => {
+      try {
+        const normalized = queueEngine.normalizePortablePayload(rawPayload);
+        const rawObj =
+          rawPayload && typeof rawPayload === 'object' ? (rawPayload as Record<string, unknown>) : {};
+        const freshness = computeSnapshotFreshness(
+          normalized.snapshot as unknown as Record<string, unknown>,
+          {
+            stateVersion: Number(rawObj.stateVersion ?? normalized.snapshot.stateVersion ?? 0) || 0,
+            cloudRevision: Number(rawObj.cloudRevision ?? normalized.snapshot.cloudRevision ?? 0) || 0,
+            savedAt: Number(rawObj.syncedAt ?? rawObj.exportedAt ?? savedAtFallback ?? 0) || 0,
+            explicitOperationalClearAt:
+              Number(
+                rawObj.explicitOperationalClearAt ??
+                  normalized.snapshot.explicitOperationalClearAt ??
+                  0
+              ) || 0,
+          }
+        );
+        const hasDurable =
+          freshness.ordersCount > 0 ||
+          freshness.durableFinanceCount > 0 ||
+          freshness.customEmailsCount > 0 ||
+          freshness.invitesCount > 0;
+        if (hasDurable) {
+          candidates.push({ source, freshness, payload: normalized });
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    };
+
     const remoteRes = await pullSsotFromRemoteEndpoint(currentSnap);
     if (remoteRes.found && remoteRes.payload) {
-      const restored = queueEngine.restorePortableBackup(actorIdFromReq(req), remoteRes.payload);
-      writeLocalSsotMirror(restored, 'remote_ssot_pull');
-      broadcastSnapshot('database:restored', restored);
-      const fullPayload = queueEngine.exportSystemBackupPayload();
-      res.json({
-        ok: true,
-        source: 'REMOTE_ENDPOINT',
-        payload: fullPayload,
-        snapshot: restored,
-        status: getSsotLiveStorageStatus(restored),
-      });
-      return;
+      tryAdd('REMOTE_ENDPOINT', remoteRes.payload);
     }
 
     const localMirror = readLocalSsotMirror();
-    if (localMirror.found && localMirror.snapshot && (localMirror.ordersCount > 0 || hasMirrorDurableStaffOrData(localMirror.snapshot))) {
-      const restored = queueEngine.restorePortableBackup(actorIdFromReq(req), {
-        snapshot: localMirror.snapshot,
-      });
-      broadcastSnapshot('database:restored', restored);
+    if (
+      localMirror.found &&
+      localMirror.snapshot &&
+      (localMirror.ordersCount > 0 || hasMirrorDurableStaffOrData(localMirror.snapshot))
+    ) {
+      tryAdd(
+        'LOCAL_SSOT_MIRROR',
+        {
+          snapshot: localMirror.snapshot,
+          stateVersion: localMirror.stateVersion,
+          cloudRevision: localMirror.cloudRevision,
+          syncedAt: localMirror.syncedAt ?? undefined,
+        },
+        localMirror.syncedAt ?? undefined
+      );
+    }
+
+    if (isSupabaseBackupConfigured()) {
+      const latest = await fetchLatestPopulatedSupabaseBackup(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID);
+      if (latest) {
+        const createdMs = Date.parse(latest.summary.createdAt) || 0;
+        tryAdd('SUPABASE_BACKUP', latest.payload, createdMs);
+      }
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => compareSnapshotFreshness(a.freshness, b.freshness));
+      const best = candidates[0];
+      const restored = isCandidateSnapshotFresher(currentFreshness, best.freshness)
+        ? queueEngine.restorePortableBackup(actorIdFromReq(req), best.payload)
+        : currentSnap;
+      if (restored !== currentSnap) {
+        writeLocalSsotMirror(restored, 'remote_ssot_pull');
+        broadcastSnapshot('database:restored', restored);
+      }
       const fullPayload = queueEngine.exportSystemBackupPayload();
       res.json({
         ok: true,
-        source: 'LOCAL_SSOT_MIRROR',
+        source: best.source,
         payload: fullPayload,
         snapshot: restored,
         status: getSsotLiveStorageStatus(restored),
@@ -1821,7 +2297,7 @@ app.post('/api/ssot/pull-remote', async (req, res) => {
     }
 
     res.status(404).json({
-      error: remoteRes.error || 'Belum ada snapshot SSOT remote atau mirror lokal yang dapat dipulihkan.',
+      error: remoteRes.error || 'Belum ada snapshot SSOT remote, Supabase, atau mirror lokal yang dapat dipulihkan.',
     });
   } catch (err) {
     handleRouteError(res, err);
@@ -3132,60 +3608,12 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 
 async function runSupabaseStartupLifecycle(): Promise<void> {
   try {
-    if (queueEngine.freshDatabaseOnBoot || !queueEngine.hasDurableWorkshopData()) {
-      const localMirror = readLocalSsotMirror();
-      if (
-        localMirror.found &&
-        localMirror.snapshot &&
-        (localMirror.ordersCount > 0 || hasMirrorDurableStaffOrData(localMirror.snapshot))
-      ) {
-        queueEngine.restoreSystemBackupPayload(
-          { snapshot: localMirror.snapshot },
-          'Auto-restore Local SSOT Mirror saat boot'
-        );
-        console.log(`[SSOT Boot Recovery] Restored ${localMirror.ordersCount} orders from local SSOT mirror.`);
-        return;
-      }
-
-      const remoteRes = await pullSsotFromRemoteEndpoint(queueEngine.getFullSnapshot());
-      if (remoteRes.found && remoteRes.payload) {
-        const rawPayload = remoteRes.payload as Record<string, unknown>;
-        const normalizedPayload =
-          rawPayload.snapshot && typeof rawPayload.snapshot === 'object'
-            ? (rawPayload as {
-                snapshot: Partial<import('./server/queueEngine').ServerStateSnapshot>;
-                pinRecords?: { memberId: string; pinHash: string; updatedAt?: number }[];
-              })
-            : {
-                snapshot: rawPayload as Partial<import('./server/queueEngine').ServerStateSnapshot>,
-              };
-        queueEngine.restoreSystemBackupPayload(
-          normalizedPayload,
-          'Auto-restore Remote Edge SSOT saat boot'
-        );
-        console.log('[SSOT Boot Recovery] Restored workshop database from Remote Edge SSOT.');
-        return;
-      }
+    const recovery = await ensureLatestServerStateRestoredBeforeAuth('boot_startup', { fast: false });
+    if (recovery.restored) {
+      return;
     }
 
-    if (!isSupabaseBackupConfigured()) return;
-    if (queueEngine.freshDatabaseOnBoot || !queueEngine.hasDurableWorkshopData()) {
-      const latest = await fetchLatestPopulatedSupabaseBackup(WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID);
-      if (
-        latest &&
-        (latest.payload.snapshot.orders.length > 0 ||
-          (latest.payload.pinRecords?.length ?? 0) > 0 ||
-          hasMirrorDurableStaffOrData(latest.payload.snapshot))
-      ) {
-        queueEngine.restoreSystemBackupPayload(
-          latest.payload,
-          `Auto-restore Supabase pasca update (${latest.summary.backupLabel})`
-        );
-        console.log(
-          `[Supabase Recovery] Restored ${latest.summary.ordersCount} orders & ${latest.payload.pinRecords?.length ?? 0} PINs from backup ${latest.summary.id}`
-        );
-      }
-    } else if (queueEngine.upgradedOnBoot) {
+    if (isSupabaseBackupConfigured() && queueEngine.upgradedOnBoot && queueEngine.hasDurableWorkshopData()) {
       const payload = queueEngine.exportSystemBackupPayload();
       const pushed = await pushSupabaseBackup({
         workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
@@ -3196,7 +3624,9 @@ async function runSupabaseStartupLifecycle(): Promise<void> {
       });
       if (pushed.ok) {
         lastSupabaseAutoSyncAt = Date.now();
-        console.log(`[Supabase Pre-Update Backup] Saved snapshot ${pushed.backup.id} (${pushed.backup.ordersCount} orders)`);
+        console.log(
+          `[Supabase Pre-Update Backup] Saved snapshot ${pushed.backup.id} (${pushed.backup.ordersCount} orders)`
+        );
       }
     }
   } catch {
@@ -3248,20 +3678,24 @@ async function startServer() {
     });
   }
 
-  // Periodic background overdue, reminder & idle persistence scanner (60s)
+  // Periodic background overdue scanner (60s), live SSOT auto-backup & container pre-expiry guard (30s)
+  let scannerTick = 0;
   const backgroundScannerTimer = setInterval(() => {
-    try {
-      const result = queueEngine.scanOverdueAndReminders('QUEUE_DELTA');
-      if (result.createdCount > 0) {
-        broadcastSnapshot('alerts:scan', result.snapshot);
+    scannerTick += 1;
+    if (scannerTick % 2 === 0) {
+      try {
+        const result = queueEngine.scanOverdueAndReminders('QUEUE_DELTA');
+        if (result.createdCount > 0) {
+          broadcastSnapshot('alerts:scan', result.snapshot);
+        }
+      } catch {
+        // Ignore background scan failure
       }
-    } catch {
-      // Ignore background scan failure
     }
 
-    // 1-Minute Live Auto-Backup & Single Source of Truth (SSOT) flush
     const now = Date.now();
     const currentVersion = queueEngine.getStateVersion();
+    const lifecycle = getContainerLifecycleStatus();
     const isDirty =
       currentVersion > lastCheckpointedStateVersion ||
       currentVersion > lastSupabaseSyncedVersion ||
@@ -3272,27 +3706,105 @@ async function startServer() {
       isIdle &&
       now - lastIdleSafetyBackupAt >= 15 * 60_000;
 
+    if (lifecycle.expiringSoon && (isDirty || now - lastPreExpiryBroadcastAt >= 120_000)) {
+      broadcastUrgentContainerSave('container_pre_expiry');
+      void flushBackendPersistence('container_pre_expiry', {
+        pushSupabase: true,
+        localSafetySnapshot: true,
+        force: true,
+      });
+      return;
+    }
+
     if (isDirty) {
       void flushBackendPersistence('live_1min_autobackup', {
         pushSupabase: true,
         localSafetySnapshot: shouldRefreshLocalSafety,
       });
     }
-  }, 60_000);
+  }, 30_000);
+
+  // 24-hour external keep-alive self-warm pulse (runs every 4 minutes while container stays within 24h target)
+  const keepAliveTimer = setInterval(() => {
+    if (isShuttingDown) return;
+    const lifecycle = getContainerLifecycleStatus();
+    if (lifecycle.uptimeMs >= CONTAINER_LIFETIME_MS) {
+      lastKeepAliveStatus = 'target_window_reached';
+      return;
+    }
+
+    const koyebDomain = process.env.KOYEB_PUBLIC_DOMAIN?.trim();
+    const rawCandidate =
+      process.env.RESHOES_KEEPALIVE_URL?.trim() ||
+      process.env.RENDER_EXTERNAL_URL?.trim() ||
+      (koyebDomain ? `https://${koyebDomain.replace(/^https?:\/\//i, '')}` : '') ||
+      process.env.APP_URL?.trim() ||
+      lastKnownPublicOrigin ||
+      process.env.VITE_SERVER_URL?.trim() ||
+      '';
+    if (!rawCandidate || !/^https:\/\//i.test(rawCandidate)) {
+      lastKeepAliveStatus = 'local_only';
+      return;
+    }
+
+    let pingUrl: string;
+    try {
+      const parsed = new URL(rawCandidate);
+      pingUrl = `${parsed.origin}/api/keepalive`;
+    } catch {
+      lastKeepAliveStatus = 'invalid_url';
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5_000);
+    void fetch(pingUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { 'x-reshoes-keepalive': '1' },
+      signal: controller.signal,
+    })
+      .then((resp) => {
+        lastKeepAlivePingAt = Date.now();
+        if (resp.status >= 200 && resp.status < 300) {
+          lastKeepAliveStatus = 'ok';
+        } else if (resp.status >= 300 && resp.status < 400) {
+          lastKeepAliveStatus = 'private_preview_proxy';
+        } else {
+          lastKeepAliveStatus = `http_${resp.status}`;
+        }
+      })
+      .catch(() => {
+        lastKeepAliveStatus = 'network_unreachable';
+      })
+      .finally(() => {
+        clearTimeout(timeout);
+      });
+  }, KEEPALIVE_PING_INTERVAL_MS);
 
   const handleGracefulShutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
     clearInterval(backgroundScannerTimer);
+    clearInterval(keepAliveTimer);
+    if (localMirrorFlushTimer) {
+      clearTimeout(localMirrorFlushTimer);
+      localMirrorFlushTimer = null;
+    }
     if (supabaseSyncTimer) {
       clearTimeout(supabaseSyncTimer);
       supabaseSyncTimer = null;
     }
     console.log(`[ReShoes Shutdown] ${signal} diterima — melakukan flush database & backup sebelum berhenti...`);
+    broadcastUrgentContainerSave('shutdown');
     try {
       await Promise.race([
-        flushBackendPersistence('shutdown', { pushSupabase: true }),
-        new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
+        flushBackendPersistence('shutdown', {
+          pushSupabase: true,
+          localSafetySnapshot: true,
+          force: true,
+        }),
+        new Promise<void>((resolve) => setTimeout(resolve, 6_000)),
       ]);
     } catch {
       // Non-blocking shutdown flush

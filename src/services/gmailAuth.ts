@@ -214,19 +214,46 @@ function formatGoogleSignInError(err: unknown): Error {
   return new Error('Gagal menghubungkan akun Gmail di perangkat.');
 }
 
-function isJwtExpiringSoon(jwt: string, bufferSeconds = 300): boolean {
+export function getJwtRemainingMs(token: string): number | null {
   try {
-    const parts = jwt.split('.');
-    if (parts.length !== 3) return true;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const json = atob(base64);
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.trim().split('.');
+    let payloadSeg: string | null = null;
+    if (parts.length === 3) {
+      payloadSeg = parts[1] ?? null;
+    } else if (parts.length === 2) {
+      payloadSeg = parts[0] ?? null;
+    }
+    if (!payloadSeg) return null;
+    const base64 = payloadSeg.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const json = atob(padded);
     const payload = JSON.parse(json) as { exp?: number };
-    if (!payload.exp || typeof payload.exp !== 'number') return true;
-    const nowSec = Math.floor(Date.now() / 1000);
-    return payload.exp <= nowSec + bufferSeconds;
+    if (!payload.exp || typeof payload.exp !== 'number') return null;
+    const expMs = payload.exp < 1e12 ? payload.exp * 1000 : payload.exp;
+    return Math.max(0, expMs - Date.now());
   } catch {
-    return true;
+    return null;
   }
+}
+
+export async function getCurrentFirebaseTokenRemainingMs(): Promise<number | null> {
+  if (isAndroidGoogleBridgeAvailable()) return null;
+  try {
+    const user = firebaseAuth.currentUser;
+    if (!user) return null;
+    const token = await user.getIdToken(false);
+    if (!token) return null;
+    return getJwtRemainingMs(token);
+  } catch {
+    return null;
+  }
+}
+
+function isJwtExpiringSoon(jwt: string, bufferSeconds = 300): boolean {
+  const remaining = getJwtRemainingMs(jwt);
+  if (remaining === null) return true;
+  return remaining <= bufferSeconds * 1000;
 }
 
 export async function getCurrentGmailLoginProof(forceRefresh = false): Promise<GmailLoginProof | null> {
