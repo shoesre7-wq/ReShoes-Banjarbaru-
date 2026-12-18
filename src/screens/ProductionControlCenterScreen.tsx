@@ -9,6 +9,7 @@ import {
   Filter,
   History,
   Layers,
+  LockOpen,
   PauseCircle,
   PlayCircle,
   RotateCcw,
@@ -88,6 +89,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
     scanOverdueAlerts,
     supervisorOverrideQueue,
     supervisorHoldRelease,
+    ownerUnlockQueueTask,
     reviewHoldRequest,
     updateShoeDeadline,
     reassignAssignment,
@@ -132,6 +134,8 @@ export const ProductionControlCenterScreen: React.FC = () => {
   const [holdReviewNote, setHoldReviewNote] = useState<Record<string, string>>({});
 
   const [techHistoryTarget, setTechHistoryTarget] = useState<Technician | null>(null);
+  const [ownerUnlockTarget, setOwnerUnlockTarget] = useState<WorkAssignment | null>(null);
+  const [ownerUnlockReason, setOwnerUnlockReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -762,6 +766,23 @@ export const ProductionControlCenterScreen: React.FC = () => {
                             </button>
                           )}
 
+                          {isOwner &&
+                            focalTask &&
+                            focalTask.status !== 'APPROVED' &&
+                            (isHeld || focalTask.status === 'LOCKED' || focalTask.status === 'WAITING') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOwnerUnlockTarget(focalTask);
+                                  setOwnerUnlockReason('');
+                                }}
+                                className="inline-flex items-center gap-1 rounded-xl border border-[var(--brand-gold)]/70 bg-[var(--brand-gold)]/20 px-2.5 py-1.5 text-xs font-extrabold text-[var(--text-primary)] hover:bg-[var(--brand-gold)]/30"
+                              >
+                                <LockOpen className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
+                                Buka Kunci Antrean
+                              </button>
+                            )}
+
                           {shoe.status !== 'COMPLETED' && (
                             <button
                               type="button"
@@ -816,6 +837,10 @@ export const ProductionControlCenterScreen: React.FC = () => {
                       <div className="flex flex-wrap gap-2 border-t border-[var(--divider-subtle)] pt-2.5">
                         {tasks.map((t) => {
                           const badge = getStatusToneAndLabel(t.status);
+                          const canOwnerUnlockStage =
+                            isOwner &&
+                            t.status !== 'APPROVED' &&
+                            (isHeld || t.status === 'LOCKED' || t.status === 'WAITING');
                           return (
                             <div
                               key={t.id}
@@ -824,8 +849,22 @@ export const ProductionControlCenterScreen: React.FC = () => {
                               <span className="font-mono-num font-bold text-[var(--text-muted)]">#{t.queueNumber ?? 1}</span>
                               <span className="font-bold">{t.stageName}</span>
                               <StatusBadge label={badge.label} tone={badge.tone} />
+                              {t.ownerForceUnlocked && <StatusBadge label="Dibuka Owner" tone="gold" />}
                               {t.technicianName && (
                                 <span className="text-[var(--text-secondary)]">({t.technicianName})</span>
+                              )}
+                              {canOwnerUnlockStage && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOwnerUnlockTarget(t);
+                                    setOwnerUnlockReason('');
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/20 px-1.5 py-0.5 text-[10px] font-extrabold text-[var(--text-primary)] hover:bg-[var(--brand-gold)]/30"
+                                >
+                                  <LockOpen className="h-2.5 w-2.5 text-[var(--brand-gold)]" />
+                                  Buka Kunci
+                                </button>
                               )}
                             </div>
                           );
@@ -901,6 +940,21 @@ export const ProductionControlCenterScreen: React.FC = () => {
                           Ubah Urutan
                         </button>
                       )}
+                      {isOwner &&
+                        asg.status !== 'APPROVED' &&
+                        (isHeld || asg.status === 'LOCKED' || asg.status === 'WAITING') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOwnerUnlockTarget(asg);
+                              setOwnerUnlockReason('');
+                            }}
+                            className="inline-flex items-center gap-1 rounded-xl border border-[var(--brand-gold)]/70 bg-[var(--brand-gold)]/20 px-2.5 py-1.5 text-xs font-extrabold text-[var(--text-primary)] hover:bg-[var(--brand-gold)]/30"
+                          >
+                            <LockOpen className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
+                            Buka Kunci Antrean
+                          </button>
+                        )}
                       {shoe && (
                         <button
                           type="button"
@@ -1463,6 +1517,74 @@ export const ProductionControlCenterScreen: React.FC = () => {
               Simpan Tenggat Baru
             </button>
           </div>
+        )}
+      </ModalDialog>
+
+      {/* MODAL: Owner Unlock Queue Work Lock */}
+      <ModalDialog
+        open={Boolean(ownerUnlockTarget)}
+        onClose={() => setOwnerUnlockTarget(null)}
+        title={`Buka Kunci Pengerjaan Antrean · ${ownerUnlockTarget?.shoeCode ?? ''}`}
+        subtitle={
+          ownerUnlockTarget
+            ? `Hak Khusus Owner · Tahap ${ownerUnlockTarget.stageName} (${ASSIGNMENT_STATUS_LABELS[ownerUnlockTarget.status]})`
+            : ''
+        }
+        maxWidthClass="max-w-md"
+      >
+        {ownerUnlockTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const res = await ownerUnlockQueueTask({
+                  assignmentId: ownerUnlockTarget.id,
+                  reason: ownerUnlockReason.trim() || undefined,
+                });
+                if (res.ok) {
+                  setOwnerUnlockTarget(null);
+                  setOwnerUnlockReason('');
+                }
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+            className="space-y-4"
+          >
+            <div className="rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--brand-gold)]/10 p-3 text-xs text-[var(--text-primary)]">
+              Membuka kunci antrean akan langsung mengaktifkan tahap <strong>{ownerUnlockTarget.stageName}</strong> menjadi{' '}
+              <strong>Siap Diambil</strong> dan melepas status Hold/Blocked jika ada.
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Alasan Owner (Opsional)</label>
+              <textarea
+                rows={3}
+                value={ownerUnlockReason}
+                onChange={(e) => setOwnerUnlockReason(e.target.value)}
+                placeholder="Contoh: Prioritas khusus Owner / lanjut pengerjaan paralel."
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs outline-none focus:border-[var(--primary)]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setOwnerUnlockTarget(null)}
+                className="rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5C744] px-4 py-2 text-xs font-extrabold text-[#031827] hover:bg-[#E7B83F] disabled:opacity-50"
+              >
+                <LockOpen className="h-3.5 w-3.5" />
+                {submitting ? 'Membuka Kunci...' : 'Konfirmasi Buka Kunci'}
+              </button>
+            </div>
+          </form>
         )}
       </ModalDialog>
     </div>

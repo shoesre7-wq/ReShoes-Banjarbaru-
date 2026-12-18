@@ -17,6 +17,14 @@ export const SERVICE_CODE_LABELS: Record<ServiceCode, string> = {
   SWAP_SOLE: 'Swap Sole',
 };
 
+export function getServiceCategoryLabel(
+  code: ServiceCode,
+  workflowCategoryLabels?: Partial<Record<ServiceCode, string>> | null
+): string {
+  const custom = workflowCategoryLabels?.[code]?.trim();
+  return custom || SERVICE_CODE_LABELS[code] || code;
+}
+
 export type OrderStatus = 'OPEN' | 'IN_PROGRESS' | 'COMPLETED' | 'ARCHIVED';
 
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
@@ -431,13 +439,20 @@ export const TECHNICIAN_LEVEL_LABELS: Record<TechnicianLevelCode, string> = {
   SPECIALIST: 'Specialist',
 };
 
-export type WagePolicyMethod = 'STAGE_BASED' | 'TECHNICIAN_BASED' | 'HYBRID';
+export type WagePolicyMethod =
+  | 'STAGE_BASED'
+  | 'TECHNICIAN_BASED'
+  | 'HYBRID'
+  | 'PERCENTAGE_OF_PRICE';
 
 export const WAGE_POLICY_METHOD_LABELS: Record<WagePolicyMethod, string> = {
   STAGE_BASED: 'Stage-Based (Tarif Tahapan)',
   TECHNICIAN_BASED: 'Technician-Based (Tarif Level Teknisi)',
   HYBRID: 'Hybrid (Kombinasi Tahap + Level)',
+  PERCENTAGE_OF_PRICE: 'Persentase Harga Layanan (%)',
 };
+
+export type TemplateWageCalculationMode = 'FIXED_RP' | 'PERCENT_OF_PRICE';
 
 export type EarningApprovalStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'PAID';
 
@@ -462,6 +477,8 @@ export interface ServiceStageConfig {
   description: string;
   orderIndex: number;
   tariffRp: number;
+  /** Persentase upah dari harga layanan POS pada tahap ini (opsional, digunakan saat mode persentase) */
+  tariffPct?: number;
   estimatedMinutes: number;
   requiredSkill: ServiceCode;
   requirePhotoBefore: boolean;
@@ -474,8 +491,16 @@ export interface ServiceStageConfig {
 export interface ServiceTemplate {
   id: string;
   code: ServiceCode;
+  /** Nama kategori alur kerja yang dapat diedit / disinkronkan dengan template */
+  categoryName?: string | null;
   name: string;
   description?: string | null;
+  /** Mode perhitungan upah template: FIXED_RP (default) atau PERCENT_OF_PRICE (misal 40% dari harga layanan) */
+  wageCalculationMode?: TemplateWageCalculationMode;
+  /** Total persentase upah teknisi dari harga layanan POS (misal 40 = 40%) */
+  wagePricePct?: number;
+  /** Cara pembagian persentase ke tahapan aktif */
+  wagePctSplitMode?: 'EQUAL' | 'CUSTOM_STAGE_PCT';
   version: number;
   active: boolean;
   stageConfigs: ServiceStageConfig[];
@@ -489,6 +514,8 @@ export interface MasterServiceItem {
   groupName: string;
   financialCategory: FinancialCategory;
   workshopServiceCode: ServiceCode;
+  /** Referensi langsung ke template alur kerja spesifik yang dikonfigurasi */
+  templateId?: string | null;
   defaultPosPriceRp: number;
   defaultDirectMaterialCostRp: number;
   isAddon?: boolean;
@@ -562,6 +589,10 @@ export interface Order {
   paymentMethod?: string | null;
   orderSource: OrderSource;
   recognizedAtMillis?: number | null;
+  version?: number;
+  updatedBy?: string | null;
+  deletedAt?: number | null;
+  syncStatus?: string | null;
 }
 
 export type ShoeQueueStatus = 'ACTIVE' | 'HOLD' | 'BLOCKED' | 'COMPLETED';
@@ -618,6 +649,10 @@ export interface Shoe {
   lastStageTransitionAtMillis?: number | null;
   isExpressPriority?: boolean;
   priorityReason?: string | null;
+  version?: number;
+  updatedBy?: string | null;
+  deletedAt?: number | null;
+  syncStatus?: string | null;
 }
 
 export interface WorkAssignment {
@@ -629,12 +664,16 @@ export interface WorkAssignment {
   shoeSummary?: string | null;
   serviceCode: ServiceCode;
   serviceName: string;
+  templateId?: string | null;
   stageCode: string;
   stageName: string;
   stageOrder: number;
   requiredSkill: ServiceCode;
   estimatedMinutes: number;
   wageSnapshotRp: number;
+  wageSourceMode?: 'POLICY' | 'PERCENT_OF_PRICE';
+  wagePercentSnapshot?: number | null;
+  serviceLinePriceRp?: number | null;
   requireQc: boolean;
   requirePhotoBefore: boolean;
   requirePhotoProcess: boolean;
@@ -656,35 +695,73 @@ export interface WorkAssignment {
   startedAtMillis?: number | null;
   completedAtMillis?: number | null;
   approvedAtMillis?: number | null;
+  ownerForceUnlocked?: boolean;
+  ownerUnlockedById?: string | null;
+  ownerUnlockedByName?: string | null;
+  ownerUnlockedAtMillis?: number | null;
+  ownerUnlockReason?: string | null;
   createdAt: number;
   updatedAt: number;
+  version?: number;
+  updatedBy?: string | null;
+  deletedAt?: number | null;
+  syncStatus?: string | null;
 }
+
+export type MediaUploadStatus =
+  | 'LOCAL_PENDING'
+  | 'WAITING_UPLOAD'
+  | 'UPLOADING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'RETRYING'
+  | 'CANCELLED';
+
+export type MediaVariant = 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL';
 
 export interface WorkPhoto {
   id: string;
+  photoId?: string;
   assignmentId: string;
   shoeId?: string | null;
   shoeCode?: string | null;
   photoType: PhotoType;
   imageDataUrl: string;
+  thumbnailUrl?: string | null;
+  mediumUrl?: string | null;
+  originalUrl?: string | null;
+  uploadStatus?: MediaUploadStatus;
+  driveFileId?: string | null;
+  checksumSha256?: string | null;
   caption?: string | null;
   uploadedById: string;
   uploadedByName: string;
   fileSizeBytes: number;
+  version?: number;
+  updatedAt?: number;
   createdAt: number;
 }
 
 export interface OrderPhoto {
   id: string;
+  photoId?: string;
   orderId: string;
   shoeId?: string | null;
   docType: OrderPhotoDocType;
   imageDataUrl: string;
+  thumbnailUrl?: string | null;
+  mediumUrl?: string | null;
+  originalUrl?: string | null;
+  uploadStatus?: MediaUploadStatus;
+  driveFileId?: string | null;
+  checksumSha256?: string | null;
   isPrimary: boolean;
   caption?: string | null;
   uploadedById: string;
   uploadedByName: string;
   fileSizeBytes: number;
+  version?: number;
+  updatedAt?: number;
   createdAt: number;
 }
 
@@ -712,6 +789,8 @@ export interface TechnicianEarning {
   technicianLevel?: TechnicianLevelCode;
   wageMethod?: WagePolicyMethod;
   wageRateSnapshotRp?: number;
+  wagePercentSnapshot?: number | null;
+  serviceLinePriceRp?: number | null;
   approvalStatus?: EarningApprovalStatus;
   assignmentId: string;
   shoeId: string;
@@ -818,6 +897,8 @@ export interface SystemSettings {
   wagePolicyMethod?: WagePolicyMethod;
   levelRatesRp?: Record<TechnicianLevelCode, number>;
   hybridStageSharePct?: number;
+  defaultPriceWagePct?: number;
+  workflowCategoryLabels?: Partial<Record<ServiceCode, string>>;
   deadlineWarningHours?: number;
   deadlineCriticalHours?: number;
   slaIncludeHoldTime?: boolean;
@@ -967,6 +1048,7 @@ export interface ShoeServiceLine {
   serviceCatalogCode: string;
   catalogDisplayName: string;
   serviceCode: ServiceCode;
+  templateId?: string | null;
   financialCategory: FinancialCategory;
   posPriceRp: number;
   directMaterialCostRp: number;
@@ -981,6 +1063,7 @@ export interface NewShoeInput {
   color: string;
   material: string;
   serviceCode: ServiceCode;
+  templateId?: string | null;
   initialConditionNotes: string;
   serviceCatalogCode: string;
   catalogDisplayName: string;
@@ -1061,7 +1144,21 @@ export type ProductionNotificationType =
   | 'HOLD'
   | 'HOLD_APPROVED'
   | 'HOLD_REJECTED'
-  | 'QC_APPROVED';
+  | 'QC_APPROVED'
+  | 'ATTENDANCE_CHECKIN'
+  | 'ATTENDANCE_LATE'
+  | 'ATTENDANCE_ABSENT_ALERT'
+  | 'ATTENDANCE_GPS_ALERT'
+  | 'ATTENDANCE_LEAVE'
+  | 'ATTENDANCE_CORRECTION'
+  | 'ATTENDANCE_PENALTY'
+  | 'KAS_DAPUR_INCOME'
+  | 'KAS_DAPUR_EXPENSE'
+  | 'KAS_DAPUR_REQUEST'
+  | 'KAS_DAPUR_APPROVED'
+  | 'KAS_DAPUR_LOW_BALANCE'
+  | 'KAS_DAPUR_LIMIT_ALERT'
+  | 'KAS_DAPUR_UNRECONCILED';
 
 export const PRODUCTION_NOTIFICATION_LABELS: Record<ProductionNotificationType, string> = {
   NEW_ORDER: 'Order Baru',
@@ -1074,6 +1171,20 @@ export const PRODUCTION_NOTIFICATION_LABELS: Record<ProductionNotificationType, 
   HOLD_APPROVED: 'Hold Disetujui',
   HOLD_REJECTED: 'Hold Ditolak',
   QC_APPROVED: 'QC Disetujui',
+  ATTENDANCE_CHECKIN: 'Absen Masuk',
+  ATTENDANCE_LATE: 'Terlambat Absen',
+  ATTENDANCE_ABSENT_ALERT: 'Potensi Mangkir',
+  ATTENDANCE_GPS_ALERT: 'Peringatan GPS',
+  ATTENDANCE_LEAVE: 'Pengajuan Izin/Cuti',
+  ATTENDANCE_CORRECTION: 'Koreksi Absensi',
+  ATTENDANCE_PENALTY: 'Denda Absensi',
+  KAS_DAPUR_INCOME: 'Pemasukan Kas Dapur',
+  KAS_DAPUR_EXPENSE: 'Pengeluaran Kas Dapur',
+  KAS_DAPUR_REQUEST: 'Pengajuan Kas Dapur',
+  KAS_DAPUR_APPROVED: 'Kas Dapur Disetujui',
+  KAS_DAPUR_LOW_BALANCE: 'Saldo Kas Minimum',
+  KAS_DAPUR_LIMIT_ALERT: 'Melebihi Batas Kas',
+  KAS_DAPUR_UNRECONCILED: 'Kas Belum Rekonsiliasi',
 };
 
 export interface ProductionNotification {
@@ -1354,7 +1465,11 @@ export type AppScreenId =
   | 'uwsae_audit'
   | 'system_architecture'
   | 'company_vision_mission'
-  | 'sop_library';
+  | 'sop_library'
+  | 'hr_management'
+  | 'absensi_saya'
+  | 'kas_dapur'
+  | 'report_center';
 
 export interface ShoeUpdateInput {
   id: string;
@@ -1952,6 +2067,26 @@ export interface PersistedState {
   marketingEconomicAnalyses?: MarketingEconomicFrameworkReport[];
   // All-Role Company SOP Library (Google Drive backed)
   sopDocuments?: SopLibraryDocument[];
+  // MODUL 1: HRIS & Attendance Management System + GPS Tracking
+  attendanceSettings?: AttendanceSettings;
+  attendanceRateHistory?: AttendanceRateChangeLog[];
+  workSchedules?: WorkSchedule[];
+  workScheduleAssignments?: WorkScheduleAssignment[];
+  holidayCalendar?: HolidayCalendarItem[];
+  attendanceRecords?: AttendanceRecord[];
+  attendanceLocationLogs?: AttendanceLocationLog[];
+  attendanceLeaves?: AttendanceLeaveRequest[];
+  attendanceCorrections?: AttendanceCorrectionRequest[];
+  attendancePenalties?: AttendancePenalty[];
+  attendancePenaltyPayments?: AttendancePenaltyPayment[];
+  attendanceMonthlyLocks?: AttendanceMonthlySummary[];
+  // MODUL 2: Kas Dapur & Internal Cash Management
+  kasDapurSettings?: KasDapurSettings;
+  kasDapurCategories?: KasDapurCategory[];
+  kasDapurTransactions?: KasDapurTransaction[];
+  kasDapurAttachments?: KasDapurAttachment[];
+  kasDapurExpenseRequests?: KasDapurExpenseRequest[];
+  kasDapurReconciliations?: KasDapurReconciliation[];
 }
 
 // =========================================================================
@@ -2321,6 +2456,752 @@ export interface MarketingEconomicFrameworkReport {
   groundedSources: EconomicGroundedSource[];
 }
 
+export type SyncOperationType = 'INSERT' | 'UPDATE' | 'DELETE';
 
+export type SyncEntityType =
+  | 'ORDER'
+  | 'SHOE'
+  | 'ASSIGNMENT'
+  | 'WORK_PHOTO'
+  | 'ORDER_PHOTO'
+  | 'MEDIA_ASSET'
+  | 'PAYMENT'
+  | 'QC_INSPECTION'
+  | 'EARNING'
+  | 'HOLD_REQUEST'
+  | 'NOTIFICATION'
+  | 'SYSTEM_KV';
 
+export interface MediaAsset {
+  photoId: string;
+  transactionId: string;
+  orderId: string;
+  shoeId?: string | null;
+  assignmentId?: string | null;
+  entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO' | 'GENERAL';
+  stageType: string;
+  ownerId: string;
+  ownerName: string;
+  fileName: string;
+  checksumSha256: string;
+  originalFileId: string | null;
+  thumbnailFileId: string | null;
+  mediumFileId: string | null;
+  mimeType: string;
+  fileSize: number;
+  thumbnailSize: number;
+  mediumSize: number;
+  imageWidth: number;
+  imageHeight: number;
+  uploadStatus: MediaUploadStatus;
+  idempotencyKey?: string | null;
+  retryCount: number;
+  lastError?: string | null;
+  thumbnailUrl: string;
+  mediumUrl: string;
+  originalUrl: string;
+  driveWebViewLink?: string | null;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;
+}
 
+export interface SyncChangeRecord {
+  changeId: number;
+  entityType: SyncEntityType;
+  recordId: string;
+  operation: SyncOperationType;
+  version: number;
+  updatedBy: string | null;
+  actorName?: string | null;
+  payload: Record<string, unknown> | null;
+  createdAt: number;
+}
+
+export interface SyncCursorInfo {
+  deviceId: string;
+  memberId: string | null;
+  memberName: string | null;
+  role: AppRole | string | null;
+  lastCursor: number;
+  lastSyncAt: number | null;
+  lastDurationMs: number;
+  bytesTransferred: number;
+  connectionStatus: 'ONLINE' | 'OFFLINE' | 'SYNCING' | 'ERROR';
+  pendingLocalChanges: number;
+  pendingMediaUploads: number;
+  failedMediaUploads: number;
+  lastError?: string | null;
+  updatedAt: number;
+}
+
+export interface SyncConflictRecord {
+  id: string;
+  entityType: SyncEntityType;
+  recordId: string;
+  actorId: string;
+  actorName: string;
+  expectedVersion: number;
+  serverVersion: number;
+  resolution: 'REJECTED_CONFLICT' | 'MERGED_SAFE_FIELDS' | 'SERVER_AUTHORITATIVE';
+  conflictFields: string[];
+  createdAt: number;
+}
+
+export type SyncHealthColor = 'GREEN' | 'YELLOW' | 'RED';
+
+export interface SyncDashboardSummary {
+  healthStatus: SyncHealthColor;
+  healthLabel: string;
+  healthReason: string;
+  latestCursor: number;
+  totalChangesLogged: number;
+  last24hChangesCount: number;
+  lastSyncAt: number | null;
+  avgSyncDurationMs: number;
+  p95SyncDurationMs: number;
+  totalBytesTransferred24h: number;
+  databaseStats: {
+    engine: string;
+    walMode: boolean;
+    dbSizeBytes: number;
+    ordersCount: number;
+    shoesCount: number;
+    assignmentsCount: number;
+    inlineBase64PhotosRemaining: number;
+    indexesCount: number;
+  };
+  mediaStats: {
+    totalAssets: number;
+    completedCount: number;
+    driveSyncedCount: number;
+    localPendingCount: number;
+    waitingUploadCount: number;
+    uploadingCount: number;
+    retryingCount: number;
+    failedCount: number;
+    cancelledCount: number;
+    deduplicatedCount: number;
+    totalOriginalBytes: number;
+    totalThumbnailBytes: number;
+    totalMediumBytes: number;
+    bandwidthSavedPct: number;
+  };
+  googleDriveStatus: {
+    folderHierarchy: string;
+    authMode: string;
+    driveSyncedAssets: number;
+    pendingDriveMirrorAssets: number;
+  };
+  devices: SyncCursorInfo[];
+  recentConflicts: SyncConflictRecord[];
+  recentSyncLogs: Array<{
+    id: string;
+    deviceId: string;
+    memberId: string | null;
+    syncType: string;
+    cursorFrom: number;
+    cursorTo: number;
+    changesCount: number;
+    bytesTransferred: number;
+    durationMs: number;
+    status: string;
+    errorMessage?: string | null;
+    createdAt: number;
+  }>;
+  recentMediaAssets: MediaAsset[];
+  hourlyTransferSeries: Array<{
+    label: string;
+    changes: number;
+    bytesKb: number;
+    avgDurationMs: number;
+  }>;
+}
+
+export interface OfflineMutationRecord {
+  id: string;
+  idempotencyKey: string;
+  mutationType:
+    | 'CREATE_ORDER'
+    | 'ADD_PAYMENT'
+    | 'CLAIM_TASK'
+    | 'START_TASK'
+    | 'COMPLETE_TASK'
+    | 'UPDATE_ORDER_STATUS'
+    | 'DELTA_PUSH';
+  endpoint: string;
+  method: 'POST' | 'PATCH' | 'PUT';
+  payload: Record<string, unknown>;
+  expectedVersion?: number;
+  recordId?: string;
+  status: 'PENDING' | 'SYNCING' | 'CONFLICT' | 'FAILED' | 'COMPLETED';
+  retryCount: number;
+  nextRetryAt: number;
+  lastError?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MediaUploadQueueItem {
+  photoId: string;
+  idempotencyKey: string;
+  entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO';
+  transactionId: string;
+  orderId: string;
+  shoeId?: string | null;
+  assignmentId?: string | null;
+  stageType: string;
+  caption?: string | null;
+  fileName: string;
+  mimeType: string;
+  checksumSha256: string;
+  imageWidth: number;
+  imageHeight: number;
+  fileSize: number;
+  thumbnailSize: number;
+  mediumSize: number;
+  thumbnailBlob?: Blob | null;
+  mediumBlob?: Blob | null;
+  originalBlob?: Blob | null;
+  localPreviewUrl?: string | null;
+  status: MediaUploadStatus;
+  progressPct: number;
+  retryCount: number;
+  nextRetryAt: number;
+  lastError?: string | null;
+  driveUploaded: boolean;
+  originalFileId?: string | null;
+  thumbnailFileId?: string | null;
+  mediumFileId?: string | null;
+  driveWebViewLink?: string | null;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+// =========================================================================
+// MODUL 1: HRIS & ATTENDANCE MANAGEMENT SYSTEM + GPS TRACKING
+// =========================================================================
+
+export type AttendanceStatus =
+  | 'PRESENT'
+  | 'LATE'
+  | 'POTENTIAL_ABSENT'
+  | 'ABSENT_WITHOUT_NOTICE'
+  | 'LEAVE_PERMIT'
+  | 'SICK'
+  | 'ANNUAL_LEAVE'
+  | 'WEEKLY_OFF'
+  | 'PUBLIC_HOLIDAY'
+  | 'PENDING_VERIFICATION';
+
+export type AttendanceApprovalStatus =
+  | 'AUTO_RECORDED'
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'OVERRIDDEN_BY_OWNER';
+
+export type GpsVerificationStatus =
+  | 'VALID'
+  | 'OUT_OF_RADIUS'
+  | 'LOW_ACCURACY'
+  | 'MOCK_LOCATION'
+  | 'GPS_OFF'
+  | 'NEEDS_REVIEW';
+
+export type GpsSuspicionLevel = 'LOW' | 'MEDIUM' | 'HIGH';
+
+export type PenaltySchemeType = 'PER_MINUTE' | 'FLAT_PER_LATE' | 'TIERED' | 'ABSENT_FLAT';
+
+export type PenaltyRoundingMode = 'ACTUAL_MINUTES' | 'CEIL_5_MIN' | 'CEIL_15_MIN';
+
+export type PenaltyWorkflowStatus =
+  | 'DETECTED'
+  | 'PENDING_REVIEW'
+  | 'APPROVED'
+  | 'DISPUTED'
+  | 'WAIVED'
+  | 'COLLECTED'
+  | 'RECONCILED';
+
+export type PenaltyPaymentMethod = 'CASH_TO_KAS_DAPUR' | 'TRANSFER_TO_KAS_DAPUR' | 'DIRECT_OWNER_SETTLEMENT';
+
+export type LeaveRequestType = 'IZIN' | 'SAKIT' | 'CUTI_TAHUNAN' | 'PULANG_CEPAT';
+
+export type LeaveRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+
+export type AttendanceCorrectionType =
+  | 'FORGOT_CHECK_IN'
+  | 'WRONG_CHECK_IN_TIME'
+  | 'ADD_CHECK_OUT'
+  | 'GPS_ISSUE'
+  | 'STATUS_FIX';
+
+export type CalendarDayColor =
+  | 'GREEN'
+  | 'YELLOW'
+  | 'RED'
+  | 'BLUE'
+  | 'PURPLE'
+  | 'GRAY'
+  | 'ORANGE';
+
+export interface AttendanceTierRule {
+  id: string;
+  label: string;
+  minMinutesLate: number;
+  maxMinutesLate: number | null;
+  penaltyAmountRp: number;
+}
+
+export interface AttendanceSettings {
+  id: string;
+  workshopName: string;
+  workshopAddress: string;
+  officeLatitude: number;
+  officeLongitude: number;
+  allowedRadiusMeters: number;
+  maxGpsAccuracyMeters: number;
+  gpsRequiredOnCheckIn: boolean;
+  gpsOptionalOnCheckOut: boolean;
+  allowOutOfRadiusWithNote: boolean;
+  blockCheckInOutOfRadius: boolean;
+  allowCheckOut: boolean;
+  autoMarkMissingCheckOutLabel: boolean;
+  defaultStartTime: string; // HH:mm
+  defaultEndTime: string; // HH:mm
+  lateGraceMinutes: number;
+  lateRoundingMode: PenaltyRoundingMode;
+  penaltySchemeType: PenaltySchemeType;
+  latePenaltyPerMinuteRp: number;
+  latePenaltyFlatRp: number;
+  absentPenaltyPerDayRp: number;
+  latePenaltyTiers: AttendanceTierRule[];
+  maxDailyLatePenaltyRp: number;
+  maxMonthlyTotalPenaltyRp: number;
+  repeatLateThresholdPerMonth: number;
+  repeatLateMultiplierPct: number;
+  autoCreatePenaltyOnLate: boolean;
+  autoCreatePenaltyOnAbsent: boolean;
+  eodAbsentScanTime: string; // HH:mm
+  absentCountsAsLeaveOnlyIfApproved: boolean;
+  annualLeaveQuotaDays: number;
+  monthlyLockEnforceZeroPending: boolean;
+  activeRateVersion: number;
+  updatedById?: string | null;
+  updatedByName?: string | null;
+  updatedAt: number;
+}
+
+export interface AttendanceRateChangeLog {
+  id: string;
+  rateVersion: number;
+  effectiveFromDate: string; // YYYY-MM-DD
+  penaltySchemeType: PenaltySchemeType;
+  lateGraceMinutes: number;
+  latePenaltyPerMinuteRp: number;
+  latePenaltyFlatRp: number;
+  absentPenaltyPerDayRp: number;
+  latePenaltyTiers: AttendanceTierRule[];
+  maxDailyLatePenaltyRp: number;
+  maxMonthlyTotalPenaltyRp: number;
+  changeReason: string;
+  changedById: string;
+  changedByName: string;
+  createdAt: number;
+}
+
+export interface WorkSchedule {
+  id: string;
+  name: string;
+  startTime: string; // HH:mm
+  endTime: string; // HH:mm
+  graceMinutes: number;
+  workingDays: number[]; // 0=Sun..6=Sat
+  isDefault: boolean;
+  isActive: boolean;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkScheduleAssignment {
+  id: string;
+  memberId: string;
+  scheduleId: string;
+  effectiveFrom: string; // YYYY-MM-DD
+  effectiveTo?: string | null;
+  createdAt: number;
+}
+
+export interface HolidayCalendarItem {
+  id: string;
+  holidayDate: string; // YYYY-MM-DD
+  title: string;
+  isNationalHoliday: boolean;
+  isWorkshopClosed: boolean;
+  createdBy: string;
+  createdAt: number;
+}
+
+export interface AttendanceRecord {
+  id: string;
+  memberId: string;
+  memberName: string;
+  memberRole: AppRole;
+  attendanceDate: string; // YYYY-MM-DD
+  scheduleId: string;
+  scheduleName: string;
+  scheduledStartTime: string; // HH:mm
+  scheduledEndTime?: string | null;
+  checkInTime: number | null; // epoch ms (server authoritative)
+  checkOutTime: number | null; // epoch ms optional
+  checkInServerOffsetSec: number;
+  attendanceStatus: AttendanceStatus;
+  approvalStatus: AttendanceApprovalStatus;
+  lateMinutes: number;
+  graceMinutesApplied: number;
+  penaltyRateVersion: number;
+  // GPS Check-in fields
+  checkInLat: number | null;
+  checkInLng: number | null;
+  checkInAccuracyM: number | null;
+  checkInDistanceM: number | null;
+  checkInGpsStatus: GpsVerificationStatus;
+  checkInSuspicionLevel: GpsSuspicionLevel;
+  checkInSuspicionReasons: string[];
+  checkInMockFlag: boolean;
+  checkInNotes?: string | null;
+  checkInPhotoDataUrl?: string | null;
+  // Optional GPS Check-out fields
+  checkOutLat?: number | null;
+  checkOutLng?: number | null;
+  checkOutAccuracyM?: number | null;
+  checkOutDistanceM?: number | null;
+  checkOutGpsStatus?: GpsVerificationStatus | null;
+  checkOutNotes?: string | null;
+  missingCheckOutFlag: boolean;
+  deviceId?: string | null;
+  isPeriodLocked: boolean;
+  verifiedById?: string | null;
+  verifiedByName?: string | null;
+  verifiedAt?: number | null;
+  verificationNotes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AttendanceLocationLog {
+  id: string;
+  attendanceId: string;
+  memberId: string;
+  memberName: string;
+  eventType: 'CHECK_IN' | 'CHECK_OUT' | 'CORRECTION_GPS' | 'PREVIEW_PROBE';
+  latitude: number | null;
+  longitude: number | null;
+  accuracyMeters: number | null;
+  distanceFromOfficeMeters: number | null;
+  gpsStatus: GpsVerificationStatus;
+  suspicionLevel: GpsSuspicionLevel;
+  suspicionReasons: string[];
+  isMockFlag: boolean;
+  userAgent?: string | null;
+  deviceId?: string | null;
+  capturedAt: number;
+}
+
+export interface AttendanceLeaveRequest {
+  id: string;
+  memberId: string;
+  memberName: string;
+  memberRole: AppRole;
+  leaveType: LeaveRequestType;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  totalDays: number;
+  reason: string;
+  attachmentUrl?: string | null;
+  attachmentName?: string | null;
+  status: LeaveRequestStatus;
+  reviewedById?: string | null;
+  reviewedByName?: string | null;
+  reviewedAt?: number | null;
+  reviewNotes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AttendanceCorrectionRequest {
+  id: string;
+  attendanceId?: string | null;
+  memberId: string;
+  memberName: string;
+  memberRole: AppRole;
+  targetDate: string; // YYYY-MM-DD
+  correctionType: AttendanceCorrectionType;
+  requestedCheckInTime?: string | null; // HH:mm
+  requestedCheckOutTime?: string | null; // HH:mm
+  requestedStatus?: AttendanceStatus | null;
+  reason: string;
+  evidenceUrl?: string | null;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  reviewedById?: string | null;
+  reviewedByName?: string | null;
+  reviewedAt?: number | null;
+  reviewNotes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AttendancePenalty {
+  id: string;
+  attendanceId: string;
+  memberId: string;
+  memberName: string;
+  memberRole: AppRole;
+  attendanceDate: string; // YYYY-MM-DD
+  penaltyReason: 'LATE' | 'ABSENT_WITHOUT_NOTICE' | 'MANUAL_DISCIPLINE';
+  lateMinutes: number;
+  schemeUsed: PenaltySchemeType;
+  rateVersion: number;
+  calculatedAmountRp: number;
+  finalAmountRp: number;
+  status: PenaltyWorkflowStatus;
+  disputeReason?: string | null;
+  disputedAt?: number | null;
+  waiveReason?: string | null;
+  reviewedById?: string | null;
+  reviewedByName?: string | null;
+  reviewedAt?: number | null;
+  kasDapurTransactionId?: string | null;
+  collectedAt?: number | null;
+  reconciledAt?: number | null;
+  notes?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AttendancePenaltyPayment {
+  id: string;
+  penaltyId: string;
+  attendanceId: string;
+  memberId: string;
+  memberName: string;
+  amountRp: number;
+  paymentMethod: PenaltyPaymentMethod;
+  kasDapurTransactionId: string;
+  idempotencyKey: string;
+  receivedById: string;
+  receivedByName: string;
+  notes?: string | null;
+  paidAt: number;
+}
+
+export interface AttendanceMonthlySummary {
+  id: string; // monthKey e.g. 2026-12
+  monthKey: string;
+  status: 'OPEN' | 'LOCKED';
+  totalEmployees: number;
+  totalPresentDays: number;
+  totalLateDays: number;
+  totalAbsentDays: number;
+  totalLeaveDays: number;
+  totalPenaltiesDetectedRp: number;
+  totalPenaltiesCollectedRp: number;
+  totalPenaltiesWaivedRp: number;
+  lockedById?: string | null;
+  lockedByName?: string | null;
+  lockedAt?: number | null;
+  lockNotes?: string | null;
+  updatedAt: number;
+}
+
+export const ATTENDANCE_STATUS_LABELS: Record<AttendanceStatus, string> = {
+  PRESENT: 'Hadir',
+  LATE: 'Terlambat',
+  POTENTIAL_ABSENT: 'Potensi Alpa (Verifikasi)',
+  ABSENT_WITHOUT_NOTICE: 'Alpa Tanpa Keterangan',
+  LEAVE_PERMIT: 'Izin',
+  SICK: 'Sakit',
+  ANNUAL_LEAVE: 'Cuti Tahunan',
+  WEEKLY_OFF: 'Libur Mingguan',
+  PUBLIC_HOLIDAY: 'Libur Nasional / Bengkel Tutup',
+  PENDING_VERIFICATION: 'Menunggu Verifikasi',
+};
+
+export const GPS_STATUS_LABELS: Record<GpsVerificationStatus, string> = {
+  VALID: 'Valid Dalam Radius',
+  OUT_OF_RADIUS: 'Di Luar Radius Bengkel',
+  LOW_ACCURACY: 'Akurasi GPS Rendah',
+  MOCK_LOCATION: 'Terindikasi Mock Location',
+  GPS_OFF: 'GPS Tidak Aktif / Ditolak',
+  NEEDS_REVIEW: 'Perlu Review Owner/Admin',
+};
+
+export const PENALTY_STATUS_LABELS: Record<PenaltyWorkflowStatus, string> = {
+  DETECTED: 'Terdeteksi Sistem',
+  PENDING_REVIEW: 'Menunggu Review',
+  APPROVED: 'Disetujui (Belum Dibayar)',
+  DISPUTED: 'Diajukan Keberatan',
+  WAIVED: 'Dibebaskan / Dimaafkan',
+  COLLECTED: 'Sudah Disetor ke Kas Dapur',
+  RECONCILED: 'Terekonsiliasi Tutup Bulan',
+};
+
+// =========================================================================
+// MODUL 2: KAS DAPUR & INTERNAL CASH MANAGEMENT SYSTEM
+// =========================================================================
+
+export type KasDapurDirection = 'CREDIT' | 'DEBIT';
+
+export type KasDapurTransactionType =
+  | 'OWNER_CASH_DEPOSIT'
+  | 'ATTENDANCE_PENALTY_ALLOCATION'
+  | 'KAS_DAPUR_EXPENSE'
+  | 'REVERSAL_ADJUSTMENT'
+  | 'OPENING_BALANCE_ADJUSTMENT'
+  | 'OTHER_INCOME';
+
+export type KasDapurTxnStatus = 'POSTED' | 'REVERSED';
+
+export type KasDapurExpenseRequestStatus =
+  | 'PENDING'
+  | 'APPROVED_AND_POSTED'
+  | 'REJECTED'
+  | 'CANCELLED';
+
+export type KasDapurPeriodLockStatus = 'OPEN' | 'LOCKED';
+
+export interface KasDapurSettings {
+  id: string;
+  allowNegativeBalance: boolean;
+  maxExpensePerTransactionRp: number;
+  maxDailyExpenseRp: number;
+  maxMonthlyExpenseRp: number;
+  requirePhotoAboveRp: number;
+  adminCanRecordExpense: boolean;
+  adminCanRecordDeposit: boolean;
+  adminCanApproveRequests: boolean;
+  technicianCanSubmitRequest: boolean;
+  technicianCanViewSummary: boolean;
+  autoCreditApprovedPenaltyToKasDapur: boolean;
+  lowBalanceThresholdRp: number;
+  updatedById?: string | null;
+  updatedByName?: string | null;
+  updatedAt: number;
+}
+
+export interface KasDapurCategory {
+  id: string;
+  code: string;
+  name: string;
+  direction: KasDapurDirection;
+  description: string;
+  isDefault: boolean;
+  isActive: boolean;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface KasDapurAttachment {
+  id: string;
+  transactionId?: string | null;
+  expenseRequestId?: string | null;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  dataUrl: string;
+  uploadedById: string;
+  uploadedByName: string;
+  createdAt: number;
+}
+
+export interface KasDapurTransaction {
+  id: string;
+  transactionCode: string; // e.g. KD-20261217-001
+  transactionDate: string; // YYYY-MM-DD
+  transactionTime: number; // epoch ms
+  direction: KasDapurDirection;
+  transactionType: KasDapurTransactionType;
+  categoryId: string;
+  categoryName: string;
+  amountRp: number;
+  balanceBeforeRp: number;
+  balanceAfterRp: number;
+  description: string;
+  notes?: string | null;
+  sourceModule: 'OWNER_DEPOSIT' | 'PENALTY_PAYMENT' | 'DIRECT_EXPENSE' | 'EXPENSE_REQUEST' | 'REVERSAL' | 'OPENING_BALANCE';
+  linkedPenaltyPaymentId?: string | null;
+  linkedPenaltyId?: string | null;
+  linkedAttendanceId?: string | null;
+  linkedExpenseRequestId?: string | null;
+  reversedTransactionId?: string | null;
+  reversalReason?: string | null;
+  attachmentIds: string[];
+  status: KasDapurTxnStatus;
+  idempotencyKey?: string | null;
+  createdById: string;
+  createdByName: string;
+  createdByRole: AppRole;
+  approvedById?: string | null;
+  approvedByName?: string | null;
+  isPeriodLocked: boolean;
+  createdAt: number;
+}
+
+export interface KasDapurExpenseRequest {
+  id: string;
+  requestCode: string;
+  requestDate: string; // YYYY-MM-DD
+  categoryId: string;
+  categoryName: string;
+  amountRp: number;
+  title: string;
+  description: string;
+  urgency: 'NORMAL' | 'URGENT';
+  attachmentUrl?: string | null;
+  attachmentName?: string | null;
+  requestedById: string;
+  requestedByName: string;
+  requestedByRole: AppRole;
+  status: KasDapurExpenseRequestStatus;
+  reviewedById?: string | null;
+  reviewedByName?: string | null;
+  reviewedAt?: number | null;
+  reviewNotes?: string | null;
+  postedTransactionId?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface KasDapurReconciliation {
+  id: string; // monthKey or id
+  monthKey: string; // YYYY-MM
+  openingBalanceRp: number;
+  totalIncomeRp: number;
+  ownerDepositRp: number;
+  penaltyAllocationRp: number;
+  otherIncomeRp: number;
+  totalExpenseRp: number;
+  systemClosingBalanceRp: number;
+  physicalCashCountedRp: number | null;
+  varianceRp: number | null;
+  varianceNotes?: string | null;
+  status: KasDapurPeriodLockStatus;
+  reconciledById?: string | null;
+  reconciledByName?: string | null;
+  reconciledAt?: number | null;
+  updatedAt: number;
+}
+
+export const KAS_DAPUR_TXN_TYPE_LABELS: Record<KasDapurTransactionType, string> = {
+  OWNER_CASH_DEPOSIT: 'Setoran Modal Owner',
+  ATTENDANCE_PENALTY_ALLOCATION: 'Alokasi Denda Absensi',
+  KAS_DAPUR_EXPENSE: 'Pengeluaran Kas Dapur',
+  REVERSAL_ADJUSTMENT: 'Jurnal Koreksi / Reversal',
+  OPENING_BALANCE_ADJUSTMENT: 'Penyesuaian Saldo Awal',
+  OTHER_INCOME: 'Pemasukan Lainnya',
+};

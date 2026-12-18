@@ -42,6 +42,7 @@ import {
   TransitionFlagDot,
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
+import { SmartMediaImage } from '../components/SmartMediaImage';
 import { defaultCatalogForServiceCode } from '../data/masterData';
 import { printDirectToThermal } from '../services/thermalPrinter';
 import { useReShoes } from '../store/ReShoesContext';
@@ -69,10 +70,12 @@ import {
   Partner,
   SERVICE_CODE_LABELS,
   ServiceCode,
+  ServiceTemplate,
   Shoe,
   ShoeServiceLine,
   ShoeStageEditItem,
   ShoeUpdateInput,
+  getServiceCategoryLabel,
 } from '../types/models';
 import {
   buildPlainTextReceipt,
@@ -86,12 +89,15 @@ import {
   formatRupiah,
   generateId,
   getDeadlineCardTheme,
+  getTemplateCategoryDisplay,
   normalizePhoneNumber,
   resolveInventoryItemIdForShoe,
+  resolveTemplateForService,
 } from '../utils/formatters';
 
 interface DraftPhoto {
   id: string;
+  file?: File;
   dataUrl: string;
   sizeBytes: number;
   docType: OrderPhotoDocType;
@@ -137,13 +143,23 @@ function resolveCatalogPriceForPartner(
 function makeServiceLineFromCatalog(
   item: MasterServiceItem,
   entityType: OrderEntityType,
-  partner?: Partner | null
+  partner?: Partner | null,
+  templates?: ServiceTemplate[]
 ): ShoeServiceLine {
+  const matchedTpl = templates?.length
+    ? resolveTemplateForService({
+        templates,
+        templateId: item.templateId,
+        serviceCode: item.workshopServiceCode,
+        serviceCatalogCode: item.catalogCode,
+      })
+    : undefined;
   return {
     id: generateId('svc'),
     serviceCatalogCode: item.catalogCode,
     catalogDisplayName: item.displayName,
     serviceCode: item.workshopServiceCode,
+    templateId: item.templateId ?? matchedTpl?.id ?? null,
     financialCategory: item.financialCategory,
     posPriceRp: resolveCatalogPriceForPartner(item, entityType, partner),
     directMaterialCostRp: item.defaultDirectMaterialCostRp,
@@ -163,6 +179,7 @@ function syncShoeWithServices(shoe: NewShoeInput, services: ShoeServiceLine[]): 
     serviceCatalogCode: primary.serviceCatalogCode,
     catalogDisplayName: safeServices.map((s) => s.catalogDisplayName).join(' + '),
     serviceCode: primary.serviceCode,
+    templateId: primary.templateId ?? null,
     financialCategory: primary.financialCategory,
     posPriceRp: totalPos,
     directMaterialCostRp: totalHpp,
@@ -187,6 +204,7 @@ export const OrdersScreen: React.FC = () => {
     addPairInventoryUsage,
     updatePairInventoryUsageStatus,
     addPhotosToOrder,
+    stageAndUploadOrderPhotos,
     deleteOrder,
     recordWhatsAppLog,
     showToast,
@@ -291,7 +309,14 @@ export const OrdersScreen: React.FC = () => {
   const [receiptShoesOverride, setReceiptShoesOverride] = useState<Shoe[] | null>(null);
   const [waDraftBody, setWaDraftBody] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Order | null>(null);
-  const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{
+    url: string;
+    photoId?: string | null;
+    thumbnailUrl?: string | null;
+    mediumUrl?: string | null;
+    originalUrl?: string | null;
+    caption?: string;
+  } | null>(null);
 
   // Edit Order Modal state
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
@@ -542,6 +567,7 @@ export const OrdersScreen: React.FC = () => {
         serviceCatalogCode: shoe.serviceCatalogCode,
         catalogDisplayName: shoe.catalogDisplayName,
         serviceCode: shoe.serviceCode,
+        templateId: shoe.templateId ?? null,
         financialCategory: shoe.financialCategory,
         posPriceRp: shoe.posPriceRp,
         directMaterialCostRp: shoe.directMaterialCostRp,
@@ -560,7 +586,7 @@ export const OrdersScreen: React.FC = () => {
         const fallbackCatalog =
           state.catalogItems.find((c) => c.active && !existingCodes.has(c.catalogCode)) ??
           defaultCatalogForServiceCode('REGLUE');
-        const newLine = makeServiceLineFromCatalog(fallbackCatalog, entityType, selectedPartner);
+        const newLine = makeServiceLineFromCatalog(fallbackCatalog, entityType, selectedPartner, state.templates);
         return syncShoeWithServices(shoe, [...current, newLine]);
       })
     );
@@ -583,7 +609,7 @@ export const OrdersScreen: React.FC = () => {
   const updateShoeServiceCatalog = (shoeIdx: number, lineIdx: number, catalogCode: string) => {
     const item = state.catalogItems.find((c) => c.catalogCode === catalogCode);
     if (!item) return;
-    const newLine = makeServiceLineFromCatalog(item, entityType, selectedPartner);
+    const newLine = makeServiceLineFromCatalog(item, entityType, selectedPartner, state.templates);
     setDraftShoes((prev) =>
       prev.map((shoe, i) => {
         if (i !== shoeIdx) return shoe;
@@ -621,6 +647,7 @@ export const OrdersScreen: React.FC = () => {
         ...prev,
         {
           id: `${Date.now()}_${Math.random()}`,
+          file,
           dataUrl,
           sizeBytes,
           docType,
@@ -628,7 +655,7 @@ export const OrdersScreen: React.FC = () => {
           targetShoeIndex: shoeIndex,
         },
       ]);
-      showToast(`${ORDER_PHOTO_DOC_TYPE_LABELS[docType]} siap dilampirkan.`, 'success');
+      showToast(`${ORDER_PHOTO_DOC_TYPE_LABELS[docType]} siap diunggah otomatis saat order disimpan.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal membaca foto.', 'error');
     } finally {
@@ -640,17 +667,32 @@ export const OrdersScreen: React.FC = () => {
     async (orderId: string, file: File, docType: OrderPhotoDocType) => {
       setUploadingOrderPhotoId(orderId);
       try {
-        const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
-        await addPhotosToOrder(orderId, [
-          { dataUrl, sizeBytes, docType, caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType] },
-        ]);
+        const order = state.orders.find((o) => o.id === orderId);
+        if (order) {
+          await stageAndUploadOrderPhotos({
+            orderId,
+            transactionId: order.orderNumber || orderId,
+            files: [
+              {
+                file,
+                docType,
+                caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType],
+              },
+            ],
+          });
+        } else {
+          const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
+          await addPhotosToOrder(orderId, [
+            { dataUrl, sizeBytes, docType, caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType] },
+          ]);
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Gagal mengunggah foto dokumentasi.', 'error');
       } finally {
         setUploadingOrderPhotoId(null);
       }
     },
-    [addPhotosToOrder, showToast]
+    [addPhotosToOrder, showToast, stageAndUploadOrderPhotos, state.orders]
   );
 
   const openReceiptModal = useCallback(
@@ -757,14 +799,16 @@ export const OrdersScreen: React.FC = () => {
           paymentMethod,
           orderSource: entityType === 'PARTNER' ? (orderSource === 'POS_COUNTER' ? 'B2B' : orderSource) : orderSource,
         },
-        initialPhotos: draftPhotos.map((p, idx) => ({
-          dataUrl: p.dataUrl,
-          sizeBytes: p.sizeBytes,
-          docType: p.docType,
-          caption: p.caption,
-          targetShoeIndex: p.targetShoeIndex,
-          isPrimary: idx === 0,
-        })),
+        initialPhotos: draftPhotos
+          .filter((p) => !p.file)
+          .map((p, idx) => ({
+            dataUrl: p.dataUrl,
+            sizeBytes: p.sizeBytes,
+            docType: p.docType,
+            caption: p.caption,
+            targetShoeIndex: p.targetShoeIndex,
+            isPrimary: idx === 0,
+          })),
       });
 
       if (!res.ok) {
@@ -787,6 +831,22 @@ export const OrdersScreen: React.FC = () => {
       }
       if (res.order) {
         setSavedOrderSummary({ order: res.order, shoes: res.shoes ?? [] });
+        const asyncPhotoFiles = draftPhotos.filter((p) => Boolean(p.file));
+        if (asyncPhotoFiles.length > 0) {
+          void stageAndUploadOrderPhotos({
+            orderId: res.order.id,
+            transactionId: res.order.orderNumber || res.order.id,
+            files: asyncPhotoFiles.map((p) => ({
+              file: p.file!,
+              docType: p.docType,
+              caption: p.caption,
+              shoeId:
+                typeof p.targetShoeIndex === 'number'
+                  ? res.shoes?.[p.targetShoeIndex]?.id ?? null
+                  : null,
+            })),
+          });
+        }
       }
       setSubmitStage('SUCCESS');
     } finally {
@@ -819,15 +879,16 @@ export const OrdersScreen: React.FC = () => {
             : [
                 {
                   serviceCatalogCode: s.serviceCatalogCode || defaultCatalogForServiceCode(s.serviceCode).catalogCode,
-                  catalogDisplayName: s.serviceName || SERVICE_CODE_LABELS[s.serviceCode],
+                  catalogDisplayName: s.serviceName || getServiceCategoryLabel(s.serviceCode, state.settings.workflowCategoryLabels),
                   serviceCode: s.serviceCode,
+                  templateId: s.templateId ?? null,
                   financialCategory: s.financialCategory || 'DEEP_CLEANING',
                   posPriceRp: s.posPriceRp,
                   directMaterialCostRp: s.directMaterialCostRp,
                   inventoryUsageQty: 1,
                 },
               ];
-        const sig = lines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}`).join('|');
+        const sig = lines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}:${l.templateId ?? ''}`).join('|');
         return {
           id: s.id,
           shoeCode: s.shoeCode,
@@ -849,7 +910,7 @@ export const OrdersScreen: React.FC = () => {
         };
       })
     );
-  }, [shoesByOrderId]);
+  }, [shoesByOrderId, state.settings.workflowCategoryLabels]);
 
   const updateEditShoeServices = useCallback(
     (shoeIndex: number, nextLines: ShoeServiceLine[]) => {
@@ -1504,17 +1565,25 @@ export const OrdersScreen: React.FC = () => {
                       type="button"
                       onClick={() =>
                         setLightbox({
-                          url: ph.imageDataUrl,
+                          url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
+                          photoId: ph.photoId ?? ph.id,
+                          thumbnailUrl: ph.thumbnailUrl,
+                          mediumUrl: ph.mediumUrl,
+                          originalUrl: ph.originalUrl,
                           caption: `${order.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.caption ? ` — ${ph.caption}` : ''}`,
                         })
                       }
                       className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                     >
-                      <img
+                      <SmartMediaImage
+                        photoId={ph.photoId ?? ph.id}
                         src={ph.imageDataUrl}
+                        thumbnailUrl={ph.thumbnailUrl}
+                        mediumUrl={ph.mediumUrl}
+                        originalUrl={ph.originalUrl}
+                        variant="THUMBNAIL"
+                        uploadStatus={ph.uploadStatus}
                         alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi Order'}
-                        loading="lazy"
-                        decoding="async"
                         className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
                       />
                       <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
@@ -2143,22 +2212,55 @@ export const OrdersScreen: React.FC = () => {
                                 </select>
                               </div>
                               <div>
-                                <label className="mb-0.5 block text-[10px] font-bold">Workflow Teknisi</label>
-                                <select
-                                  value={line.serviceCode}
-                                  onChange={(e) =>
-                                    updateShoeServiceField(idx, lineIdx, {
-                                      serviceCode: e.target.value as ServiceCode,
-                                    })
-                                  }
-                                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs outline-none"
-                                >
-                                  {(Object.keys(SERVICE_CODE_LABELS) as ServiceCode[]).map((sc) => (
-                                    <option key={sc} value={sc}>
-                                      {SERVICE_CODE_LABELS[sc]}
-                                    </option>
-                                  ))}
-                                </select>
+                                <label className="mb-0.5 block text-[10px] font-bold">Template / Alur Kerja</label>
+                                {(() => {
+                                  const activeTpls = state.templates.filter((t) => t.active);
+                                  const resolvedTpl = resolveTemplateForService({
+                                    templates: state.templates,
+                                    templateId: line.templateId,
+                                    serviceCode: line.serviceCode,
+                                    serviceCatalogCode: line.serviceCatalogCode,
+                                    catalogItems: state.catalogItems,
+                                  });
+                                  const selectVal = resolvedTpl ? `TPL:${resolvedTpl.id}` : `CODE:${line.serviceCode}`;
+                                  return (
+                                    <select
+                                      value={selectVal}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        if (val.startsWith('TPL:')) {
+                                          const tplId = val.slice(4);
+                                          const chosen = state.templates.find((t) => t.id === tplId);
+                                          if (chosen) {
+                                            updateShoeServiceField(idx, lineIdx, {
+                                              templateId: chosen.id,
+                                              serviceCode: chosen.code,
+                                            });
+                                          }
+                                        } else if (val.startsWith('CODE:')) {
+                                          updateShoeServiceField(idx, lineIdx, {
+                                            templateId: null,
+                                            serviceCode: val.slice(5) as ServiceCode,
+                                          });
+                                        }
+                                      }}
+                                      className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs outline-none"
+                                    >
+                                      {activeTpls.map((tpl) => {
+                                        const catLabel = getTemplateCategoryDisplay(tpl, state.settings);
+                                        const pctSuffix =
+                                          tpl.wageCalculationMode === 'PERCENT_OF_PRICE'
+                                            ? ` · Upah ${tpl.wagePricePct ?? 0}%`
+                                            : '';
+                                        return (
+                                          <option key={tpl.id} value={`TPL:${tpl.id}`}>
+                                            {tpl.name} [{catLabel}]{pctSuffix}
+                                          </option>
+                                        );
+                                      })}
+                                    </select>
+                                  );
+                                })()}
                               </div>
                               <div>
                                 <label className="mb-0.5 block text-[10px] font-bold">Harga Layanan (Rp)</label>
@@ -3100,6 +3202,10 @@ export const OrdersScreen: React.FC = () => {
       <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} printerSettings={state.printerSettings} />
       <FullScreenPhotoModal
         imageUrl={lightbox?.url ?? null}
+        photoId={lightbox?.photoId}
+        thumbnailUrl={lightbox?.thumbnailUrl}
+        mediumUrl={lightbox?.mediumUrl}
+        originalUrl={lightbox?.originalUrl}
         caption={lightbox?.caption}
         onClose={() => setLightbox(null)}
       />
@@ -3334,7 +3440,7 @@ export const OrdersScreen: React.FC = () => {
                   editOrderEntityType === 'PARTNER'
                     ? state.partners.find((p) => p.id === editOrderPartnerId) ?? null
                     : null;
-                const currentSig = s.serviceLines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}`).join('|');
+                const currentSig = s.serviceLines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}:${l.templateId ?? ''}`).join('|');
                 const servicesChanged = currentSig !== s.initialServiceSig;
                 return (
                   <div
@@ -3349,7 +3455,7 @@ export const OrdersScreen: React.FC = () => {
                         type="button"
                         onClick={() => {
                           const def = activeCatalogItems[0] ?? defaultCatalogForServiceCode('DEEP_CLEAN');
-                          const nextLine = makeServiceLineFromCatalog(def, editOrderEntityType, editPartnerObj);
+                          const nextLine = makeServiceLineFromCatalog(def, editOrderEntityType, editPartnerObj, state.templates);
                           updateEditShoeServices(idx, [...s.serviceLines, nextLine]);
                         }}
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--primary)]/40 bg-[var(--primary-tint)]/30 px-2 py-1 text-[11px] font-bold text-[var(--primary)] hover:opacity-90"
@@ -3377,7 +3483,7 @@ export const OrdersScreen: React.FC = () => {
                               onChange={(e) => {
                                 const cat = state.catalogItems.find((c) => c.catalogCode === e.target.value);
                                 if (!cat) return;
-                                const rebuilt = makeServiceLineFromCatalog(cat, editOrderEntityType, editPartnerObj);
+                                const rebuilt = makeServiceLineFromCatalog(cat, editOrderEntityType, editPartnerObj, state.templates);
                                 const nextLines = s.serviceLines.map((row, ri) =>
                                   ri === lineIdx ? { ...rebuilt, id: row.id } : row
                                 );
@@ -3387,13 +3493,13 @@ export const OrdersScreen: React.FC = () => {
                             >
                               {activeCatalogItems.map((cat) => (
                                 <option key={cat.catalogCode} value={cat.catalogCode}>
-                                  {cat.displayName} ({SERVICE_CODE_LABELS[cat.workshopServiceCode]}) —{' '}
+                                  {cat.displayName} ({getServiceCategoryLabel(cat.workshopServiceCode, state.settings.workflowCategoryLabels)}) —{' '}
                                   {formatRupiah(resolveCatalogPriceForPartner(cat, editOrderEntityType, editPartnerObj))}
                                 </option>
                               ))}
                               {!activeCatalogItems.some((cat) => cat.catalogCode === line.serviceCatalogCode) && (
                                 <option value={line.serviceCatalogCode}>
-                                  {line.catalogDisplayName} ({SERVICE_CODE_LABELS[line.serviceCode]})
+                                  {line.catalogDisplayName} ({getServiceCategoryLabel(line.serviceCode, state.settings.workflowCategoryLabels)})
                                 </option>
                               )}
                             </select>
@@ -3980,16 +4086,25 @@ export const OrdersScreen: React.FC = () => {
                         type="button"
                         onClick={() =>
                           setLightbox({
-                            url: ph.imageDataUrl,
+                            url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
+                            photoId: ph.photoId ?? ph.id,
+                            thumbnailUrl: ph.thumbnailUrl,
+                            mediumUrl: ph.mediumUrl,
+                            originalUrl: ph.originalUrl,
                             caption: `${liveOrder.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}`,
                           })
                         }
                         className="relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                       >
-                        <img
+                        <SmartMediaImage
+                          photoId={ph.photoId ?? ph.id}
                           src={ph.imageDataUrl}
+                          thumbnailUrl={ph.thumbnailUrl}
+                          mediumUrl={ph.mediumUrl}
+                          originalUrl={ph.originalUrl}
+                          variant="MEDIUM"
+                          uploadStatus={ph.uploadStatus}
                           alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi'}
-                          loading="lazy"
                           className="h-full w-full object-cover"
                         />
                         <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">

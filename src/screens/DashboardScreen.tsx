@@ -3,15 +3,20 @@ import {
   Activity,
   AlertTriangle,
   Archive,
+  ArrowUpRight,
   BarChart3,
   Bell,
   Building2,
   CheckCircle2,
   ClipboardList,
+  Coffee,
   DollarSign,
+  FileSpreadsheet,
   FileText,
   Layers,
   ListChecks,
+  LockOpen,
+  MapPin,
   Package,
   PackageCheck,
   PauseCircle,
@@ -19,11 +24,14 @@ import {
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
+  TrendingUp,
   UserSquare2,
   Users,
   Wallet,
   Workflow,
 } from 'lucide-react';
+import { buildHrisAnalytics, createDefaultAttendanceSettings, formatDateYmd, formatMonthKey } from '../domain/hrisAttendanceEngine';
+import { computeKasDapurLedgerState, createDefaultKasDapurSettings } from '../domain/kasDapurEngine';
 import {
   KpiMetricCard,
   ReShoesCard,
@@ -285,6 +293,32 @@ export const DashboardScreen: React.FC = () => {
         ownerOnly: true,
       },
       {
+        id: 'absensi_saya',
+        title: 'Absensi GPS Saya',
+        subtitle: 'Check-in live & izin/cuti',
+        icon: <MapPin className="h-4 w-4 text-emerald-500" />,
+      },
+      {
+        id: 'hr_management',
+        title: 'HRIS & GPS Center',
+        subtitle: 'Kehadiran, shift & denda',
+        icon: <Users className="h-4 w-4 text-sky-500" />,
+        managerOnly: true,
+      },
+      {
+        id: 'kas_dapur',
+        title: 'Kas Dapur',
+        subtitle: 'Saldo internal & belanja pantry',
+        icon: <Coffee className="h-4 w-4 text-amber-500" />,
+      },
+      {
+        id: 'report_center',
+        title: 'Pusat Ekspor Laporan',
+        subtitle: 'PDF, Excel & CSV terpadu',
+        icon: <FileSpreadsheet className="h-4 w-4 text-purple-500" />,
+        managerOnly: true,
+      },
+      {
         id: 'audit_profile',
         title: 'Akun & Audit',
         subtitle: 'SLA, upah, Google & log',
@@ -466,8 +500,63 @@ export const DashboardScreen: React.FC = () => {
     state.technicians,
   ]);
 
-  // Structured 4-stage Data Storytelling in simple, persuasive, flowing Indonesian with accurate technical terms
-  const executiveDataStory = useMemo(() => {
+  const operationalFinancialMetrics = useMemo(() => {
+    const lockedCount = state.assignments.filter((a) => !a.archived && a.status === 'LOCKED').length;
+    const waitingCount = state.assignments.filter((a) => !a.archived && a.status === 'WAITING').length;
+    const heldCount = activeShoes.filter((s) => s.queueStatus === 'HOLD' || s.queueStatus === 'BLOCKED').length;
+    const monthOrders = nonArchivedOrders.filter(
+      (o) => new Date(o.createdAt).toISOString().slice(0, 7) === currentMonth
+    );
+    const monthBillingRp = monthOrders.reduce((sum, o) => sum + Math.max(0, o.totalBillRp), 0);
+    const totalReceivablesRp = nonArchivedOrders.reduce(
+      (sum, o) => sum + Math.max(0, o.totalBillRp - o.amountPaidRp),
+      0
+    );
+    const unpaidOrdersCount = nonArchivedOrders.filter((o) => o.totalBillRp - o.amountPaidRp > 0).length;
+    const collectionRatePct =
+      monthBillingRp > 0 ? Math.min(100, Math.round((monthCashRevenueRp / monthBillingRp) * 100)) : 100;
+    const monthWagesRp = state.earnings
+      .filter((e) => e.periodMonth === currentMonth)
+      .reduce((sum, e) => sum + e.amountRp, 0);
+    const monthOpexRp = state.operatingExpenses
+      .filter(
+        (op) =>
+          op.status === 'APPROVED' &&
+          new Date(op.expenseDateMillis).toISOString().slice(0, 7) === currentMonth
+      )
+      .reduce((sum, op) => sum + op.amountRp, 0);
+    const myCompletedStagesMonth = state.earnings.filter(
+      (e) => e.periodMonth === currentMonth && (!activeTechnician || e.technicianId === activeTechnician.id)
+    ).length;
+
+    return {
+      lockedCount,
+      waitingCount,
+      heldCount,
+      monthBillingRp,
+      totalReceivablesRp,
+      unpaidOrdersCount,
+      collectionRatePct,
+      monthWagesRp,
+      monthOpexRp,
+      myCompletedStagesMonth,
+    };
+  }, [
+    activeShoes,
+    activeTechnician,
+    currentMonth,
+    monthCashRevenueRp,
+    nonArchivedOrders,
+    state.assignments,
+    state.earnings,
+    state.operatingExpenses,
+  ]);
+
+  const analyticsCurrent = ownerAnalytics.current;
+  const analyticsTarget = ownerAnalytics.target;
+
+  // Structured Operational & Financial Analysis + Action Recommendation Labels
+  const executiveOperationalAnalysis = useMemo(() => {
     const reglueLine = fifoPipelineMetrics.find((m) => m.code === 'REGLUE');
     const reglueOpen = reglueLine?.openSlots ?? 0;
     const reglueWait = reglueLine?.waitingCount ?? 0;
@@ -477,45 +566,211 @@ export const DashboardScreen: React.FC = () => {
       (a, b) => b.openSlots + b.waitingCount - (a.openSlots + a.waitingCount)
     )[0];
 
-    const contextLead =
+    const operationalSummary =
       nonArchivedOrders.length > 0
-        ? `Saat ini ReShoes Banjarbaru sedang mengawal ${nonArchivedOrders.length} order (${activeOrders.length} berjalan dan ${completedReadyOrders.length} siap serah terima) dengan ${activeShoes.length} pasang sepatu aktif di meja restorasi. Menariknya, di tengah pergerakan order tersebut, tingkat kepatuhan tenggat waktu SLA tetap terjaga di angka ${operationalGauges.slaHealthPct}%—bukti bahwa komitmen ketepatan waktu ke pelanggan berjalan solid.`
-        : `Meja produksi ReShoes Banjarbaru saat ini dalam kondisi bersih dan siap menyambut order baru, didukung ${operationalGauges.activeTechsCount} teknisi aktif dengan tingkat kesiapan SLA 100%. Setiap pasang sepatu yang masuk dari kasir POS langsung dipetakan secara terukur agar pelanggan merasakan pelayanan cepat dan transparan sejak menit pertama.`;
+        ? `Workshop mengelola ${nonArchivedOrders.length} order aktif & selesai (${activeOrders.length} diproses, ${completedReadyOrders.length} siap serah terima) dengan ${activeShoes.length} pasang sepatu di lantai produksi. Kapasitas 5 jalur layanan terisi ${totalOpenFifo}/25 slot aktif (${totalWaitingFifo} pasang waiting list, ${operationalFinancialMetrics.lockedCount} tahap terkunci menunggu giliran), dipimpin jalur ${busiestLine ? busiestLine.label : 'Reglue'} (${reglueOpen}/5 slot aktif, ${reglueWait} antre). Tingkat ketepatan SLA berada di ${operationalGauges.slaHealthPct}% dan kelulusan QC pertama tercatat ${operationalGauges.qcYieldPct}% (${pendingQcStages.length} menunggu QC).`
+        : `Meja produksi saat ini bersih dengan ${operationalGauges.activeTechsCount} teknisi aktif dan tingkat kesiapan SLA ${operationalGauges.slaHealthPct}%. Kapasitas 5 jalur layanan masih terbuka penuh (0/25 slot terisi), siap menerima order masuk untuk langsung dialokasikan ke antrean pengerjaan.`;
 
-    const insightBeat = `Di lantai produksi, mesin antrean 5 jalur layanan terisolasi menjaga fokus tim lewat batas maksimal 5 slot FIFO window per jalur (saat ini terisi ${totalOpenFifo}/25 slot aktif dengan ${totalWaitingFifo} pasang berada di waiting list untuk promosi otomatis). Layanan unggulan Reglue sendiri mengisi ${reglueOpen}/5 slot FIFO dengan ${reglueWait} pasang di daftar tunggu${busiestLine && busiestLine.code !== 'REGLUE' && busiestLine.openSlots + busiestLine.waitingCount > 0 ? `, sementara jalur ${busiestLine.label} juga aktif menyerap ${busiestLine.openSlots + busiestLine.waitingCount} antrean` : ''}. Di garis akhir, gerbang Quality Control mencatat first-pass yield sebesar ${operationalGauges.qcYieldPct}% dari ${operationalGauges.totalQc} inspeksi${pendingQcStages.length > 0 ? ` dengan ${pendingQcStages.length} tahap menunggu verifikasi QC` : ''}, menunjukkan kecepatan kerja berjalan seiring dengan ketelitian hasil.`;
-
-    const mechanismBeat = `Konsistensi mutu dan arus kas tersebut ditopang oleh aturan sequential stage lock yang mengunci urutan tahapan teknisi hingga mendapat persetujuan QC berbasis bukti foto, sedangkan hak upah tetap Rp20.000 per pasang dibukukan otomatis hanya saat lulus QC tanpa risiko penggandaan. Seluruh mutasi kasir POS, stok bahan, biaya operasional, hingga progres bengkel tersimpan terpadu dalam arsitektur Single Source of Truth (SQLite WAL, cermin lokal IndexedDB, dan auto-sync Google Drive Live Database) sehingga data tetap utuh lintas perangkat dan bebas lag.`;
-
-    let actionTakeaway: string;
-    if (deadlineAlerts.overdue > 0 || operationalGauges.slaHealthPct < 90) {
-      actionTakeaway = `Prioritas terbaik saat ini adalah menuntaskan ${deadlineAlerts.overdue} sepatu yang melewati tenggat serta mempercepat verifikasi ${pendingQcStages.length} antrean QC agar slot FIFO window segera terbuka kembali dan reputasi ketepatan waktu tetap terjaga.`;
-    } else if (totalWaitingFifo >= 5 || operationalGauges.techUtilizationPct >= 80 || lowStockCount > 0) {
-      actionTakeaway = `Dengan utilisasi teknisi di level ${operationalGauges.techUtilizationPct}%${lowStockCount > 0 ? ` dan ${lowStockCount} SKU bahan mendekati batas reorder` : ''}, langkah paling bijak adalah menjaga kelancaran promosi waiting list, mengamankan stok material inti, dan memaksimalkan layanan bernilai tinggi seperti Reglue Specialist tanpa perlu perang diskon.`;
+    let financialSummary: string;
+    if (isOwner) {
+      const c = analyticsCurrent;
+      const opexPctText =
+        c.opexRatioPct !== null ? `${Math.round(c.opexRatioPct)}% dari omzet` : 'belum ada rasio OPEX';
+      financialSummary = `Pendapatan diakui periode aktif mencapai ${formatRupiah(c.recognizedRevenueRp)} dengan kas masuk bulan ini ${formatRupiah(monthCashRevenueRp)} (tingkat penagihan ${operationalFinancialMetrics.collectionRatePct}% dari tagihan ${formatRupiah(operationalFinancialMetrics.monthBillingRp)}) dan piutang berjalan ${formatRupiah(operationalFinancialMetrics.totalReceivablesRp)}. Beban langsung bahan ${formatRupiah(c.directMaterialCostRp)}, upah teknisi disetujui ${formatRupiah(c.approvedTechnicianWagesRp)}, serta OPEX ${formatRupiah(c.totalOpexRp)} (${opexPctText}) menghasilkan laba bersih ${formatRupiah(c.netProfitRp)}.`;
+    } else if (isManager) {
+      financialSummary = `Tagihan order bulan berjalan mencapai ${formatRupiah(operationalFinancialMetrics.monthBillingRp)} dengan kas masuk terverifikasi ${formatRupiah(monthCashRevenueRp)} (${operationalFinancialMetrics.collectionRatePct}% tertagih) dan sisa piutang pelanggan ${formatRupiah(operationalFinancialMetrics.totalReceivablesRp)} (${operationalFinancialMetrics.unpaidOrdersCount} order belum lunas). Upah teknisi yang diterbitkan bulan ini sebesar ${formatRupiah(operationalFinancialMetrics.monthWagesRp)} dengan pengeluaran operasional tercatat ${formatRupiah(operationalFinancialMetrics.monthOpexRp)}.`;
     } else {
-      actionTakeaway = `Karena kapasitas FIFO window masih leluasa (utilisasi teknisi ${operationalGauges.techUtilizationPct}%) dan first-pass yield QC berada di ${operationalGauges.qcYieldPct}%, ini adalah momentum terbaik untuk mendorong penjualan paket layanan spesialis seperti Reglue dan Deep Clean guna memperbesar kontribusi laba workshop.`;
+      const readyPotentialRp = readyStages.reduce((sum, s) => sum + s.wageSnapshotRp, 0);
+      financialSummary = `Akumulasi upah Anda bulan ini tercatat ${formatRupiah(myMonthEarnings)} dari ${operationalFinancialMetrics.myCompletedStagesMonth} tahapan lulus QC, dengan ${activeTechStages.length} tugas sedang aktif dikerjakan. Di papan antrean saat ini terdapat ${readyStages.length} tahapan siap ambil dengan potensi total upah ${formatRupiah(readyPotentialRp)}.`;
+    }
+
+    type ActionLabelTone = 'error' | 'warning' | 'gold' | 'info' | 'success';
+    const recommendationLabels: Array<{
+      id: string;
+      tag: string;
+      label: string;
+      tone: ActionLabelTone;
+      targetScreen: AppScreenId;
+    }> = [];
+
+    if (deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0) {
+      recommendationLabels.push({
+        id: 'sla_overdue',
+        tag: 'Prioritas SLA',
+        label:
+          deadlineAlerts.overdue > 0
+            ? `Tuntaskan ${deadlineAlerts.overdue} Sepatu Overdue`
+            : `Pantau ${deadlineAlerts.critical} Sepatu Mendekati Tenggat`,
+        tone: 'error',
+        targetScreen: isManager ? 'production_control_center' : 'production_queue',
+      });
+    }
+
+    if (pendingQcStages.length > 0) {
+      recommendationLabels.push({
+        id: 'qc_pending',
+        tag: 'Inspeksi QC',
+        label: `Verifikasi ${pendingQcStages.length} Tahapan Menunggu QC`,
+        tone: 'warning',
+        targetScreen: isManager ? 'qc' : 'tasks',
+      });
+    }
+
+    if (isOwner && (operationalFinancialMetrics.lockedCount > 0 || operationalFinancialMetrics.waitingCount > 0 || operationalFinancialMetrics.heldCount > 0)) {
+      const totalLocked =
+        operationalFinancialMetrics.lockedCount +
+        operationalFinancialMetrics.waitingCount +
+        operationalFinancialMetrics.heldCount;
+      recommendationLabels.push({
+        id: 'owner_unlock',
+        tag: 'Hak Owner',
+        label: `Buka Kunci ${totalLocked} Antrean Terkunci/Hold`,
+        tone: 'gold',
+        targetScreen: 'production_queue',
+      });
+    } else if (isManager && (pendingHoldRequests.length > 0 || operationalFinancialMetrics.heldCount > 0)) {
+      recommendationLabels.push({
+        id: 'hold_review',
+        tag: 'Antrean Hold',
+        label: `Tinjau ${pendingHoldRequests.length + operationalFinancialMetrics.heldCount} Pengajuan/Status Hold`,
+        tone: 'warning',
+        targetScreen: 'production_control_center',
+      });
+    }
+
+    if (isManager && operationalFinancialMetrics.totalReceivablesRp > 0) {
+      recommendationLabels.push({
+        id: 'receivables',
+        tag: 'Tagihan',
+        label: `Follow-up Piutang ${formatCompactRupiah(operationalFinancialMetrics.totalReceivablesRp)}`,
+        tone: 'info',
+        targetScreen: 'orders',
+      });
+    }
+
+    if (isManager && lowStockCount > 0) {
+      recommendationLabels.push({
+        id: 'low_stock',
+        tag: 'Material',
+        label: `Reorder ${lowStockCount} SKU Bahan Menipis`,
+        tone: 'warning',
+        targetScreen: 'inventory',
+      });
+    }
+
+    if (
+      isOwner &&
+      analyticsCurrent.opexRatioPct !== null &&
+      analyticsCurrent.opexRatioPct > analyticsTarget.maxOpexRatioPct
+    ) {
+      recommendationLabels.push({
+        id: 'opex_ratio',
+        tag: 'Efisiensi OPEX',
+        label: `Kendalikan Rasio OPEX (${Math.round(analyticsCurrent.opexRatioPct)}% > ${analyticsTarget.maxOpexRatioPct}%)`,
+        tone: 'error',
+        targetScreen: 'owner_financial_center',
+      });
+    }
+
+    if (totalOpenFifo < 20) {
+      recommendationLabels.push({
+        id: 'growth_promo',
+        tag: 'Pertumbuhan',
+        label:
+          completedReadyOrders.length > 0 && isManager
+            ? `Serahkan ${completedReadyOrders.length} Order Selesai & Dorong Reglue`
+            : 'Optimalkan Paket Reglue & Deep Clean',
+        tone: 'success',
+        targetScreen: isOwner ? 'owner_marketing' : isManager ? 'orders' : 'production_queue',
+      });
+    } else {
+      recommendationLabels.push({
+        id: 'fifo_rotation',
+        tag: 'Kapasitas Padat',
+        label: `Jaga Rotasi 5 Jalur (${totalOpenFifo}/25 Slot Aktif)`,
+        tone: 'info',
+        targetScreen: 'production_queue',
+      });
     }
 
     return {
-      contextLead,
-      insightBeat,
-      mechanismBeat,
-      actionTakeaway,
+      operationalSummary,
+      financialSummary,
+      recommendationLabels,
     };
   }, [
     activeOrders.length,
     activeShoes.length,
+    activeTechStages.length,
     completedReadyOrders.length,
+    deadlineAlerts.critical,
     deadlineAlerts.overdue,
     fifoPipelineMetrics,
+    isManager,
+    isOwner,
     lowStockCount,
+    monthCashRevenueRp,
+    myMonthEarnings,
     nonArchivedOrders.length,
+    operationalFinancialMetrics,
     operationalGauges.activeTechsCount,
     operationalGauges.qcYieldPct,
     operationalGauges.slaHealthPct,
-    operationalGauges.techUtilizationPct,
-    operationalGauges.totalQc,
+    analyticsCurrent,
+    analyticsTarget,
+    pendingHoldRequests.length,
     pendingQcStages.length,
+    readyStages,
   ]);
+
+  const [nowMs] = useState(() => Date.now());
+
+  const hrisQuickSummary = useMemo(
+    () =>
+      buildHrisAnalytics({
+        monthKey: formatMonthKey(nowMs),
+        members: state.members || [],
+        records: state.attendanceRecords || [],
+        penalties: state.attendancePenalties || [],
+        leaves: state.attendanceLeaves || [],
+        corrections: state.attendanceCorrections || [],
+        schedules: state.workSchedules || [],
+        assignments: state.workScheduleAssignments || [],
+        holidays: state.holidayCalendar || [],
+        settings: state.attendanceSettings || createDefaultAttendanceSettings(),
+      }),
+    [
+      nowMs,
+      state.members,
+      state.attendanceRecords,
+      state.attendancePenalties,
+      state.attendanceLeaves,
+      state.attendanceCorrections,
+      state.workSchedules,
+      state.workScheduleAssignments,
+      state.holidayCalendar,
+      state.attendanceSettings,
+    ],
+  );
+
+  const kasDapurQuickSummary = useMemo(
+    () =>
+      computeKasDapurLedgerState({
+        transactions: state.kasDapurTransactions || [],
+        expenseRequests: state.kasDapurExpenseRequests || [],
+        categories: state.kasDapurCategories || [],
+        settings: state.kasDapurSettings || createDefaultKasDapurSettings(),
+        monthKey: formatMonthKey(nowMs),
+      }),
+    [nowMs, state.kasDapurTransactions, state.kasDapurExpenseRequests, state.kasDapurCategories, state.kasDapurSettings],
+  );
+
+  const myTodayAttendance = useMemo(() => {
+    const todayYmd = formatDateYmd(nowMs);
+    return (state.attendanceRecords || []).find(
+      (r) => r.memberId === activeMember?.id && r.attendanceDate === todayYmd,
+    );
+  }, [nowMs, state.attendanceRecords, activeMember?.id]);
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -682,6 +937,69 @@ export const DashboardScreen: React.FC = () => {
         />
       </div>
 
+      {/* Compact HRIS Attendance & Kas Dapur Status Strip */}
+      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+        <ReShoesCard
+          onClick={() => setCurrentScreen(isManager ? 'hr_management' : 'absensi_saya')}
+          className="flex items-center justify-between gap-3"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+              <MapPin className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-xs font-bold text-[var(--text-primary)]">
+                {isManager
+                  ? `Absensi Tim Hari Ini: ${hrisQuickSummary.todayPresent + hrisQuickSummary.todayLate}/${hrisQuickSummary.activeStaffCount} Hadir`
+                  : myTodayAttendance?.checkInTime
+                  ? 'Absensi Hari Ini: Sudah Check-In'
+                  : 'Absensi Hari Ini: Belum Check-In GPS'}
+              </div>
+              <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                {isManager
+                  ? `${hrisQuickSummary.todayLate} telat · ${hrisQuickSummary.pendingLeavesCount + hrisQuickSummary.pendingCorrectionsCount} pengajuan pending`
+                  : 'Ketuk untuk buka Check-In GPS, Kalender 7-Warna & Izin'}
+              </div>
+            </div>
+          </div>
+          <StatusBadge
+            label={
+              isManager
+                ? `${hrisQuickSummary.monthPresenceRatePct}% Hadir`
+                : myTodayAttendance?.checkInTime
+                ? 'Tercatat'
+                : 'Absen Masuk'
+            }
+            tone={myTodayAttendance?.checkInTime || hrisQuickSummary.todayPresent > 0 ? 'success' : 'warning'}
+            className="shrink-0"
+          />
+        </ReShoesCard>
+
+        <ReShoesCard
+          onClick={() => setCurrentScreen('kas_dapur')}
+          className="flex items-center justify-between gap-3"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
+              <Coffee className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-xs font-bold text-[var(--text-primary)]">
+                Saldo Kas Dapur: {formatRupiah(kasDapurQuickSummary.currentBalanceRp)}
+              </div>
+              <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                Keluar bulan ini {formatRupiah(kasDapurQuickSummary.monthTotalExpenseRp)} · {kasDapurQuickSummary.pendingRequestsCount} pengajuan pending
+              </div>
+            </div>
+          </div>
+          <StatusBadge
+            label={kasDapurQuickSummary.pendingRequestsCount > 0 ? `${kasDapurQuickSummary.pendingRequestsCount} Review` : 'Kas Internal'}
+            tone={kasDapurQuickSummary.pendingRequestsCount > 0 ? 'warning' : 'info'}
+            className="shrink-0"
+          />
+        </ReShoesCard>
+      </div>
+
       {/* Modern Professional Visual Analytics Section */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* Left 7 Columns: Interactive 10-Day Revenue & Pair Volume Chart + Executive Flowing Prose */}
@@ -690,7 +1008,7 @@ export const DashboardScreen: React.FC = () => {
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--brand-gold)]">
-                  Visual Telemetry &amp; Performance Analytics
+                  Analitik Operasional &amp; Keuangan
                 </div>
                 <h2 className="text-sm font-extrabold text-[var(--text-primary)] sm:text-base">
                   {chartMetricMode === 'REVENUE'
@@ -752,36 +1070,83 @@ export const DashboardScreen: React.FC = () => {
               }))}
             />
 
-            {/* Data Storytelling Executive Narrative inside the Visual Analytics card */}
+            {/* Operational & Financial Analysis + Labeled Action Recommendations */}
             <div className="mt-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
-                  Data Storytelling · Operasional &amp; Arsitektur
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
+                  <TrendingUp className="h-3.5 w-3.5" />
+                  Analisis Operasional &amp; Keuangan
                 </span>
                 <button
                   type="button"
-                  onClick={() => setCurrentScreen('system_architecture')}
-                  className="text-[11px] font-bold text-[var(--info)] hover:underline"
+                  onClick={() =>
+                    setCurrentScreen(
+                      isOwner ? 'owner_financial_center' : isManager ? 'finance' : 'production_queue'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--info)] hover:underline"
                 >
-                  Buka Riset Arsitektur AI
+                  {isOwner ? 'Buka Owner Financial Center' : isManager ? 'Buka Laporan Keuangan' : 'Buka Antrean Produksi'}
+                  <ArrowUpRight className="h-3 w-3" />
                 </button>
               </div>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--text-primary)]">
-                <strong className="font-bold text-[var(--brand-gold)]">1. Situasi Lapangan — </strong>
-                {executiveDataStory.contextLead}
-              </p>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                <strong className="font-bold text-[var(--text-primary)]">2. Temuan Produksi &amp; Mutu — </strong>
-                {executiveDataStory.insightBeat}
-              </p>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                <strong className="font-bold text-[var(--text-primary)]">3. Mekanisme Teknis Sistem — </strong>
-                {executiveDataStory.mechanismBeat}
-              </p>
-              <p className="mt-2 border-t border-[var(--border-default)] pt-2 text-xs leading-relaxed text-[var(--text-primary)]">
-                <strong className="font-bold text-[var(--success)]">4. Langkah Strategis — </strong>
-                {executiveDataStory.actionTakeaway}
-              </p>
+
+              <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                    1. Aktivitas Operasional
+                  </div>
+                  <p className="font-mono-num mt-1 text-xs leading-relaxed text-[var(--text-primary)]">
+                    {executiveOperationalAnalysis.operationalSummary}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                    2. Kondisi Keuangan &amp; Arus Kas
+                  </div>
+                  <p className="font-mono-num mt-1 text-xs leading-relaxed text-[var(--text-primary)]">
+                    {executiveOperationalAnalysis.financialSummary}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-2.5 border-t border-[var(--border-default)] pt-2.5">
+                <div className="mb-1.5 text-[10px] font-extrabold uppercase tracking-wider text-[var(--text-secondary)]">
+                  3. Rekomendasi Tindakan
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {executiveOperationalAnalysis.recommendationLabels.map((rec) => {
+                    const toneClasses =
+                      rec.tone === 'error'
+                        ? 'border-[var(--error)]/40 bg-[var(--error-bg)] text-[var(--error)] hover:border-[var(--error)]'
+                        : rec.tone === 'warning'
+                          ? 'border-[var(--warning)]/40 bg-[var(--warning-bg)] text-[var(--warning)] hover:border-[var(--warning)]'
+                          : rec.tone === 'gold'
+                            ? 'border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/15 text-[var(--text-primary)] hover:border-[var(--brand-gold)]'
+                            : rec.tone === 'success'
+                              ? 'border-[var(--success)]/40 bg-[var(--success-bg)] text-[var(--success)] hover:border-[var(--success)]'
+                              : 'border-[var(--info)]/40 bg-[var(--info-bg)] text-[var(--info)] hover:border-[var(--info)]';
+
+                    return (
+                      <button
+                        key={rec.id}
+                        type="button"
+                        onClick={() => setCurrentScreen(rec.targetScreen)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${toneClasses}`}
+                      >
+                        {rec.id === 'owner_unlock' ? (
+                          <LockOpen className="h-3 w-3 shrink-0" />
+                        ) : (
+                          <CheckCircle2 className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="uppercase tracking-wide opacity-80">{rec.tag}:</span>
+                        <span>{rec.label}</span>
+                        <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </div>
         </div>

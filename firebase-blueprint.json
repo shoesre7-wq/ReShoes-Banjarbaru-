@@ -1164,7 +1164,9 @@
             "invites",
             "ownerPinRecords",
             "biConfig",
-            "marketingConfig"
+            "marketingConfig",
+            "hrisConfig",
+            "kasDapurConfig"
           ]
         },
         "dataMap": {
@@ -1260,7 +1262,17 @@
             "MKT_CAMPAIGN",
             "MKT_EXPERIMENT",
             "MKT_LOG",
-            "SOP_DOC"
+            "SOP_DOC",
+            "ATT_RECORD",
+            "ATT_LOC",
+            "ATT_LEAVE",
+            "ATT_CORR",
+            "ATT_PENALTY",
+            "ATT_PEN_PAY",
+            "ATT_LOCK",
+            "KD_TX",
+            "KD_REQ",
+            "KD_REC"
           ]
         },
         "entityId": {

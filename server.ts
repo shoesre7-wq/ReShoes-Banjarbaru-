@@ -8,11 +8,13 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { WebSocket, WebSocketServer } from 'ws';
 import { lookupVerifiedStaffInFirestore, verifyFirebaseGoogleIdToken } from './server/firebaseAuthVerify.ts';
 import {
+  HrisKasError,
   type PartialStateSnapshot,
   ProductionQueueEngine,
   QueueEngineError,
   type ServerStateSnapshot,
 } from './server/queueEngine.ts';
+import { scrubHrisAndKasForMemberRole, type HrisKasSnapshotSlice } from './server/hrisAndKasDapurEngine.ts';
 import { createUwsaeRouter } from './server/uwsaeRouter.ts';
 import {
   fetchLatestPopulatedSupabaseBackup,
@@ -310,6 +312,31 @@ function sensitiveEndpointRateLimiter(req: Request, res: Response, next: NextFun
 }
 app.use('/api/owner', sensitiveEndpointRateLimiter);
 app.use('/api/backup', sensitiveEndpointRateLimiter);
+app.use('/api/hris/settings', sensitiveEndpointRateLimiter);
+app.use('/api/hris/lock-month', sensitiveEndpointRateLimiter);
+app.use('/api/kas-dapur/settings', sensitiveEndpointRateLimiter);
+app.use('/api/kas-dapur/reconcile', sensitiveEndpointRateLimiter);
+
+const syncMediaRateWindowMs = 60_000;
+const syncMediaMaxRequests = 360;
+const syncMediaRateMap = new Map<string, number[]>();
+function syncMediaRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  const key = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const recent = (syncMediaRateMap.get(key) ?? []).filter((ts) => now - ts < syncMediaRateWindowMs);
+  if (recent.length >= syncMediaMaxRequests) {
+    res.status(429).json({
+      error: 'Terlalu banyak permintaan sinkronisasi/media dalam 1 menit.',
+      code: 'SYNC_RATE_LIMITED',
+    });
+    return;
+  }
+  recent.push(now);
+  syncMediaRateMap.set(key, recent);
+  next();
+}
+app.use('/api/sync', syncMediaRateLimiter);
+app.use('/api/media', syncMediaRateLimiter);
 
 const queueEngine = new ProductionQueueEngine();
 const httpServer = http.createServer(app);
@@ -323,6 +350,30 @@ const wss = new WebSocketServer({
   },
 });
 const wsClients = new Set<WebSocket>();
+const wsSessionMap = new WeakMap<WebSocket, SessionPayload>();
+
+function scopeSnapshotForSession<T extends PartialStateSnapshot | ServerStateSnapshot>(
+  snapshot: T,
+  session?: SessionPayload | null,
+): T {
+  if (!session) return snapshot;
+  const isPriv = session.role === 'OWNER' || session.role === 'ADMIN' || session.isOwnerSession;
+  if (isPriv) return snapshot;
+  if (!('attendanceRecords' in snapshot) && !('kasDapurTransactions' in snapshot)) {
+    return snapshot;
+  }
+  const s = snapshot as unknown as HrisKasSnapshotSlice;
+  if (!s.kasDapurSettings) return snapshot;
+  const scrubbed = scrubHrisAndKasForMemberRole(
+    s,
+    session.role as WorkshopMember['role'],
+    session.memberId,
+  );
+  return {
+    ...snapshot,
+    ...scrubbed,
+  };
+}
 
 let supabaseSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let localMirrorFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -543,15 +594,31 @@ function scheduleSupabaseAutoBackup(snapshot: PartialStateSnapshot | ServerState
 }
 
 function broadcastSnapshot(event: string, snapshot: PartialStateSnapshot | ServerStateSnapshot): void {
-  const payload = JSON.stringify({
+  const latestCursor = queueEngine.syncMedia.getLatestCursor();
+  const timestamp = Date.now();
+  const ownerPayload = JSON.stringify({
     type: 'state:sync',
     event,
-    timestamp: Date.now(),
+    timestamp,
+    latestCursor,
     snapshot,
   });
   for (const client of wsClients) {
     if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
+      const sess = wsSessionMap.get(client);
+      if (!sess || sess.role === 'OWNER' || sess.role === 'ADMIN' || sess.isOwnerSession) {
+        client.send(ownerPayload);
+      } else {
+        client.send(
+          JSON.stringify({
+            type: 'state:sync',
+            event,
+            timestamp,
+            latestCursor,
+            snapshot: scopeSnapshotForSession(snapshot, sess),
+          }),
+        );
+      }
     }
   }
   scheduleSupabaseAutoBackup(snapshot, event);
@@ -581,10 +648,12 @@ wss.on('connection', (ws, req) => {
   const authorizeSocket = (token: string | null) => {
     const session = verifySessionToken(token);
     if (!session) return false;
+    wsSessionMap.set(ws, session);
     if (!wsClients.has(ws)) {
       wsClients.add(ws);
     }
     try {
+      const latestCursor = queueEngine.syncMedia.getLatestCursor();
       if (skipInitialSnapshot) {
         ws.send(
           JSON.stringify({
@@ -592,6 +661,7 @@ wss.on('connection', (ws, req) => {
             event: 'ws:connected',
             timestamp: Date.now(),
             stateVersion: queueEngine.getStateVersion(),
+            latestCursor,
           })
         );
       } else {
@@ -600,7 +670,8 @@ wss.on('connection', (ws, req) => {
             type: 'state:sync',
             event: 'ws:connected',
             timestamp: Date.now(),
-            snapshot: queueEngine.getFullSnapshot(),
+            latestCursor,
+            snapshot: scopeSnapshotForSession(queueEngine.getFullSnapshot(), session),
           })
         );
       }
@@ -685,7 +756,7 @@ function ownerOrActorIdFromReq(req: Request): string | undefined {
 }
 
 function handleRouteError(res: Response, err: unknown): void {
-  if (err instanceof QueueEngineError) {
+  if (err instanceof QueueEngineError || err instanceof HrisKasError) {
     res.status(err.statusCode).json({ error: err.message, code: err.code });
     return;
   }
@@ -694,7 +765,10 @@ function handleRouteError(res: Response, err: unknown): void {
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req.header('authorization'));
+  let token = extractBearerToken(req.header('authorization'));
+  if (!token && req.method === 'GET' && req.path.startsWith('/media/') && typeof req.query.token === 'string') {
+    token = req.query.token.trim();
+  }
   const session = verifySessionToken(token);
   if (!session) {
     res.status(401).json({
@@ -1370,10 +1444,11 @@ app.patch('/api/members/:id/pin', (req, res) => {
   }
 });
 
-app.get('/api/state', (_req, res) => {
+app.get('/api/state', (req, res) => {
   try {
+    const session = (req as AuthenticatedRequest).authSession;
     res.json({
-      snapshot: queueEngine.getFullSnapshot(),
+      snapshot: scopeSnapshotForSession(queueEngine.getFullSnapshot(), session),
       needsCloudRestore: queueEngine.getNeedsCloudRestore(),
       cloudRestoreMode: queueEngine.getCloudRestoreMode(),
       storageEpoch: queueEngine.getStorageEpoch(),
@@ -1405,6 +1480,17 @@ app.post('/api/templates/save', (req, res) => {
     const { template, syncActiveRates } = (req.body as { template: ServiceTemplate; syncActiveRates?: boolean }) ?? {};
     const snapshot = queueEngine.saveServiceTemplate(actorIdFromReq(req), template, syncActiveRates !== false);
     broadcastSnapshot('template:saved', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/templates/delete', (req, res) => {
+  try {
+    const { templateId } = (req.body as { templateId: string }) ?? {};
+    const snapshot = queueEngine.deleteServiceTemplate(actorIdFromReq(req), templateId);
+    broadcastSnapshot('template:deleted', snapshot);
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1870,6 +1956,26 @@ app.post('/api/queue/supervisor/reassign', (req, res) => {
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('supervisor:reassign', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/queue/owner/unlock', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req) ?? '';
+    const { assignmentId, reason } = req.body as {
+      assignmentId: string;
+      reason?: string;
+    };
+    const snapshot = queueEngine.ownerUnlockQueueLock({
+      actorId,
+      assignmentId,
+      reason,
+      snapshotMode: 'QUEUE_DELTA',
+    });
+    broadcastSnapshot('owner:unlock_queue', snapshot);
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -3578,6 +3684,620 @@ app.delete('/api/sop-documents/:id', (req, res) => {
     broadcastSnapshot('sop_doc:deleted', snapshot);
     void flushBackendPersistence('sop_doc_deleted', { pushSupabase: true });
     res.json({ deletedId, snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// =========================================================================
+// ENTERPRISE DELTA SYNC, PAGINATION, MEDIA STORAGE & TELEMETRY APIS (MODULES A-J)
+// =========================================================================
+
+app.get('/api/orders/paginated', (req, res) => {
+  try {
+    const result = queueEngine.getOrdersPaginated(actorIdFromReq(req), {
+      page: Number(req.query.page ?? 1),
+      pageSize: Number(req.query.pageSize ?? 25),
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      archived: req.query.archived === '1' || req.query.archived === 'true',
+    });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/shoes/paginated', (req, res) => {
+  try {
+    const result = queueEngine.getShoesPaginated(actorIdFromReq(req), {
+      page: Number(req.query.page ?? 1),
+      pageSize: Number(req.query.pageSize ?? 25),
+      queueStatus: typeof req.query.queueStatus === 'string' ? req.query.queueStatus : undefined,
+      serviceCode: typeof req.query.serviceCode === 'string' ? req.query.serviceCode : undefined,
+      archived: req.query.archived === '1' || req.query.archived === 'true',
+    });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/sync/changes', (req, res) => {
+  try {
+    const rawTypes = typeof req.query.entityTypes === 'string' ? req.query.entityTypes : '';
+    const entityTypes = rawTypes
+      ? (rawTypes.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean) as Array<
+          'ORDER' | 'SHOE' | 'ASSIGNMENT' | 'WORK_PHOTO' | 'ORDER_PHOTO' | 'MEDIA_ASSET'
+        >)
+      : undefined;
+    const result = queueEngine.getSyncChangesForMember({
+      actorId: actorIdFromReq(req),
+      cursor: Number(req.query.cursor ?? 0),
+      limit: Number(req.query.limit ?? 100),
+      entityTypes,
+      deviceId: typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/sync/push', (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      deviceId?: string;
+      mutations?: Array<{
+        idempotencyKey: string;
+        entityType: 'ORDER' | 'SHOE' | 'ASSIGNMENT';
+        recordId: string;
+        expectedVersion?: number;
+        patch: Record<string, unknown>;
+      }>;
+    };
+    const result = queueEngine.pushSyncMutations({
+      actorId: actorIdFromReq(req),
+      deviceId: String(body.deviceId || 'device_web'),
+      mutations: Array.isArray(body.mutations) ? body.mutations : [],
+    });
+    if (result.applied.length > 0) {
+      broadcastSnapshot('sync:delta_pushed', queueEngine.getQueueSyncSnapshot({ forceFullQueueTables: false }));
+    }
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/sync/acknowledge', (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      deviceId?: string;
+      cursor?: number;
+      durationMs?: number;
+      bytesTransferred?: number;
+      connectionStatus?: 'ONLINE' | 'OFFLINE' | 'SYNCING' | 'ERROR';
+      pendingLocalChanges?: number;
+      pendingMediaUploads?: number;
+      failedMediaUploads?: number;
+      lastError?: string | null;
+      syncType?: 'INITIAL' | 'INCREMENTAL' | 'BACKGROUND' | 'MANUAL' | 'AUTO' | 'PUSH' | 'RETRY';
+      changesCount?: number;
+    };
+    const result = queueEngine.acknowledgeSyncCursorForMember({
+      actorId: actorIdFromReq(req),
+      deviceId: String(body.deviceId || 'device_web'),
+      cursor: Number(body.cursor ?? 0),
+      durationMs: body.durationMs,
+      bytesTransferred: body.bytesTransferred,
+      connectionStatus: body.connectionStatus,
+      pendingLocalChanges: body.pendingLocalChanges,
+      pendingMediaUploads: body.pendingMediaUploads,
+      failedMediaUploads: body.failedMediaUploads,
+      lastError: body.lastError,
+      syncType: body.syncType,
+      changesCount: body.changesCount,
+    });
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/sync/status', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req);
+    queueEngine.getActiveMemberForSession(actorId || '');
+    res.json({
+      latestCursor: queueEngine.syncMedia.getLatestCursor(),
+      stateVersion: queueEngine.getStateVersion(),
+      serverTimestamp: Date.now(),
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/sync/dashboard', (req, res) => {
+  const session = requireOwnerSession(req, res);
+  if (!session) return;
+  try {
+    const summary = queueEngine.getSyncDashboardForOwner(ownerOrActorIdFromReq(req));
+    res.json({ summary });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/upload', (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      photoId?: string;
+      entityKind?: 'WORK_PHOTO' | 'ORDER_PHOTO';
+      transactionId?: string;
+      orderId?: string;
+      shoeId?: string | null;
+      assignmentId?: string | null;
+      stageType?: string;
+      caption?: string | null;
+      fileName?: string;
+      mimeType?: string;
+      imageWidth?: number;
+      imageHeight?: number;
+      originalDataUrl?: string;
+      thumbnailDataUrl?: string;
+      mediumDataUrl?: string;
+      checksumSha256?: string;
+      idempotencyKey?: string;
+      originalFileId?: string | null;
+      thumbnailFileId?: string | null;
+      mediumFileId?: string | null;
+      driveWebViewLink?: string | null;
+    };
+    if (!body.originalDataUrl || !body.orderId) {
+      res.status(400).json({ error: 'orderId dan originalDataUrl wajib diisi.', code: 'INVALID_MEDIA_PAYLOAD' });
+      return;
+    }
+    const result = queueEngine.uploadAsyncMediaAndAttach({
+      actorId: actorIdFromReq(req),
+      photoId: body.photoId,
+      entityKind: body.entityKind === 'ORDER_PHOTO' ? 'ORDER_PHOTO' : 'WORK_PHOTO',
+      transactionId: body.transactionId,
+      orderId: body.orderId,
+      shoeId: body.shoeId ?? null,
+      assignmentId: body.assignmentId ?? null,
+      stageType: String(body.stageType || 'BEFORE'),
+      caption: body.caption ?? null,
+      fileName: body.fileName,
+      mimeType: body.mimeType,
+      imageWidth: body.imageWidth,
+      imageHeight: body.imageHeight,
+      originalDataUrl: body.originalDataUrl,
+      thumbnailDataUrl: body.thumbnailDataUrl,
+      mediumDataUrl: body.mediumDataUrl,
+      checksumSha256: body.checksumSha256,
+      idempotencyKey: body.idempotencyKey,
+      originalFileId: body.originalFileId ?? null,
+      thumbnailFileId: body.thumbnailFileId ?? null,
+      mediumFileId: body.mediumFileId ?? null,
+      driveWebViewLink: body.driveWebViewLink ?? null,
+      snapshotMode: 'QUEUE_DELTA',
+    });
+    broadcastSnapshot('media:uploaded', result.snapshot);
+    res.json({
+      asset: result.media.asset,
+      deduplicated: result.media.deduplicated,
+      dedupReason: result.media.dedupReason,
+      snapshot: result.snapshot,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.patch('/api/media/:photoId/drive-links', (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      originalFileId?: string | null;
+      thumbnailFileId?: string | null;
+      mediumFileId?: string | null;
+      driveWebViewLink?: string | null;
+      uploadStatus?: 'LOCAL_PENDING' | 'WAITING_UPLOAD' | 'UPLOADING' | 'COMPLETED' | 'FAILED' | 'RETRYING' | 'CANCELLED';
+      lastError?: string | null;
+    };
+    const result = queueEngine.linkMediaDriveLinks({
+      actorId: actorIdFromReq(req),
+      photoId: req.params.photoId,
+      originalFileId: body.originalFileId,
+      thumbnailFileId: body.thumbnailFileId,
+      mediumFileId: body.mediumFileId,
+      driveWebViewLink: body.driveWebViewLink,
+      uploadStatus: body.uploadStatus,
+      lastError: body.lastError,
+    });
+    broadcastSnapshot('media:drive_linked', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/media/transaction/:transactionId', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req);
+    if (!actorId) {
+      res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const assets = queueEngine.syncMedia.listMediaAssetsForTransaction(req.params.transactionId);
+    res.json({ assets });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/media/:photoId', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req);
+    if (!actorId) {
+      res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const asset = queueEngine.syncMedia.getMediaAsset(req.params.photoId);
+    if (!asset) {
+      res.status(404).json({ error: 'Media tidak ditemukan.', code: 'MEDIA_NOT_FOUND' });
+      return;
+    }
+    res.json({ asset });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+function serveMediaVariant(req: Request, res: Response, variant: 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL') {
+  try {
+    const binary = queueEngine.getMediaBinaryForMember(actorIdFromReq(req), String(req.params.photoId), variant);
+    if (!binary) {
+      res.status(404).json({ error: 'File gambar tidak ditemukan.', code: 'MEDIA_NOT_FOUND' });
+      return;
+    }
+    res.setHeader('Content-Type', binary.mimeType);
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('X-Media-Variant', binary.variantUsed);
+    res.send(binary.buffer);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+}
+
+app.get('/api/media/:photoId/thumbnail', (req, res) => serveMediaVariant(req, res, 'THUMBNAIL'));
+app.get('/api/media/:photoId/medium', (req, res) => serveMediaVariant(req, res, 'MEDIUM'));
+app.get('/api/media/:photoId/original', (req, res) => serveMediaVariant(req, res, 'ORIGINAL'));
+
+app.delete('/api/media/:photoId', (req, res) => {
+  try {
+    const session = (req as AuthenticatedRequest).authSession;
+    if (!session) {
+      res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const asset = queueEngine.syncMedia.getMediaAsset(req.params.photoId);
+    if (!asset) {
+      res.status(404).json({ error: 'Media tidak ditemukan.', code: 'MEDIA_NOT_FOUND' });
+      return;
+    }
+    const isAdminOrOwner = session.role === 'OWNER' || session.role === 'ADMIN' || session.isOwnerSession;
+    if (!isAdminOrOwner && asset.createdBy !== session.memberId) {
+      res.status(403).json({ error: 'Hanya Owner, Admin, atau pengunggah foto yang dapat menghapus media.', code: 'FORBIDDEN' });
+      return;
+    }
+    const actor = queueEngine.getActiveMemberForSession(session.memberId).member;
+    if (!actor) {
+      res.status(403).json({ error: 'Akun tidak aktif.', code: 'FORBIDDEN' });
+      return;
+    }
+    const ok = queueEngine.syncMedia.softDeleteMediaAsset(req.params.photoId, actor);
+    res.json({ ok, photoId: req.params.photoId });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// =========================================================================
+// MODUL 1: HRIS & ATTENDANCE GPS ROUTES
+// =========================================================================
+
+app.get('/api/hris/overview', (req, res) => {
+  try {
+    const monthKey = typeof req.query.monthKey === 'string' ? req.query.monthKey : undefined;
+    res.json(queueEngine.getHrisKasOverview(actorIdFromReq(req), monthKey));
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.put('/api/hris/settings', (req, res) => {
+  try {
+    const result = queueEngine.hrisUpdateSettings(ownerOrActorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('hris:settings_updated', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/schedules', (req, res) => {
+  try {
+    const result = queueEngine.hrisUpsertWorkSchedule(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('hris:schedule_saved', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/schedules/assign', (req, res) => {
+  try {
+    const { memberId, scheduleId, effectiveFrom } = (req.body as {
+      memberId?: string;
+      scheduleId?: string;
+      effectiveFrom?: string;
+    }) ?? {};
+    const result = queueEngine.hrisAssignWorkSchedule(
+      actorIdFromReq(req),
+      String(memberId || ''),
+      String(scheduleId || ''),
+      effectiveFrom,
+    );
+    broadcastSnapshot('hris:schedule_assigned', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/holidays', (req, res) => {
+  try {
+    const result = queueEngine.hrisUpsertHoliday(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('hris:holiday_saved', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.delete('/api/hris/holidays/:holidayId', (req, res) => {
+  try {
+    const snapshot = queueEngine.hrisDeleteHoliday(actorIdFromReq(req), req.params.holidayId);
+    broadcastSnapshot('hris:holiday_deleted', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/check-in', (req, res) => {
+  try {
+    const result = queueEngine.hrisCheckIn(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('hris:check_in', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/check-out', (req, res) => {
+  try {
+    const result = queueEngine.hrisCheckOut(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('hris:check_out', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/attendance/:attendanceId/verify', (req, res) => {
+  try {
+    const result = queueEngine.hrisVerifyAttendance(actorIdFromReq(req), req.params.attendanceId, req.body ?? {});
+    broadcastSnapshot('hris:attendance_verified', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/leaves', (req, res) => {
+  try {
+    const result = queueEngine.hrisSubmitLeave(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('hris:leave_submitted', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/leaves/:leaveId/review', (req, res) => {
+  try {
+    const { decision, reviewNotes } = (req.body as { decision?: 'APPROVED' | 'REJECTED'; reviewNotes?: string }) ?? {};
+    const result = queueEngine.hrisReviewLeave(
+      actorIdFromReq(req),
+      req.params.leaveId,
+      decision === 'REJECTED' ? 'REJECTED' : 'APPROVED',
+      reviewNotes,
+    );
+    broadcastSnapshot('hris:leave_reviewed', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/corrections', (req, res) => {
+  try {
+    const result = queueEngine.hrisSubmitCorrection(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('hris:correction_submitted', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/corrections/:correctionId/review', (req, res) => {
+  try {
+    const { decision, reviewNotes } = (req.body as { decision?: 'APPROVED' | 'REJECTED'; reviewNotes?: string }) ?? {};
+    const result = queueEngine.hrisReviewCorrection(
+      actorIdFromReq(req),
+      req.params.correctionId,
+      decision === 'REJECTED' ? 'REJECTED' : 'APPROVED',
+      reviewNotes,
+    );
+    broadcastSnapshot('hris:correction_reviewed', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/penalties/:penaltyId/dispute', (req, res) => {
+  try {
+    const { disputeReason } = (req.body as { disputeReason?: string }) ?? {};
+    const result = queueEngine.hrisDisputePenalty(actorIdFromReq(req), req.params.penaltyId, String(disputeReason || ''));
+    broadcastSnapshot('hris:penalty_disputed', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/penalties/:penaltyId/review', (req, res) => {
+  try {
+    const result = queueEngine.hrisReviewPenalty(actorIdFromReq(req), req.params.penaltyId, req.body ?? {});
+    broadcastSnapshot('hris:penalty_reviewed', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/penalties/:penaltyId/collect', (req, res) => {
+  try {
+    const result = queueEngine.hrisCollectPenaltyToKasDapur(actorIdFromReq(req), req.params.penaltyId, req.body ?? {});
+    broadcastSnapshot('hris:penalty_collected', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/scan-eod', (req, res) => {
+  try {
+    const { targetDateYmd } = (req.body as { targetDateYmd?: string }) ?? {};
+    const result = queueEngine.hrisScanEodAbsences(actorIdFromReq(req), targetDateYmd);
+    broadcastSnapshot('hris:eod_scanned', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/hris/lock-month', (req, res) => {
+  try {
+    const { monthKey, notes } = (req.body as { monthKey?: string; notes?: string }) ?? {};
+    const result = queueEngine.hrisLockMonth(ownerOrActorIdFromReq(req), String(monthKey || ''), notes);
+    broadcastSnapshot('hris:month_locked', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// =========================================================================
+// MODUL 2: KAS DAPUR ROUTES
+// =========================================================================
+
+app.put('/api/kas-dapur/settings', (req, res) => {
+  try {
+    const result = queueEngine.kasDapurUpdateSettings(ownerOrActorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('kas_dapur:settings_updated', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/kas-dapur/categories', (req, res) => {
+  try {
+    const result = queueEngine.kasDapurUpsertCategory(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('kas_dapur:category_saved', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/kas-dapur/income', (req, res) => {
+  try {
+    const result = queueEngine.kasDapurRecordIncome(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('kas_dapur:income_posted', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/kas-dapur/expense', (req, res) => {
+  try {
+    const result = queueEngine.kasDapurRecordExpense(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('kas_dapur:expense_posted', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/kas-dapur/requests', (req, res) => {
+  try {
+    const result = queueEngine.kasDapurSubmitExpenseRequest(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('kas_dapur:request_submitted', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/kas-dapur/requests/:requestId/review', (req, res) => {
+  try {
+    const { decision, reviewNotes } = (req.body as { decision?: 'APPROVED' | 'REJECTED'; reviewNotes?: string }) ?? {};
+    const result = queueEngine.kasDapurReviewExpenseRequest(
+      actorIdFromReq(req),
+      req.params.requestId,
+      decision === 'REJECTED' ? 'REJECTED' : 'APPROVED',
+      reviewNotes,
+    );
+    broadcastSnapshot('kas_dapur:request_reviewed', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/kas-dapur/transactions/:transactionId/reverse', (req, res) => {
+  try {
+    const { reason } = (req.body as { reason?: string }) ?? {};
+    const result = queueEngine.kasDapurReverseTransaction(ownerOrActorIdFromReq(req), req.params.transactionId, String(reason || ''));
+    broadcastSnapshot('kas_dapur:transaction_reversed', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/kas-dapur/reconcile', (req, res) => {
+  try {
+    const result = queueEngine.kasDapurReconcileMonth(actorIdFromReq(req), req.body ?? {});
+    broadcastSnapshot('kas_dapur:reconciled', result.snapshot);
+    res.json(result);
   } catch (err) {
     handleRouteError(res, err);
   }

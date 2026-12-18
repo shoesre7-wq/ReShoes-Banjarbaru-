@@ -220,8 +220,8 @@ export function computeOperationalIntelligence(params: {
 }): OperationalIntelligenceBundle {
   const nowMillis = params.nowMillis ?? Date.now();
   const slaIncludeHoldTime = params.settings.slaIncludeHoldTime ?? false;
-  const warningHours = params.settings.deadlineWarningHours ?? 24;
-  const criticalHours = params.settings.deadlineCriticalHours ?? 6;
+  const warningHours = params.settings.deadlineWarningHours ?? 120;
+  const criticalHours = params.settings.deadlineCriticalHours ?? 72;
   const { startMillis, endMillis } = params.window;
 
   const shoesInPeriod = params.shoes.filter(
@@ -696,8 +696,8 @@ export function buildOperationalPeriodReport(params: {
     .filter((e) => e.earnedAtMillis >= window.startMillis && e.earnedAtMillis <= window.endMillis)
     .reduce((a, e) => a + Math.max(0, e.amountRp), 0);
 
-  const warningHours = params.settings.deadlineWarningHours ?? 24;
-  const criticalHours = params.settings.deadlineCriticalHours ?? 6;
+  const warningHours = params.settings.deadlineWarningHours ?? 120;
+  const criticalHours = params.settings.deadlineCriticalHours ?? 72;
   const activeShoes = params.shoes.filter((s) => !s.archived && s.status !== 'COMPLETED');
   const overdueShoes = activeShoes
     .map((s) => {

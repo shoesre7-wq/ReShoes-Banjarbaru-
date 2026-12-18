@@ -20,12 +20,17 @@ import type {
   Partner,
   PaymentTransaction,
   PrinterReceiptSettings,
+  ServiceCode,
+  ServiceStageConfig,
+  ServiceTemplate,
   Shoe,
   ShoeQueueStatus,
+  SystemSettings,
   WhatsAppTemplate,
   WhatsAppTemplateKey,
 } from '../types/models.ts';
 import {
+  getServiceCategoryLabel,
   ORDER_ENTITY_TYPE_LABELS,
   ORDER_PAYMENT_STATUS_LABELS,
 } from '../types/models.ts';
@@ -196,8 +201,8 @@ export function formatLiveCountdown(
   deadlineMillis: number,
   nowMillis = Date.now(),
   queueStatus?: ShoeQueueStatus | string,
-  warningHours = 24,
-  criticalHours = 6,
+  warningHours = 120,
+  criticalHours = 72,
   isCompleted = false,
   slaIncludeHoldTime = false
 ): LiveCountdownInfo {
@@ -230,8 +235,20 @@ export function formatLiveCountdown(
   }
 
   const remainingHours = diff / 3_600_000;
+  const criticalDays = criticalHours >= 24 ? Math.round(criticalHours / 24) : 0;
+  const warningDays = warningHours >= 24 ? Math.max(criticalDays, Math.round(warningHours / 24)) : 0;
   const urgency: DeadlineUrgency =
-    remainingHours <= criticalHours ? 'CRITICAL' : remainingHours <= warningHours ? 'WARNING' : 'NORMAL';
+    criticalHours >= 24
+      ? calendarDaysDiff <= criticalDays
+        ? 'CRITICAL'
+        : calendarDaysDiff <= warningDays
+          ? 'WARNING'
+          : 'NORMAL'
+      : remainingHours <= criticalHours
+        ? 'CRITICAL'
+        : remainingHours <= warningHours
+          ? 'WARNING'
+          : 'NORMAL';
 
   const label =
     calendarDaysDiff >= 1
@@ -902,7 +919,13 @@ export function computeSnapshotFreshness(
     arr('customers').length +
     arr('financialSnapshots').length +
     arr('inventoryMovements').length +
-    arr('sopDocuments').length;
+    arr('sopDocuments').length +
+    arr('attendanceRecords').length +
+    arr('attendancePenalties').length +
+    arr('attendanceLeaves').length +
+    arr('attendanceCorrections').length +
+    arr('kasDapurTransactions').length +
+    arr('kasDapurExpenseRequests').length;
 
   let latestMutationAt = 0;
   const trackTs = (val: unknown) => {
@@ -929,6 +952,12 @@ export function computeSnapshotFreshness(
     'qcInspections',
     'invites',
     'sopDocuments',
+    'attendanceRecords',
+    'attendancePenalties',
+    'attendanceLeaves',
+    'attendanceCorrections',
+    'kasDapurTransactions',
+    'kasDapurExpenseRequests',
   ]) {
     for (const item of arr(key)) {
       if (!item || typeof item !== 'object') continue;
@@ -938,6 +967,8 @@ export function computeSnapshotFreshness(
       trackTs(r.approvedAtMillis);
       trackTs(r.completedAtMillis);
       trackTs(r.transactionDateMillis);
+      trackTs(r.transactionTime);
+      trackTs(r.checkInTime);
     }
   }
 
@@ -1077,7 +1108,13 @@ export function hasDurableSnapshotData(
     hasNonEmptyArray('payrolls') ||
     hasNonEmptyArray('payrollPayments') ||
     hasNonEmptyArray('adjustments') ||
-    hasNonEmptyArray('paymentTransactions')
+    hasNonEmptyArray('paymentTransactions') ||
+    hasNonEmptyArray('attendanceRecords') ||
+    hasNonEmptyArray('attendancePenalties') ||
+    hasNonEmptyArray('attendanceLeaves') ||
+    hasNonEmptyArray('attendanceCorrections') ||
+    hasNonEmptyArray('kasDapurTransactions') ||
+    hasNonEmptyArray('kasDapurExpenseRequests')
   ) {
     return true;
   }
@@ -1177,4 +1214,116 @@ export function selectFreshestNonEmptyBackupCandidate<T extends Record<string, u
 
   return best;
 }
+
+export function getTemplateCategoryDisplay(
+  tpl: Pick<ServiceTemplate, 'code' | 'categoryName' | 'name'>,
+  settings?: Pick<SystemSettings, 'workflowCategoryLabels'> | null
+): string {
+  const custom = tpl.categoryName?.trim();
+  if (custom) return custom;
+  return getServiceCategoryLabel(tpl.code, settings?.workflowCategoryLabels);
+}
+
+export function resolveTemplateForService(params: {
+  templates: ServiceTemplate[];
+  templateId?: string | null;
+  serviceCode: ServiceCode;
+  serviceCatalogCode?: string | null;
+  catalogItems?: MasterServiceItem[];
+}): ServiceTemplate | undefined {
+  const { templates, templateId, serviceCode, serviceCatalogCode, catalogItems } = params;
+  if (!templates || templates.length === 0) return undefined;
+  if (templateId) {
+    const byId = templates.find((t) => t.id === templateId);
+    if (byId) return byId;
+  }
+  if (serviceCatalogCode && catalogItems?.length) {
+    const cat = catalogItems.find((c) => c.catalogCode === serviceCatalogCode);
+    if (cat?.templateId) {
+      const byCatTpl = templates.find((t) => t.id === cat.templateId);
+      if (byCatTpl) return byCatTpl;
+    }
+  }
+  return (
+    templates.find((t) => t.code === serviceCode && t.active) ??
+    templates.find((t) => t.code === serviceCode) ??
+    templates[0]
+  );
+}
+
+export interface ComputedStageWage {
+  stageCode: string;
+  wageRp: number;
+  wageSourceMode: 'POLICY' | 'PERCENT_OF_PRICE';
+  wagePercentSnapshot: number | null;
+  serviceLinePriceRp: number;
+}
+
+export function computeStageWagesForTemplateLine(params: {
+  template: ServiceTemplate;
+  stages: ServiceStageConfig[];
+  linePosPriceRp: number;
+  settings?: Pick<SystemSettings, 'wagePolicyMethod' | 'defaultPriceWagePct'> | null;
+}): ComputedStageWage[] {
+  const { template, stages, settings } = params;
+  const safePrice = Math.max(0, Math.round(Number(params.linePosPriceRp) || 0));
+  const useTemplatePct = template.wageCalculationMode === 'PERCENT_OF_PRICE';
+  const useGlobalPct = settings?.wagePolicyMethod === 'PERCENTAGE_OF_PRICE';
+
+  if (!useTemplatePct && !useGlobalPct) {
+    return stages.map((stg) => ({
+      stageCode: stg.stageCode,
+      wageRp: Math.max(0, Math.round(Number(stg.tariffRp) || 0)),
+      wageSourceMode: 'POLICY',
+      wagePercentSnapshot: null,
+      serviceLinePriceRp: safePrice,
+    }));
+  }
+
+  const count = Math.max(1, stages.length);
+  const splitMode = useTemplatePct ? (template.wagePctSplitMode ?? 'EQUAL') : 'EQUAL';
+
+  if (splitMode === 'CUSTOM_STAGE_PCT') {
+    const stagePcts = stages.map((s) => Math.max(0, Number(s.tariffPct ?? 0)));
+    const sumPct = stagePcts.reduce((a, b) => a + b, 0);
+    if (sumPct > 0) {
+      const targetTotalRp = Math.round((safePrice * sumPct) / 100);
+      const rawWages = stagePcts.map((pct) => Math.floor((safePrice * pct) / 100));
+      let diff = targetTotalRp - rawWages.reduce((a, b) => a + b, 0);
+      let idx = 0;
+      while (diff > 0 && stages.length > 0) {
+        if (stagePcts[idx % stages.length] > 0) {
+          rawWages[idx % stages.length] += 1;
+          diff -= 1;
+        }
+        idx += 1;
+        if (idx > stages.length * 10) break;
+      }
+      return stages.map((stg, i) => ({
+        stageCode: stg.stageCode,
+        wageRp: Math.max(0, rawWages[i] ?? 0),
+        wageSourceMode: 'PERCENT_OF_PRICE',
+        wagePercentSnapshot: Math.round(stagePcts[i] * 100) / 100,
+        serviceLinePriceRp: safePrice,
+      }));
+    }
+  }
+
+  const totalPct = useTemplatePct
+    ? Math.max(0, Number(template.wagePricePct ?? 0))
+    : Math.max(0, Number(template.wagePricePct ?? settings?.defaultPriceWagePct ?? 40));
+  const totalRp = Math.round((safePrice * totalPct) / 100);
+  const base = Math.floor(totalRp / count);
+  const rem = totalRp - base * count;
+  const perStagePct = Math.round((totalPct / count) * 100) / 100;
+
+  return stages.map((stg, idx) => ({
+    stageCode: stg.stageCode,
+    wageRp: Math.max(0, base + (idx < rem ? 1 : 0)),
+    wageSourceMode: 'PERCENT_OF_PRICE',
+    wagePercentSnapshot: perStagePct,
+    serviceLinePriceRp: safePrice,
+  }));
+}
+
 

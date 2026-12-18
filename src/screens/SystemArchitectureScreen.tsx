@@ -16,6 +16,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import { SystemArchitectureDiagrams } from '../components/SystemArchitectureDiagrams';
+import { BusinessLogicErdKidFriendly } from '../components/BusinessLogicErdKidFriendly';
 import {
   SubModuleSystemInfoCard,
   VisionMissionSystemShowcase,
@@ -24,6 +25,7 @@ import { useReShoes } from '../store/ReShoesContext';
 
 type ArchitectureSubModuleId =
   | 'ALL'
+  | 'BUSINESS_ERD'
   | 'MODERN_DIAGRAM'
   | 'DESIGN_TOKENS'
   | 'MODULE_DIRECTORY'
@@ -224,6 +226,8 @@ export const SystemArchitectureScreen: React.FC = () => {
 
   const activeSubModuleInfoKey = useMemo(() => {
     switch (activeSubModule) {
+      case 'BUSINESS_ERD':
+        return 'arch_sub_business_erd';
       case 'MODERN_DIAGRAM':
         return 'arch_sub_modern_diagram';
       case 'DESIGN_TOKENS':
@@ -233,7 +237,7 @@ export const SystemArchitectureScreen: React.FC = () => {
       case 'AI_SYNTHESIS':
         return 'arch_sub_ai_synthesis';
       default:
-        return 'arch_sub_modern_diagram';
+        return 'arch_sub_business_erd';
     }
   }, [activeSubModule]);
 
@@ -331,10 +335,11 @@ export const SystemArchitectureScreen: React.FC = () => {
         <div className="mt-4 flex flex-wrap gap-2 border-t border-[var(--border-default)] pt-4">
           {[
             { id: 'ALL' as const, label: 'Semua Sub-Modul Teknis', icon: <Sparkles className="h-3.5 w-3.5" /> },
-            { id: 'MODERN_DIAGRAM' as const, label: '1. Diagram Visual Arsitektur Modern', icon: <Workflow className="h-3.5 w-3.5" /> },
-            { id: 'DESIGN_TOKENS' as const, label: '2. Design Token & Identitas Visual', icon: <Palette className="h-3.5 w-3.5" /> },
-            { id: 'MODULE_DIRECTORY' as const, label: '3. Informasi Sistem Tiap Modul & Sub-Modul', icon: <Layers className="h-3.5 w-3.5" /> },
-            { id: 'AI_SYNTHESIS' as const, label: '4. Sintesis AI & Riset Multi Sumber', icon: <Bot className="h-3.5 w-3.5" /> },
+            { id: 'BUSINESS_ERD' as const, label: '1. ERD Bisnis (Bahasa Sederhana)', icon: <GitBranch className="h-3.5 w-3.5" /> },
+            { id: 'MODERN_DIAGRAM' as const, label: '2. Diagram Visual Arsitektur Modern', icon: <Workflow className="h-3.5 w-3.5" /> },
+            { id: 'DESIGN_TOKENS' as const, label: '3. Design Token & Identitas Visual', icon: <Palette className="h-3.5 w-3.5" /> },
+            { id: 'MODULE_DIRECTORY' as const, label: '4. Informasi Sistem Tiap Modul & Sub-Modul', icon: <Layers className="h-3.5 w-3.5" /> },
+            { id: 'AI_SYNTHESIS' as const, label: '5. Sintesis AI & Riset Multi Sumber', icon: <Bot className="h-3.5 w-3.5" /> },
           ].map((tab) => {
             const active = activeSubModule === tab.id;
             return (
@@ -359,8 +364,13 @@ export const SystemArchitectureScreen: React.FC = () => {
       {/* Contextual Sub-Module System Info Card */}
       <SubModuleSystemInfoCard subModuleKey={activeSubModuleInfoKey} />
 
+      {/* ERD Sistem Bisnis dalam Bahasa Sederhana untuk Anak Kecil */}
+      {(activeSubModule === 'ALL' || activeSubModule === 'BUSINESS_ERD') && (
+        <BusinessLogicErdKidFriendly />
+      )}
+
       {/* Diagram Visual Modern, Design Token & Direktori Informasi Sistem Modul */}
-      {activeSubModule !== 'AI_SYNTHESIS' && (
+      {activeSubModule !== 'AI_SYNTHESIS' && activeSubModule !== 'BUSINESS_ERD' && (
         <VisionMissionSystemShowcase
           initialSection={
             activeSubModule === 'ALL'
@@ -375,6 +385,7 @@ export const SystemArchitectureScreen: React.FC = () => {
       )}
 
       {/* Live AI Multi-Source Workflow & Architecture Synthesis Panel */}
+      {(activeSubModule === 'ALL' || activeSubModule === 'AI_SYNTHESIS') && (
       <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-default)] pb-3.5">
           <div className="flex items-center gap-2.5">
@@ -477,10 +488,15 @@ export const SystemArchitectureScreen: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
 
       {/* Interactive SVG Diagram Canvas */}
-      <SystemArchitectureDiagrams initialTab="workflow" />
+      {(activeSubModule === 'ALL' || activeSubModule === 'MODERN_DIAGRAM') && (
+        <SystemArchitectureDiagrams initialTab="workflow" />
+      )}
 
+      {(activeSubModule === 'ALL' || activeSubModule === 'MODERN_DIAGRAM' || activeSubModule === 'AI_SYNTHESIS') && (
+      <>
       {/* Four Pillar Flowing Narrative Sections Describing the Current Web App */}
       <div className="grid gap-4 lg:grid-cols-2">
         <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5">
@@ -582,6 +598,8 @@ export const SystemArchitectureScreen: React.FC = () => {
           </div>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 };

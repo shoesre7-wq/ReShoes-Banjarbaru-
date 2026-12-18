@@ -96,6 +96,23 @@ import type {
   MarketingExperiment,
   MarketingAgentSettings,
   MarketingAgentLog,
+  AttendanceSettings,
+  AttendanceRateChangeLog,
+  WorkSchedule,
+  WorkScheduleAssignment,
+  HolidayCalendarItem,
+  AttendanceRecord,
+  AttendanceLocationLog,
+  AttendanceLeaveRequest,
+  AttendanceCorrectionRequest,
+  AttendancePenalty,
+  AttendancePenaltyPayment,
+  AttendanceMonthlySummary,
+  KasDapurSettings,
+  KasDapurCategory,
+  KasDapurTransaction,
+  KasDapurExpenseRequest,
+  KasDapurReconciliation,
 } from '../types/models';
 import { hasDurableSnapshotData } from '../utils/formatters';
 import { firebaseApp, firebaseAuth } from './gmailAuth';
@@ -597,7 +614,17 @@ export type LedgerKind =
   | 'MKT_CAMPAIGN'
   | 'MKT_EXPERIMENT'
   | 'MKT_LOG'
-  | 'SOP_DOC';
+  | 'SOP_DOC'
+  | 'ATT_RECORD'
+  | 'ATT_LOC'
+  | 'ATT_LEAVE'
+  | 'ATT_CORR'
+  | 'ATT_PENALTY'
+  | 'ATT_PEN_PAY'
+  | 'ATT_LOCK'
+  | 'KD_TX'
+  | 'KD_REQ'
+  | 'KD_REC';
 
 const NON_SENSITIVE_LEDGER_KINDS: LedgerKind[] = [
   'EARNING',
@@ -626,6 +653,16 @@ const ADMIN_READABLE_LEDGER_KINDS: LedgerKind[] = [
   'FIN_SNAPSHOT',
   'PAYMENT_TX',
   'WA_LOG',
+  'ATT_RECORD',
+  'ATT_LOC',
+  'ATT_LEAVE',
+  'ATT_CORR',
+  'ATT_PENALTY',
+  'ATT_PEN_PAY',
+  'ATT_LOCK',
+  'KD_TX',
+  'KD_REQ',
+  'KD_REC',
 ];
 
 const OWNER_ONLY_BI_LEDGER_KINDS: LedgerKind[] = [
@@ -667,7 +704,9 @@ export type ConfigDocKind =
   | 'invites'
   | 'ownerPinRecords'
   | 'biConfig'
-  | 'marketingConfig';
+  | 'marketingConfig'
+  | 'hrisConfig'
+  | 'kasDapurConfig';
 
 const ALL_CONFIG_KINDS: ConfigDocKind[] = [
   'settings',
@@ -683,6 +722,8 @@ const ALL_CONFIG_KINDS: ConfigDocKind[] = [
   'ownerPinRecords',
   'biConfig',
   'marketingConfig',
+  'hrisConfig',
+  'kasDapurConfig',
 ];
 
 const ADMIN_READABLE_CONFIG_KINDS: ConfigDocKind[] = [
@@ -696,6 +737,8 @@ const ADMIN_READABLE_CONFIG_KINDS: ConfigDocKind[] = [
   'whatsappTemplates',
   'partners',
   'invites',
+  'hrisConfig',
+  'kasDapurConfig',
 ];
 
 const TECH_READABLE_CONFIG_KINDS: ConfigDocKind[] = [
@@ -707,6 +750,8 @@ const TECH_READABLE_CONFIG_KINDS: ConfigDocKind[] = [
   'inventoryItems',
   'technicians',
   'whatsappTemplates',
+  'hrisConfig',
+  'kasDapurConfig',
 ];
 
 let connectionTestRunPromise: Promise<{ ok: boolean; offline: boolean; error?: string }> | null = null;
@@ -1603,6 +1648,72 @@ export interface PendingWriteOp {
   archived?: boolean;
 }
 
+const OWNER_DELETABLE_SUBCOLLECTIONS = new Set([
+  'staffAccess',
+  'members',
+  'customers',
+  'orders',
+  'shoes',
+  'assignments',
+  'photos',
+  'configDocs',
+  'ledgerRecords',
+]);
+
+function isOwnerDeletableWorkshopDocPath(docPath: string): boolean {
+  const parts = docPath.split('/');
+  return parts.length === 4 && parts[0] === 'workshops' && OWNER_DELETABLE_SUBCOLLECTIONS.has(parts[2]);
+}
+
+function isFirestoreTimestampValue(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  return (
+    typeof (val as { toMillis?: unknown }).toMillis === 'function' ||
+    (typeof (val as { seconds?: unknown }).seconds === 'number' &&
+      typeof (val as { nanoseconds?: unknown }).nanoseconds === 'number')
+  );
+}
+
+export function hasLegacySchemaDrift(
+  existingData: Record<string, unknown> | undefined,
+  expectedFields: Record<string, unknown>
+): boolean {
+  if (!existingData || typeof existingData !== 'object') return true;
+  if (!isFirestoreTimestampValue(existingData.createdAt) || !isFirestoreTimestampValue(existingData.updatedAt)) {
+    return true;
+  }
+  if (
+    typeof existingData.createdByUid !== 'string' ||
+    !isValidFirestoreId(existingData.createdByUid)
+  ) {
+    return true;
+  }
+  const allowedKeys = new Set([...Object.keys(expectedFields), 'createdAt', 'updatedAt']);
+  for (const reqKey of Object.keys(expectedFields)) {
+    if (!(reqKey in existingData)) {
+      return true;
+    }
+  }
+  for (const existingKey of Object.keys(existingData)) {
+    if (!allowedKeys.has(existingKey)) {
+      return true;
+    }
+  }
+  if (
+    'id' in expectedFields &&
+    existingData.id !== expectedFields.id
+  ) {
+    return true;
+  }
+  if (
+    'workshopId' in expectedFields &&
+    existingData.workshopId !== expectedFields.workshopId
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function chunkWriteOpsByLimits(ops: PendingWriteOp[]): PendingWriteOp[][] {
   if (ops.length === 0) return [];
   // Deduplicate by document path (latest op wins) because Firestore forbids multiple writes to one doc in a batch
@@ -1640,58 +1751,107 @@ export function chunkWriteOpsByLimits(ops: PendingWriteOp[]): PendingWriteOp[][]
   return chunks;
 }
 
-async function commitWriteOps(ops: PendingWriteOp[]): Promise<void> {
-  if (ops.length === 0) return;
-  const chunks = chunkWriteOpsByLimits(ops);
-  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
-    const chunk = chunks[chunkIdx];
-    const batch = writeBatch(db);
-    for (const op of chunk) {
-      const segments = op.path.split('/');
-      const ref = doc(db, segments[0], ...segments.slice(1));
-      if (op.kind === 'delete') {
-        batch.delete(ref);
-      } else if (op.kind === 'create') {
-        batch.set(ref, {
-          ...(op.fields ?? {}),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.update(ref, {
-          ...(op.updateFields ?? {}),
-          updatedAt: serverTimestamp(),
-        });
+function recordCommittedOpsInCache(ops: PendingWriteOp[]): void {
+  for (const op of ops) {
+    if (op.kind === 'delete') {
+      knownDocPaths.delete(op.path);
+      knownArchivedPaths.delete(op.path);
+      syncedDigests.delete(op.path);
+    } else {
+      knownDocPaths.add(op.path);
+      if (op.archived === true) {
+        knownArchivedPaths.add(op.path);
+      } else if (op.archived === false) {
+        knownArchivedPaths.delete(op.path);
+      }
+      if (op.digest !== undefined) {
+        syncedDigests.set(op.path, op.digest);
       }
     }
-    try {
-      await batch.commit();
-      for (const op of chunk) {
-        if (op.kind === 'delete') {
-          knownDocPaths.delete(op.path);
-          knownArchivedPaths.delete(op.path);
-          syncedDigests.delete(op.path);
-        } else {
-          knownDocPaths.add(op.path);
-          if (op.archived === true) {
-            knownArchivedPaths.add(op.path);
-          } else if (op.archived === false) {
-            knownArchivedPaths.delete(op.path);
-          }
-          if (op.digest !== undefined) {
-            syncedDigests.set(op.path, op.digest);
-          }
-        }
-      }
-      // Yield to browser event loop between large multi-MB batch commits to keep UI responsive
-      if (chunkIdx + 1 < chunks.length) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
-    } catch (error) {
-      // Only force re-hydration for non-quota conflicts; never clear hydration cache on quota exhaustion
-      if (!isFirestoreQuotaError(error)) {
-        hydratedSessionKey = null;
-      }
+  }
+}
+
+async function tryRecoverSingleWriteOp(
+  op: PendingWriteOp,
+  canOwnerRepairLegacyDoc: boolean
+): Promise<boolean> {
+  if ((op.kind !== 'update' && op.kind !== 'create') || !op.fields) {
+    return false;
+  }
+  const segments = op.path.split('/');
+  if (segments.length < 2) return false;
+  const ref = doc(db, segments[0], ...segments.slice(1));
+  const snap = await getDoc(ref);
+
+  if (!snap.exists()) {
+    await setDoc(ref, {
+      ...op.fields,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    recordCommittedOpsInCache([{ ...op, kind: 'create' }]);
+    return true;
+  }
+
+  const existingData = snap.data() as Record<string, unknown> | undefined;
+  if (
+    op.kind === 'create' &&
+    op.updateFields &&
+    existingData &&
+    !hasLegacySchemaDrift(existingData, op.fields)
+  ) {
+    await updateDoc(ref, {
+      ...op.updateFields,
+      updatedAt: serverTimestamp(),
+    });
+    recordCommittedOpsInCache([{ ...op, kind: 'update' }]);
+    return true;
+  }
+
+  if (canOwnerRepairLegacyDoc && isOwnerDeletableWorkshopDocPath(op.path)) {
+    // Update/create already failed despite valid op.fields; replace drifted/corrupted doc atomically as Owner
+    await deleteDoc(ref);
+    await setDoc(ref, {
+      ...op.fields,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    recordCommittedOpsInCache([{ ...op, kind: 'create' }]);
+    return true;
+  }
+
+  return false;
+}
+
+async function commitChunkWithBisectAndRecovery(
+  chunk: PendingWriteOp[],
+  canOwnerRepairLegacyDoc: boolean
+): Promise<void> {
+  if (chunk.length === 0) return;
+  const batch = writeBatch(db);
+  for (const op of chunk) {
+    const segments = op.path.split('/');
+    const ref = doc(db, segments[0], ...segments.slice(1));
+    if (op.kind === 'delete') {
+      batch.delete(ref);
+    } else if (op.kind === 'create') {
+      batch.set(ref, {
+        ...(op.fields ?? {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(ref, {
+        ...(op.updateFields ?? {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+  try {
+    await batch.commit();
+    recordCommittedOpsInCache(chunk);
+  } catch (error) {
+    if (isFirestoreQuotaError(error) || isFirestoreOfflineError(error)) {
       const samplePath = chunk[0]?.path ?? 'workshops';
       const opType =
         chunk[0]?.kind === 'delete'
@@ -1700,6 +1860,49 @@ async function commitWriteOps(ops: PendingWriteOp[]): Promise<void> {
             ? OperationType.CREATE
             : OperationType.UPDATE;
       handleFirestoreError(error, opType, samplePath);
+    }
+
+    if (chunk.length > 1) {
+      const mid = Math.floor(chunk.length / 2);
+      await commitChunkWithBisectAndRecovery(chunk.slice(0, mid), canOwnerRepairLegacyDoc);
+      await commitChunkWithBisectAndRecovery(chunk.slice(mid), canOwnerRepairLegacyDoc);
+      return;
+    }
+
+    const singleOp = chunk[0];
+    try {
+      const recovered = await tryRecoverSingleWriteOp(singleOp, canOwnerRepairLegacyDoc);
+      if (recovered) {
+        return;
+      }
+    } catch (recoveryErr) {
+      resetFirestoreSyncCache();
+      handleFirestoreError(recoveryErr, OperationType.WRITE, singleOp.path);
+    }
+
+    resetFirestoreSyncCache();
+    const opType =
+      singleOp.kind === 'delete'
+        ? OperationType.DELETE
+        : singleOp.kind === 'create'
+          ? OperationType.CREATE
+          : OperationType.UPDATE;
+    handleFirestoreError(error, opType, singleOp.path);
+  }
+}
+
+async function commitWriteOps(
+  ops: PendingWriteOp[],
+  options?: { canOwnerRepairLegacyDoc?: boolean }
+): Promise<void> {
+  if (ops.length === 0) return;
+  const canOwnerRepairLegacyDoc = Boolean(options?.canOwnerRepairLegacyDoc);
+  const chunks = chunkWriteOpsByLimits(ops);
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+    await commitChunkWithBisectAndRecovery(chunks[chunkIdx], canOwnerRepairLegacyDoc);
+    // Yield to browser event loop between large multi-MB batch commits to keep UI responsive
+    if (chunkIdx + 1 < chunks.length) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
   }
   persistDigestCacheToStorage();
@@ -1911,8 +2114,8 @@ async function resolveVerifiedRoleForCurrentUser(
     throw new FirestoreQuotaExceededError(OperationType.GET, wsPath);
   }
 
-  // Fast path: if bootstrapped owner already has workshop root in restored digest cache, skip redundant getDoc
-  if (!forceRefresh && isBootstrappedOwner && knownDocPaths.has(wsPath)) {
+  // Fast path: only skip getDoc if this in-memory session already verified the workshop root
+  if (!forceRefresh && isBootstrappedOwner && hydratedSessionKey && knownDocPaths.has(wsPath)) {
     const fastRes = {
       uid: user.uid,
       email,
@@ -2145,13 +2348,30 @@ async function ensureUserProfileDoc(
       });
       knownDocPaths.add(path);
     } else {
-      await updateDoc(ref, {
-        email: safeFields.email,
-        displayName: safeFields.displayName,
-        photoUrl: safeFields.photoUrl,
-        workshopId: safeFields.workshopId,
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await updateDoc(ref, {
+          email: safeFields.email,
+          displayName: safeFields.displayName,
+          photoUrl: safeFields.photoUrl,
+          workshopId: safeFields.workshopId,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (updateErr) {
+        if (isFirestoreQuotaError(updateErr) || isFirestoreOfflineError(updateErr)) {
+          throw updateErr;
+        }
+        const checkSnap = await getDoc(ref);
+        if (!checkSnap.exists()) {
+          await setDoc(ref, {
+            ...safeFields,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          knownDocPaths.add(path);
+        } else {
+          throw updateErr;
+        }
+      }
     }
     syncedDigests.set(path, digest);
     persistDigestCacheToStorage();
@@ -2160,7 +2380,7 @@ async function ensureUserProfileDoc(
   }
 }
 
-function computeHydratedUpdateDigest(
+export function computeHydratedUpdateDigest(
   subCollection: string,
   data: Record<string, unknown>,
   role: AppRole
@@ -2179,11 +2399,67 @@ function computeHydratedUpdateDigest(
         caption: data.caption ?? null,
         isPrimary: Boolean(data.isPrimary),
       });
+    case 'members':
+      return pickKeys([
+        'uid',
+        'email',
+        'displayName',
+        'role',
+        'slotCode',
+        'linkedTechnicianId',
+        'hasPin',
+        'pinUpdatedAt',
+        'active',
+        'recordUpdatedAt',
+      ]);
+    case 'customers':
+      return pickKeys([
+        'customerCode',
+        'name',
+        'phone',
+        'address',
+        'firstTxAt',
+        'lastTxAt',
+        'totalOrders',
+        'totalPairs',
+        'totalSpentRp',
+        'segment',
+        'notes',
+        'recordUpdatedAt',
+      ]);
     case 'orders':
       if (role === 'TECHNICIAN') {
         return pickKeys(['status', 'recordUpdatedAt']);
       }
-      break;
+      return pickKeys([
+        'orderNumber',
+        'entityType',
+        'customerId',
+        'partnerId',
+        'partnerName',
+        'partnerOrderNumber',
+        'customerName',
+        'customerPhone',
+        'notes',
+        'status',
+        'totalShoes',
+        'archived',
+        'archiveBatchId',
+        'deadlineMillis',
+        'recordUpdatedAt',
+        'posSubtotalRp',
+        'expressFeeRp',
+        'deliveryFeeRp',
+        'discountRp',
+        'otherDirectCostRp',
+        'totalBillRp',
+        'downPaymentRp',
+        'amountPaidRp',
+        'paymentStatus',
+        'paymentMethod',
+        'orderSource',
+        'recognizedAtMillis',
+      ]);
     case 'shoes':
       if (role === 'TECHNICIAN') {
         return pickKeys([
@@ -2195,7 +2471,50 @@ function computeHydratedUpdateDigest(
           'recordUpdatedAt',
         ]);
       }
-      break;
+      return pickKeys([
+        'orderId',
+        'orderNumber',
+        'shoeCode',
+        'queueCode',
+        'entityType',
+        'customerId',
+        'partnerId',
+        'partnerName',
+        'customerName',
+        'brand',
+        'model',
+        'color',
+        'material',
+        'serviceCode',
+        'serviceName',
+        'serviceLines',
+        'templateId',
+        'templateVersion',
+        'initialConditionNotes',
+        'qrPayload',
+        'status',
+        'currentStageIndex',
+        'totalStages',
+        'archived',
+        'archiveBatchId',
+        'deadlineMillis',
+        'recordUpdatedAt',
+        'serviceCatalogCode',
+        'financialCategory',
+        'posPriceRp',
+        'directMaterialCostRp',
+        'otherDirectCostRp',
+        'recognizedRevenueAtMillis',
+        'globalQueueSeq',
+        'queueStatus',
+        'holdReason',
+        'heldById',
+        'heldAtMillis',
+        'stageTransitionFlag',
+        'lastStageTransitionAtMillis',
+        'isExpressPriority',
+        'priorityReason',
+      ]);
     case 'assignments':
       if (role === 'TECHNICIAN') {
         return pickKeys([
@@ -2212,7 +2531,43 @@ function computeHydratedUpdateDigest(
           'recordUpdatedAt',
         ]);
       }
-      break;
+      return pickKeys([
+        'orderId',
+        'orderNumber',
+        'shoeId',
+        'shoeCode',
+        'shoeSummary',
+        'serviceCode',
+        'serviceName',
+        'stageCode',
+        'stageName',
+        'stageOrder',
+        'requiredSkill',
+        'estimatedMinutes',
+        'wageSnapshotRp',
+        'requireQc',
+        'requirePhotoBefore',
+        'requirePhotoProcess',
+        'requirePhotoAfter',
+        'status',
+        'technicianId',
+        'technicianName',
+        'assignedToAccountId',
+        'workNotes',
+        'qcRejectionReason',
+        'reworkCount',
+        'photoCount',
+        'archived',
+        'archiveBatchId',
+        'deadlineMillis',
+        'queueNumber',
+        'stageQueueKey',
+        'claimedAtMillis',
+        'startedAtMillis',
+        'completedAtMillis',
+        'approvedAtMillis',
+        'recordUpdatedAt',
+      ]);
     case 'configDocs':
       return pickKeys(['dataMap', 'itemsList']);
     case 'ledgerRecords':
@@ -2507,9 +2862,23 @@ export async function syncWorkshopStateToFirestore(
 
     const isArchived = fullFields.status === 'ARCHIVED';
     if (!exists) {
-      ops.push({ kind: 'create', path, fields: fullFields, digest: updateDigest, archived: isArchived });
+      ops.push({
+        kind: 'create',
+        path,
+        fields: fullFields,
+        updateFields,
+        digest: updateDigest,
+        archived: isArchived,
+      });
     } else {
-      ops.push({ kind: 'update', path, updateFields, digest: updateDigest, archived: isArchived });
+      ops.push({
+        kind: 'update',
+        path,
+        fields: fullFields,
+        updateFields,
+        digest: updateDigest,
+        archived: isArchived,
+      });
     }
   };
 
@@ -2668,6 +3037,25 @@ export async function syncWorkshopStateToFirestore(
       ['whatsappTemplates', { dataMap: { count: params.state.whatsappTemplates.length }, itemsList: params.state.whatsappTemplates as unknown as Array<Record<string, unknown>> }],
       ['partners', { dataMap: { count: params.state.partners.length }, itemsList: params.state.partners as unknown as Array<Record<string, unknown>> }],
       ['invites', { dataMap: { count: params.state.invites.length }, itemsList: params.state.invites as unknown as Array<Record<string, unknown>> }],
+      [
+        'hrisConfig',
+        {
+          dataMap: (params.state.attendanceSettings ?? null) as unknown as Record<string, unknown> | null,
+          itemsList: [
+            ...(params.state.workSchedules ?? []).map((record) => ({ _hrisKind: 'SCHEDULE', record })),
+            ...(params.state.workScheduleAssignments ?? []).map((record) => ({ _hrisKind: 'SCHEDULE_ASSIGNMENT', record })),
+            ...(params.state.holidayCalendar ?? []).map((record) => ({ _hrisKind: 'HOLIDAY', record })),
+            ...(params.state.attendanceRateHistory ?? []).slice(0, 60).map((record) => ({ _hrisKind: 'RATE_LOG', record })),
+          ],
+        },
+      ],
+      [
+        'kasDapurConfig',
+        {
+          dataMap: (params.state.kasDapurSettings ?? null) as unknown as Record<string, unknown> | null,
+          itemsList: (params.state.kasDapurCategories ?? []) as unknown as Array<Record<string, unknown>>,
+        },
+      ],
     ];
 
     for (const [docKind, val] of configPayloads) {
@@ -3246,6 +3634,84 @@ export async function syncWorkshopStateToFirestore(
       getEntityId: (r) => String(r.code || r.id || ''),
       getCreatedAt: (r) => finiteNum(r.createdAt, 0),
     },
+    {
+      kind: 'ATT_RECORD',
+      rows: (params.state.attendanceRecords ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.memberId || r.id || ''),
+      getPeriodMonth: (r) => String(r.attendanceDate || '').slice(0, 7) || null,
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'ATT_LOC',
+      rows: (params.state.attendanceLocationLogs ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.attendanceId || r.memberId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.capturedAt || r.createdAt, 0),
+    },
+    {
+      kind: 'ATT_LEAVE',
+      rows: (params.state.attendanceLeaves ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.memberId || r.id || ''),
+      getPeriodMonth: (r) => String(r.startDate || '').slice(0, 7) || null,
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'ATT_CORR',
+      rows: (params.state.attendanceCorrections ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.memberId || r.id || ''),
+      getPeriodMonth: (r) => String(r.attendanceDate || '').slice(0, 7) || null,
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'ATT_PENALTY',
+      rows: (params.state.attendancePenalties ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.memberId || r.id || ''),
+      getPeriodMonth: (r) => String(r.attendanceDate || '').slice(0, 7) || null,
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'ATT_PEN_PAY',
+      rows: (params.state.attendancePenaltyPayments ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.penaltyId || r.memberId || r.id || ''),
+      getCreatedAt: (r) => finiteNum(r.paidAt || r.createdAt, 0),
+    },
+    {
+      kind: 'ATT_LOCK',
+      rows: (params.state.attendanceMonthlyLocks ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.monthKey || r.id || ''),
+      getPeriodMonth: (r) => String(r.monthKey || ''),
+      getCreatedAt: (r) => finiteNum(r.lockedAt || r.createdAt, 0),
+    },
+    {
+      kind: 'KD_TX',
+      rows: (params.state.kasDapurTransactions ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.txCode || r.categoryId || r.id || ''),
+      getPeriodMonth: (r) => String(r.txDate || '').slice(0, 7) || null,
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'KD_REQ',
+      rows: (params.state.kasDapurExpenseRequests ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.requesterMemberId || r.id || ''),
+      getPeriodMonth: (r) => String(r.requestDate || '').slice(0, 7) || null,
+      getCreatedAt: (r) => finiteNum(r.createdAt, 0),
+    },
+    {
+      kind: 'KD_REC',
+      rows: (params.state.kasDapurReconciliations ?? []) as unknown as Array<Record<string, unknown>>,
+      getId: (r) => String(r.id || ''),
+      getEntityId: (r) => String(r.periodKey || r.id || ''),
+      getPeriodMonth: (r) => String(r.periodKey || '').slice(0, 7) || null,
+      getCreatedAt: (r) => finiteNum(r.reconciledAt || r.createdAt, 0),
+    },
   ];
 
   for (const src of ledgerSources) {
@@ -3303,7 +3769,7 @@ export async function syncWorkshopStateToFirestore(
   }
 
   const writeOpsCount = ops.filter((o) => o.kind !== 'delete').length;
-  await commitWriteOps(ops);
+  await commitWriteOps(ops, { canOwnerRepairLegacyDoc: role === 'OWNER' });
 
   // 7. Update workshop meta summary counters if Owner/Admin and anything changed or meta not yet synced
   if ((role === 'OWNER' || role === 'ADMIN' || role === 'QC_INSPECTOR') && (ops.length > 0 || !syncedDigests.has(wsPath))) {
@@ -3700,6 +4166,54 @@ export async function loadBackupPayloadFromFirestore(
     whatsappLogs: sortNewest((byKind.get('WA_LOG') ?? []) as unknown as WhatsAppMessageLog[]),
     googleSyncLogs: sortNewest((byKind.get('GOOGLE_SYNC') ?? []) as unknown as GoogleSyncLog[]),
     sopDocuments: sortNewest((byKind.get('SOP_DOC') ?? []) as unknown as SopLibraryDocument[]),
+    ...(() => {
+      const hrisDoc = configResults.get('hrisConfig');
+      const hrisItems = (hrisDoc?.itemsList ?? []) as Array<{ _hrisKind?: string; record?: Record<string, unknown> }>;
+      const kasDapurDoc = configResults.get('kasDapurConfig');
+      const hasHrisLedger =
+        role === 'OWNER' || role === 'ADMIN' || role === 'QC_INSPECTOR';
+      return {
+        attendanceSettings: (hrisDoc?.dataMap as AttendanceSettings | undefined) ?? undefined,
+        workSchedules: hrisItems
+          .filter((x) => x._hrisKind === 'SCHEDULE' && x.record)
+          .map((x) => x.record as unknown as WorkSchedule),
+        workScheduleAssignments: hrisItems
+          .filter((x) => x._hrisKind === 'SCHEDULE_ASSIGNMENT' && x.record)
+          .map((x) => x.record as unknown as WorkScheduleAssignment),
+        holidayCalendar: hrisItems
+          .filter((x) => x._hrisKind === 'HOLIDAY' && x.record)
+          .map((x) => x.record as unknown as HolidayCalendarItem),
+        attendanceRateHistory: hrisItems
+          .filter((x) => x._hrisKind === 'RATE_LOG' && x.record)
+          .map((x) => x.record as unknown as AttendanceRateChangeLog),
+        kasDapurSettings: (kasDapurDoc?.dataMap as KasDapurSettings | undefined) ?? undefined,
+        kasDapurCategories: kasDapurDoc?.itemsList as KasDapurCategory[] | undefined,
+        ...(hasHrisLedger
+          ? {
+              attendanceRecords: sortNewest((byKind.get('ATT_RECORD') ?? []) as unknown as AttendanceRecord[]),
+              attendanceLocationLogs: ((byKind.get('ATT_LOC') ?? []) as unknown as AttendanceLocationLog[]).sort(
+                (a, b) => finiteNum(b.capturedAt, 0) - finiteNum(a.capturedAt, 0)
+              ),
+              attendanceLeaves: sortNewest((byKind.get('ATT_LEAVE') ?? []) as unknown as AttendanceLeaveRequest[]),
+              attendanceCorrections: sortNewest(
+                (byKind.get('ATT_CORR') ?? []) as unknown as AttendanceCorrectionRequest[]
+              ),
+              attendancePenalties: sortNewest((byKind.get('ATT_PENALTY') ?? []) as unknown as AttendancePenalty[]),
+              attendancePenaltyPayments: ((byKind.get('ATT_PEN_PAY') ?? []) as unknown as AttendancePenaltyPayment[]).sort(
+                (a, b) => finiteNum(b.paidAt, 0) - finiteNum(a.paidAt, 0)
+              ),
+              attendanceMonthlyLocks: ((byKind.get('ATT_LOCK') ?? []) as unknown as AttendanceMonthlySummary[]).sort(
+                (a, b) => finiteNum(b.lockedAt, 0) - finiteNum(a.lockedAt, 0)
+              ),
+              kasDapurTransactions: sortNewest((byKind.get('KD_TX') ?? []) as unknown as KasDapurTransaction[]),
+              kasDapurExpenseRequests: sortNewest((byKind.get('KD_REQ') ?? []) as unknown as KasDapurExpenseRequest[]),
+              kasDapurReconciliations: ((byKind.get('KD_REC') ?? []) as unknown as KasDapurReconciliation[]).sort(
+                (a, b) => finiteNum(b.reconciledAt, 0) - finiteNum(a.reconciledAt, 0)
+              ),
+            }
+          : {}),
+      };
+    })(),
     ...(role === 'OWNER'
       ? (() => {
           const biDoc = configResults.get('biConfig');
@@ -3821,6 +4335,21 @@ const CHUNKABLE_STATE_ARRAY_KEYS: Array<keyof PersistedState> = [
   'marketingExperiments',
   'marketingAgentLogs',
   'sopDocuments',
+  'attendanceRateHistory',
+  'workSchedules',
+  'workScheduleAssignments',
+  'holidayCalendar',
+  'attendanceRecords',
+  'attendanceLocationLogs',
+  'attendanceLeaves',
+  'attendanceCorrections',
+  'attendancePenalties',
+  'attendancePenaltyPayments',
+  'attendanceMonthlyLocks',
+  'kasDapurCategories',
+  'kasDapurTransactions',
+  'kasDapurExpenseRequests',
+  'kasDapurReconciliations',
 ];
 
 const CHUNKABLE_KEY_SET = new Set<string>(CHUNKABLE_STATE_ARRAY_KEYS as string[]);

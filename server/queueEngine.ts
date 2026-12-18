@@ -23,13 +23,33 @@ import { detectFinancialAnomalies } from '../src/domain/biFinancialServices.ts';
 import { resolveLoyaltyTier } from '../src/domain/biCustomerAiServices.ts';
 import { parseAndValidateGoogleDriveUrl } from '../src/utils/googleDriveSop.ts';
 import { APP_ROLE_LABELS, OPEX_CATEGORIES } from '../src/types/models.ts';
+import {
+  EnterpriseSyncMediaEngine,
+  type ClientDeltaMutation,
+  type ClientDeltaPushResult,
+  type MediaBinaryResult,
+  type SaveMediaResult,
+} from './syncAndMediaEngine.ts';
+import { HrisAndKasDapurEngine, HrisKasError } from './hrisAndKasDapurEngine.ts';
 import type {
   AiShoeAssessment,
   AnomalyAlert,
   AnomalyAlertStatus,
   AppRole,
+  AppScreenId,
   ArchiveBatch,
   AssignmentStatus,
+  AttendanceCorrectionRequest,
+  AttendanceCorrectionType,
+  AttendanceLeaveRequest,
+  AttendanceLocationLog,
+  AttendanceMonthlySummary,
+  AttendancePenalty,
+  AttendancePenaltyPayment,
+  AttendanceRateChangeLog,
+  AttendanceRecord,
+  AttendanceSettings,
+  AttendanceStatus,
   AuditLog,
   BiOutboxEvent,
   BomConsumptionPolicy,
@@ -57,8 +77,17 @@ import type {
   FinancialPeriodSnapshot,
   GoogleSyncLog,
   HoldRequest,
+  HolidayCalendarItem,
   InventoryItem,
   InventoryMovement,
+  KasDapurAttachment,
+  KasDapurCategory,
+  KasDapurDirection,
+  KasDapurExpenseRequest,
+  KasDapurReconciliation,
+  KasDapurSettings,
+  KasDapurTransaction,
+  LeaveRequestType,
   LoyaltyConfig,
   LoyaltyTransaction,
   MarketingAgentLog,
@@ -78,6 +107,7 @@ import type {
   MarketingSourceVerificationStatus,
   MasterServiceItem,
   MaterialConsumptionRecord,
+  MediaAsset,
   NewShoeInput,
   OperatingExpense,
   OpexCategoryCode,
@@ -99,6 +129,7 @@ import type {
   Payroll,
   PayrollPayment,
   PayrollStatus,
+  PenaltyPaymentMethod,
   PhotoType,
   PosOrderBillingInput,
   PrinterReceiptSettings,
@@ -135,15 +166,21 @@ import type {
   WhatsAppTemplate,
   WorkAssignment,
   WorkPhoto,
+  WorkSchedule,
+  WorkScheduleAssignment,
   WorkshopInvite,
   WorkshopMember,
 } from '../src/types/models.ts';
+export { HrisKasError };
 import {
   computeSnapshotFreshness,
+  computeStageWagesForTemplateLine,
   currentPeriodMonth,
   generateId,
   resolveInventoryItemIdForShoe,
+  resolveTemplateForService,
   scrubDummySimulationFromSnapshot,
+  type ComputedStageWage,
   type SnapshotFreshnessMetrics,
 } from '../src/utils/formatters.ts';
 
@@ -216,6 +253,25 @@ export interface ServerStateSnapshot {
   marketingAgentLogs: MarketingAgentLog[];
   marketingEconomicAnalyses: MarketingEconomicFrameworkReport[];
   sopDocuments: SopLibraryDocument[];
+  // MODUL 1 & 2: HRIS & Kas Dapur
+  attendanceSettings: AttendanceSettings;
+  attendanceRateHistory: AttendanceRateChangeLog[];
+  workSchedules: WorkSchedule[];
+  workScheduleAssignments: WorkScheduleAssignment[];
+  holidayCalendar: HolidayCalendarItem[];
+  attendanceRecords: AttendanceRecord[];
+  attendanceLocationLogs: AttendanceLocationLog[];
+  attendanceLeaves: AttendanceLeaveRequest[];
+  attendanceCorrections: AttendanceCorrectionRequest[];
+  attendancePenalties: AttendancePenalty[];
+  attendancePenaltyPayments: AttendancePenaltyPayment[];
+  attendanceMonthlyLocks: AttendanceMonthlySummary[];
+  kasDapurSettings: KasDapurSettings;
+  kasDapurCategories: KasDapurCategory[];
+  kasDapurTransactions: KasDapurTransaction[];
+  kasDapurAttachments: KasDapurAttachment[];
+  kasDapurExpenseRequests: KasDapurExpenseRequest[];
+  kasDapurReconciliations: KasDapurReconciliation[];
   serverTimestamp: number;
   stateVersion?: number;
   storageEpoch?: string;
@@ -293,6 +349,8 @@ export class ProductionQueueEngine {
   private cachedSessionLookup: { version: number; byId: Map<string, WorkshopMember> } | null = null;
   private kvCache = new Map<string, unknown>();
   private txDelta: TxDeltaBucket | null = null;
+  public readonly syncMedia: EnterpriseSyncMediaEngine;
+  public hrisKas!: HrisAndKasDapurEngine;
   public readonly freshDatabaseOnBoot: boolean;
   public readonly upgradedOnBoot: boolean;
   private needsCloudRestore: boolean;
@@ -369,6 +427,7 @@ export class ProductionQueueEngine {
     }
     this.dbFilePath = activePath;
     this.db = openedDb;
+    this.syncMedia = new EnterpriseSyncMediaEngine(this.db, this.dbFilePath);
     const persistedVersionRaw = Number(this.getKv<number>('state_version', 1));
     this.stateVersion = Number.isFinite(persistedVersionRaw) && persistedVersionRaw >= 1 ? Math.floor(persistedVersionRaw) : 1;
     const persistedEpoch = this.getKv<string>('storage_epoch', '');
@@ -391,6 +450,7 @@ export class ProductionQueueEngine {
     this.seedDefaultsIfEmpty();
     this.migrateLegacyPinsAndBootstrap();
     this.purgeDummySimulationRecordsOnBoot();
+    this.migrateInlineBase64PhotosToMediaStore();
     this.compactDatabaseIfBloated(2 * 1024 * 1024);
   }
 
@@ -768,6 +828,15 @@ export class ProductionQueueEngine {
         data_json TEXT NOT NULL
       );
     `);
+
+    this.hrisKas = new HrisAndKasDapurEngine(this.db, {
+      getMembers: () => this.getKv<WorkshopMember[]>('members', []),
+      notifyUser: (params) => this.emitNotification(params),
+      notifyManagers: (params) => this.notifyManagers(params),
+      insertAuditLog: (actor, action, entityType, entityId, details, extra) =>
+        this.insertAuditLog(actor, action, entityType, entityId, details, extra),
+    });
+    this.hrisKas.initSchema();
   }
 
   private hashPin(pin: string): string {
@@ -1138,6 +1207,27 @@ export class ProductionQueueEngine {
         this.backfillMissingEarningsFromApprovedStagesInternal();
         this.setKv('migrated_panca_restore_wage_v4', true, now);
       }
+
+      if (!this.getKv<boolean>('migrated_deadline_3days_v1', false)) {
+        const currentSettings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+        const legacyCritical = currentSettings.deadlineCriticalHours ?? 6;
+        const legacyWarning = currentSettings.deadlineWarningHours ?? 24;
+        if (legacyCritical <= 12) {
+          this.setKv(
+            'settings',
+            {
+              ...currentSettings,
+              deadlineCriticalHours: 72,
+              deadlineWarningHours: Math.max(120, legacyWarning <= 24 ? 120 : legacyWarning),
+              updatedAt: now,
+            },
+            now
+          );
+        }
+        this.setKv('migrated_deadline_3days_v1', true, now);
+      }
+
+      this.hrisKas.seedDefaultsIfEmpty(now);
     });
   }
 
@@ -1348,63 +1438,137 @@ export class ProductionQueueEngine {
   }
 
   private saveOrder(order: Order): void {
+    const existing = this.db.prepare('SELECT version FROM orders WHERE id = ?').get(order.id) as
+      | { version: number }
+      | undefined;
+    const nextVersion = existing ? Number(existing.version || 1) + 1 : Math.max(1, Number(order.version ?? 1));
+    const now = order.updatedAt || Date.now();
+    const enriched: Order = {
+      ...order,
+      updatedAt: now,
+      version: nextVersion,
+      syncStatus: 'SYNCED',
+    };
     this.db
       .prepare(
-        `INSERT INTO orders (id, order_number, created_at, status, archived, data_json)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO orders (id, order_number, created_at, status, archived, updated_at, version, updated_by, sync_status, data_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', ?)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
            archived = excluded.archived,
+           updated_at = excluded.updated_at,
+           version = excluded.version,
+           updated_by = excluded.updated_by,
+           sync_status = 'SYNCED',
            data_json = excluded.data_json`
       )
-      .run(order.id, order.orderNumber, order.createdAt, order.status, order.archived ? 1 : 0, JSON.stringify(order));
-    this.txDelta?.orders.set(order.id, order);
+      .run(
+        enriched.id,
+        enriched.orderNumber,
+        enriched.createdAt,
+        enriched.status,
+        enriched.archived ? 1 : 0,
+        now,
+        nextVersion,
+        enriched.updatedBy ?? null,
+        JSON.stringify(enriched)
+      );
+    this.txDelta?.orders.set(enriched.id, enriched);
+    this.syncMedia.recordSyncChange({
+      entityType: 'ORDER',
+      recordId: enriched.id,
+      operation: existing ? 'UPDATE' : 'INSERT',
+      version: nextVersion,
+      updatedBy: enriched.updatedBy ?? null,
+      payload: enriched as unknown as Record<string, unknown>,
+      createdAt: now,
+    });
   }
 
   private saveShoe(shoe: Shoe): void {
+    const existing = this.db.prepare('SELECT version FROM shoes WHERE id = ?').get(shoe.id) as
+      | { version: number }
+      | undefined;
+    const nextVersion = existing ? Number(existing.version || 1) + 1 : Math.max(1, Number(shoe.version ?? 1));
+    const now = shoe.updatedAt || Date.now();
+    const enriched: Shoe = {
+      ...shoe,
+      updatedAt: now,
+      version: nextVersion,
+      syncStatus: 'SYNCED',
+    };
     this.db
       .prepare(
-        `INSERT INTO shoes (id, order_id, shoe_code, service_code, global_queue_seq, queue_status, archived, created_at, data_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO shoes (id, order_id, shoe_code, service_code, global_queue_seq, queue_status, archived, created_at, updated_at, version, updated_by, sync_status, data_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', ?)
          ON CONFLICT(id) DO UPDATE SET
            global_queue_seq = excluded.global_queue_seq,
            queue_status = excluded.queue_status,
            archived = excluded.archived,
+           updated_at = excluded.updated_at,
+           version = excluded.version,
+           updated_by = excluded.updated_by,
+           sync_status = 'SYNCED',
            data_json = excluded.data_json`
       )
       .run(
-        shoe.id,
-        shoe.orderId,
-        shoe.shoeCode,
-        shoe.serviceCode,
-        shoe.globalQueueSeq ?? 1,
-        shoe.queueStatus ?? 'ACTIVE',
-        shoe.archived ? 1 : 0,
-        shoe.createdAt,
-        JSON.stringify(shoe)
+        enriched.id,
+        enriched.orderId,
+        enriched.shoeCode,
+        enriched.serviceCode,
+        enriched.globalQueueSeq ?? 1,
+        enriched.queueStatus ?? 'ACTIVE',
+        enriched.archived ? 1 : 0,
+        enriched.createdAt,
+        now,
+        nextVersion,
+        enriched.updatedBy ?? null,
+        JSON.stringify(enriched)
       );
-    this.txDelta?.shoes.set(shoe.id, shoe);
+    this.txDelta?.shoes.set(enriched.id, enriched);
+    this.syncMedia.recordSyncChange({
+      entityType: 'SHOE',
+      recordId: enriched.id,
+      operation: existing ? 'UPDATE' : 'INSERT',
+      version: nextVersion,
+      updatedBy: enriched.updatedBy ?? null,
+      payload: enriched as unknown as Record<string, unknown>,
+      createdAt: now,
+    });
   }
 
   private saveAssignment(asg: WorkAssignment): void {
+    const existing = this.db.prepare('SELECT version FROM work_assignments WHERE id = ?').get(asg.id) as
+      | { version: number }
+      | undefined;
+    const nextVersion = existing ? Number(existing.version || 1) + 1 : Math.max(1, Number(asg.version ?? 1));
     const stageQueueKey = asg.stageQueueKey ?? `${asg.serviceCode}:${asg.stageCode}`;
+    const now = asg.updatedAt || Date.now();
     const enriched: WorkAssignment = {
       ...asg,
       stageQueueKey,
       queueNumber: asg.queueNumber ?? 1,
+      updatedAt: now,
+      version: nextVersion,
+      syncStatus: 'SYNCED',
     };
     this.db
       .prepare(
         `INSERT INTO work_assignments (
            id, order_id, shoe_id, service_code, stage_code, stage_queue_key,
-           stage_order, queue_number, status, technician_id, archived, deadline_millis, created_at, data_json
+           stage_order, queue_number, status, technician_id, archived, deadline_millis, created_at,
+           updated_at, version, updated_by, sync_status, data_json
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', ?)
          ON CONFLICT(id) DO UPDATE SET
            queue_number = excluded.queue_number,
            status = excluded.status,
            technician_id = excluded.technician_id,
            archived = excluded.archived,
+           updated_at = excluded.updated_at,
+           version = excluded.version,
+           updated_by = excluded.updated_by,
+           sync_status = 'SYNCED',
            data_json = excluded.data_json`
       )
       .run(
@@ -1421,9 +1585,21 @@ export class ProductionQueueEngine {
         enriched.archived ? 1 : 0,
         enriched.deadlineMillis,
         enriched.createdAt,
+        now,
+        nextVersion,
+        enriched.updatedBy ?? null,
         JSON.stringify(enriched)
       );
     this.txDelta?.assignments.set(enriched.id, enriched);
+    this.syncMedia.recordSyncChange({
+      entityType: 'ASSIGNMENT',
+      recordId: enriched.id,
+      operation: existing ? 'UPDATE' : 'INSERT',
+      version: nextVersion,
+      updatedBy: enriched.updatedBy ?? null,
+      payload: enriched as unknown as Record<string, unknown>,
+      createdAt: now,
+    });
   }
 
   private insertStageHistory(entry: StageProgressHistory): void {
@@ -1497,7 +1673,7 @@ export class ProductionQueueEngine {
     title: string;
     message: string;
     idempotencyKey: string;
-    deepLinkScreen?: 'production_queue' | 'production_control_center' | 'qc' | 'tasks';
+    deepLinkScreen?: AppScreenId;
   }): void {
     const now = Date.now();
     const notif: ProductionNotification = {
@@ -1633,13 +1809,21 @@ export class ProductionQueueEngine {
       const eligibleUnassigned: WorkAssignment[] = [];
 
       for (const task of groupTasks) {
-        if (task.status !== 'WAITING' && task.status !== 'READY') continue;
+        if (task.status !== 'WAITING' && task.status !== 'READY' && !(task.ownerForceUnlocked && task.status === 'LOCKED')) {
+          continue;
+        }
         const shoe = shoeMap.get(task.shoeId);
         if (!shoe || shoe.archived) continue;
         const qStatus: ShoeQueueStatus = shoe.queueStatus ?? 'ACTIVE';
         if (qStatus !== 'ACTIVE') {
           if (task.status === 'READY') {
             this.saveAssignment({ ...task, status: 'WAITING', updatedAt: now });
+          }
+          continue;
+        }
+        if (task.ownerForceUnlocked) {
+          if (task.status !== 'READY') {
+            this.saveAssignment({ ...task, status: 'READY', updatedAt: now });
           }
           continue;
         }
@@ -1936,6 +2120,7 @@ export class ProductionQueueEngine {
       marketingAgentLogs: this.getKv('marketingAgentLogs', []),
       marketingEconomicAnalyses: this.getKv('marketingEconomicAnalyses', []),
       sopDocuments: this.getKv('sopDocuments', []),
+      ...this.hrisKas.readSnapshotSlice(),
       serverTimestamp: now,
       stateVersion: this.stateVersion,
       storageEpoch: this.storageEpoch,
@@ -2905,26 +3090,32 @@ export class ProductionQueueEngine {
       throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan / mitra dan minimal 1 pasang sepatu wajib diisi.');
     }
 
-    const normalizedShoeLines = (shoeInput: NewShoeInput): ShoeServiceLine[] => {
+    const normalizedShoeLines = (shoeInput: NewShoeInput, catalogItems: MasterServiceItem[]): ShoeServiceLine[] => {
       if (shoeInput.services && shoeInput.services.length > 0) {
-        return shoeInput.services.map((line) => ({
-          id: line.id,
-          serviceCatalogCode: line.serviceCatalogCode,
-          catalogDisplayName: line.catalogDisplayName,
-          serviceCode: line.serviceCode,
-          financialCategory: line.financialCategory,
-          posPriceRp: Math.max(0, Number(line.posPriceRp) || 0),
-          directMaterialCostRp: Math.max(0, Number(line.directMaterialCostRp) || 0),
-          otherDirectCostRp: Math.max(0, Number(line.otherDirectCostRp) || 0),
-          linkedInventoryItemId: line.linkedInventoryItemId ?? null,
-          inventoryUsageQty: Math.max(0, Number(line.inventoryUsageQty) || 0),
-        }));
+        return shoeInput.services.map((line) => {
+          const matchedCat = catalogItems.find((c) => c.catalogCode === line.serviceCatalogCode);
+          return {
+            id: line.id,
+            serviceCatalogCode: line.serviceCatalogCode,
+            catalogDisplayName: line.catalogDisplayName,
+            serviceCode: line.serviceCode,
+            templateId: line.templateId ?? matchedCat?.templateId ?? shoeInput.templateId ?? null,
+            financialCategory: line.financialCategory,
+            posPriceRp: Math.max(0, Number(line.posPriceRp) || 0),
+            directMaterialCostRp: Math.max(0, Number(line.directMaterialCostRp) || 0),
+            otherDirectCostRp: Math.max(0, Number(line.otherDirectCostRp) || 0),
+            linkedInventoryItemId: line.linkedInventoryItemId ?? null,
+            inventoryUsageQty: Math.max(0, Number(line.inventoryUsageQty) || 0),
+          };
+        });
       }
+      const matchedCat = catalogItems.find((c) => c.catalogCode === shoeInput.serviceCatalogCode);
       return [
         {
           serviceCatalogCode: shoeInput.serviceCatalogCode,
           catalogDisplayName: shoeInput.catalogDisplayName,
           serviceCode: shoeInput.serviceCode,
+          templateId: shoeInput.templateId ?? matchedCat?.templateId ?? null,
           financialCategory: shoeInput.financialCategory,
           posPriceRp: Math.max(0, Number(shoeInput.posPriceRp) || 0),
           directMaterialCostRp: Math.max(0, Number(shoeInput.directMaterialCostRp) || 0),
@@ -3000,7 +3191,7 @@ export class ProductionQueueEngine {
       const deadlineMillis = params.deadlineMillis ?? now + effectiveHours * 3_600_000;
 
       const subtotal = params.shoes.reduce(
-        (a, s) => a + normalizedShoeLines(s).reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0),
+        (a, s) => a + normalizedShoeLines(s, catalogItems).reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0),
         0
       );
       const totalBill = Math.max(
@@ -3153,32 +3344,60 @@ export class ProductionQueueEngine {
             ? now + shoeInput.deadlineDays * 86_400_000
             : deadlineMillis);
 
-        const serviceLines = normalizedShoeLines(shoeInput);
+        const serviceLines = normalizedShoeLines(shoeInput, catalogItems);
         const primaryLine = serviceLines[0];
         const primaryTpl =
-          templates.find((t) => t.code === primaryLine.serviceCode && t.active) ??
-          templates.find((t) => t.code === primaryLine.serviceCode) ??
-          templates[0];
+          resolveTemplateForService({
+            templates,
+            templateId: primaryLine.templateId,
+            serviceCode: primaryLine.serviceCode,
+            serviceCatalogCode: primaryLine.serviceCatalogCode,
+            catalogItems,
+          }) ?? templates[0];
 
         const flattenedStages: Array<{
           line: ShoeServiceLine;
+          tpl: ServiceTemplate;
           displayServiceName: string;
           stg: ServiceTemplate['stageConfigs'][number];
+          computedWage: ComputedStageWage;
         }> = [];
         const lineNames: string[] = [];
 
         serviceLines.forEach((line) => {
           const tpl =
-            templates.find((t) => t.code === line.serviceCode && t.active) ??
-            templates.find((t) => t.code === line.serviceCode) ??
-            templates[0];
+            resolveTemplateForService({
+              templates,
+              templateId: line.templateId,
+              serviceCode: line.serviceCode,
+              serviceCatalogCode: line.serviceCatalogCode,
+              catalogItems,
+            }) ?? templates[0];
           const displayServiceName = line.catalogDisplayName?.trim() || tpl.name;
           lineNames.push(displayServiceName);
           const activeStages = [...tpl.stageConfigs]
             .filter((s) => s.active)
             .sort((a, b) => a.orderIndex - b.orderIndex);
-          activeStages.forEach((stg) => {
-            flattenedStages.push({ line, displayServiceName, stg });
+          const stageWages = computeStageWagesForTemplateLine({
+            template: tpl,
+            stages: activeStages,
+            linePosPriceRp: line.posPriceRp,
+            settings,
+          });
+          activeStages.forEach((stg, stgIdx) => {
+            flattenedStages.push({
+              line,
+              tpl,
+              displayServiceName,
+              stg,
+              computedWage: stageWages[stgIdx] ?? {
+                stageCode: stg.stageCode,
+                wageRp: stg.tariffRp,
+                wageSourceMode: 'POLICY',
+                wagePercentSnapshot: null,
+                serviceLinePriceRp: line.posPriceRp,
+              },
+            });
           });
         });
 
@@ -3236,7 +3455,7 @@ export class ProductionQueueEngine {
         this.saveShoe(shoe);
         createdShoes.push(shoe);
 
-        flattenedStages.forEach(({ line, displayServiceName, stg }, flatIdx) => {
+        flattenedStages.forEach(({ line, tpl, displayServiceName, stg, computedWage }, flatIdx) => {
           const stageQueueKey = `${line.serviceCode}:${stg.stageCode}`;
           stageQueueKeysToRecompute.add(stageQueueKey);
 
@@ -3254,12 +3473,16 @@ export class ProductionQueueEngine {
             shoeSummary: `${shoe.brand}${shoe.model ? ` ${shoe.model}` : ''} (${shoe.color || '-'})`,
             serviceCode: line.serviceCode,
             serviceName: displayServiceName,
+            templateId: tpl.id,
             stageCode: stg.stageCode,
             stageName: serviceLines.length > 1 ? `${stg.name} (${displayServiceName})` : stg.name,
             stageOrder: flatIdx,
             requiredSkill: stg.requiredSkill,
             estimatedMinutes: stg.estimatedMinutes,
-            wageSnapshotRp: stg.tariffRp,
+            wageSnapshotRp: computedWage.wageRp,
+            wageSourceMode: computedWage.wageSourceMode,
+            wagePercentSnapshot: computedWage.wagePercentSnapshot,
+            serviceLinePriceRp: computedWage.serviceLinePriceRp,
             requireQc: stg.requireQc,
             requirePhotoBefore: stg.requirePhotoBefore,
             requirePhotoProcess: stg.requirePhotoProcess,
@@ -3355,17 +3578,56 @@ export class ProductionQueueEngine {
         params.initialPhotos.forEach((p, idx) => {
           const targetShoe =
             p.targetShoeIndex !== null && p.targetShoeIndex !== undefined ? createdShoes[p.targetShoeIndex] : createdShoes[0];
+          const photoId = generateId('oph');
+          let refUrl = p.dataUrl;
+          let thumbnailUrl: string | null = null;
+          let mediumUrl: string | null = null;
+          let originalUrl: string | null = null;
+          let checksumSha256: string | null = null;
+          let uploadStatus: OrderPhoto['uploadStatus'] = 'COMPLETED';
+
+          if (p.dataUrl && p.dataUrl.startsWith('data:image/')) {
+            try {
+              const savedMedia = this.syncMedia.saveMediaUpload({
+                photoId,
+                actor,
+                transactionId: orderNumber,
+                orderId,
+                shoeId: targetShoe?.id ?? null,
+                entityKind: 'ORDER_PHOTO',
+                stageType: p.docType,
+                originalDataUrl: p.dataUrl,
+                idempotencyKey: `${orderId}:${photoId}`,
+              });
+              refUrl = savedMedia.asset.mediumUrl;
+              thumbnailUrl = savedMedia.asset.thumbnailUrl;
+              mediumUrl = savedMedia.asset.mediumUrl;
+              originalUrl = savedMedia.asset.originalUrl;
+              checksumSha256 = savedMedia.asset.checksumSha256;
+              uploadStatus = savedMedia.asset.uploadStatus;
+            } catch {
+              // Fallback safely if payload is non-standard
+            }
+          }
           createdOrderPhotos.push({
-            id: generateId('oph'),
+            id: photoId,
+            photoId,
             orderId,
             shoeId: targetShoe?.id ?? null,
             docType: p.docType,
-            imageDataUrl: p.dataUrl,
+            imageDataUrl: refUrl,
+            thumbnailUrl,
+            mediumUrl,
+            originalUrl,
+            checksumSha256,
+            uploadStatus,
             isPrimary: p.isPrimary ?? idx === 0,
             caption: p.caption ?? 'Kondisi Awal Sepatu',
             uploadedById: actor.id,
             uploadedByName: actor.displayName,
             fileSizeBytes: p.sizeBytes,
+            version: 1,
+            updatedAt: now,
             createdAt: now,
           });
         });
@@ -3731,23 +3993,73 @@ export class ProductionQueueEngine {
       if (!row) throw new QueueEngineError(404, 'TASK_NOT_FOUND', 'Tahapan tidak ditemukan.');
       const task = JSON.parse(row.data_json) as WorkAssignment;
       const now = Date.now();
+      const photoId = generateId('wph');
+      let refUrl = params.imageDataUrl;
+      let thumbnailUrl: string | null = null;
+      let mediumUrl: string | null = null;
+      let originalUrl: string | null = null;
+      let checksumSha256: string | null = null;
+      let uploadStatus: WorkPhoto['uploadStatus'] = 'COMPLETED';
+
+      if (params.imageDataUrl && params.imageDataUrl.startsWith('data:image/')) {
+        try {
+          const savedMedia = this.syncMedia.saveMediaUpload({
+            photoId,
+            actor,
+            transactionId: task.orderNumber || task.orderId,
+            orderId: task.orderId,
+            shoeId: task.shoeId,
+            assignmentId: task.id,
+            entityKind: 'WORK_PHOTO',
+            stageType: params.photoType,
+            originalDataUrl: params.imageDataUrl,
+            idempotencyKey: `${task.id}:${params.photoType}:${photoId}`,
+          });
+          refUrl = savedMedia.asset.mediumUrl;
+          thumbnailUrl = savedMedia.asset.thumbnailUrl;
+          mediumUrl = savedMedia.asset.mediumUrl;
+          originalUrl = savedMedia.asset.originalUrl;
+          checksumSha256 = savedMedia.asset.checksumSha256;
+          uploadStatus = savedMedia.asset.uploadStatus;
+        } catch {
+          // Keep original fallback if non-standard string
+        }
+      }
 
       const photo: WorkPhoto = {
-        id: generateId('wph'),
+        id: photoId,
+        photoId,
         assignmentId: task.id,
         shoeId: task.shoeId,
         shoeCode: task.shoeCode,
         photoType: params.photoType,
-        imageDataUrl: params.imageDataUrl,
+        imageDataUrl: refUrl,
+        thumbnailUrl,
+        mediumUrl,
+        originalUrl,
+        checksumSha256,
+        uploadStatus,
         caption: params.caption ?? null,
         uploadedById: actor.id,
         uploadedByName: actor.displayName,
         fileSizeBytes: params.fileSizeBytes,
+        version: 1,
+        updatedAt: now,
         createdAt: now,
       };
       const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
       this.setKv('workPhotos', [photo, ...workPhotos], now);
       this.saveAssignment({ ...task, photoCount: task.photoCount + 1, updatedAt: now });
+      this.syncMedia.recordSyncChange({
+        entityType: 'WORK_PHOTO',
+        recordId: photo.id,
+        operation: 'INSERT',
+        version: 1,
+        updatedBy: actor.id,
+        actorName: actor.displayName,
+        payload: photo as unknown as Record<string, unknown>,
+        createdAt: now,
+      });
 
       return this.resolveSnapshotForMode(params.snapshotMode, { addedWorkPhoto: photo });
     });
@@ -3905,6 +4217,46 @@ export class ProductionQueueEngine {
     const techRate = technician?.baseWageRateRp ?? levelRates[level] ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP[level];
     const stageRate = Math.max(0, asg.wageSnapshotRp);
 
+    if (asg.wageSourceMode === 'PERCENT_OF_PRICE' || method === 'PERCENTAGE_OF_PRICE') {
+      if (asg.wageSourceMode === 'PERCENT_OF_PRICE') {
+        return { amountRp: stageRate, level, method: 'PERCENTAGE_OF_PRICE', rateSnapshotRp: stageRate };
+      }
+      // Fallback for legacy assignments created before global policy switched to PERCENTAGE_OF_PRICE
+      const sRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(asg.shoeId) as
+        | { data_json: string }
+        | undefined;
+      if (sRow) {
+        const shoe = JSON.parse(sRow.data_json) as Shoe;
+        const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates());
+        const catalogItems = this.getKv<MasterServiceItem[]>('catalogItems', [...RESHOES_MASTER_CATALOG]);
+        const tpl = resolveTemplateForService({
+          templates,
+          templateId: asg.templateId ?? shoe.templateId,
+          serviceCode: asg.serviceCode,
+          serviceCatalogCode: shoe.serviceCatalogCode,
+          catalogItems,
+        });
+        if (tpl) {
+          const activeStages = [...tpl.stageConfigs].filter((s) => s.active).sort((a, b) => a.orderIndex - b.orderIndex);
+          const lineMatch = shoe.serviceLines?.find(
+            (l) => l.serviceCode === asg.serviceCode && (!asg.templateId || !l.templateId || l.templateId === asg.templateId)
+          );
+          const linePrice = asg.serviceLinePriceRp ?? lineMatch?.posPriceRp ?? shoe.posPriceRp;
+          const computed = computeStageWagesForTemplateLine({
+            template: tpl,
+            stages: activeStages,
+            linePosPriceRp: linePrice,
+            settings,
+          });
+          const hit = computed.find((c) => c.stageCode === asg.stageCode);
+          if (hit) {
+            return { amountRp: hit.wageRp, level, method: 'PERCENTAGE_OF_PRICE', rateSnapshotRp: hit.wageRp };
+          }
+        }
+      }
+      return { amountRp: stageRate, level, method: 'PERCENTAGE_OF_PRICE', rateSnapshotRp: stageRate };
+    }
+
     if (method === 'TECHNICIAN_BASED') {
       return { amountRp: techRate, level, method, rateSnapshotRp: techRate };
     }
@@ -3958,6 +4310,8 @@ export class ProductionQueueEngine {
       technicianLevel: wageInfo.level,
       wageMethod: wageInfo.method,
       wageRateSnapshotRp: wageInfo.rateSnapshotRp,
+      wagePercentSnapshot: asg.wagePercentSnapshot ?? null,
+      serviceLinePriceRp: asg.serviceLinePriceRp ?? null,
       approvalStatus: 'APPROVED',
       assignmentId: asg.id,
       shoeId: asg.shoeId,
@@ -4407,6 +4761,137 @@ export class ProductionQueueEngine {
     });
   }
 
+  ownerUnlockQueueLock(params: {
+    actorId: string;
+    assignmentId: string;
+    reason?: string;
+    snapshotMode?: SnapshotResponseMode;
+  }): ServerStateSnapshot {
+    const owner = this.requireOwner(params.actorId);
+    const reason = (params.reason || '').trim() || 'Dibuka kembali langsung oleh Owner';
+
+    return this.runTx(() => {
+      const row = this.db.prepare('SELECT data_json FROM work_assignments WHERE id = ?').get(params.assignmentId) as
+        | { data_json: string }
+        | undefined;
+      if (!row) {
+        throw new QueueEngineError(404, 'TASK_NOT_FOUND', 'Tahapan pekerjaan tidak ditemukan.');
+      }
+      const target = JSON.parse(row.data_json) as WorkAssignment;
+      if (target.archived) {
+        throw new QueueEngineError(409, 'ARCHIVED_TASK', 'Tahapan yang sudah diarsipkan tidak dapat dibuka kuncinya.');
+      }
+
+      const shoeRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(target.shoeId) as
+        | { data_json: string }
+        | undefined;
+      if (!shoeRow) {
+        throw new QueueEngineError(404, 'WORK_ORDER_NOT_FOUND', 'Work Order sepatu tidak ditemukan.');
+      }
+      const shoe = JSON.parse(shoeRow.data_json) as Shoe;
+      const oldShoeQueueStatus: ShoeQueueStatus = shoe.queueStatus ?? 'ACTIVE';
+      const oldAssignmentStatus = target.status;
+
+      if (target.status === 'APPROVED') {
+        throw new QueueEngineError(
+          409,
+          'ALREADY_APPROVED',
+          `Tahapan ${target.stageName} untuk ${target.shoeCode} sudah disetujui QC dan tidak terkunci.`
+        );
+      }
+
+      const isActiveInProgress =
+        target.status === 'CLAIMED' || target.status === 'IN_PROGRESS' || target.status === 'PENDING_QC';
+      if (isActiveInProgress && oldShoeQueueStatus === 'ACTIVE') {
+        throw new QueueEngineError(
+          409,
+          'NOT_LOCKED',
+          `Tahapan ${target.stageName} (${target.shoeCode}) sedang berstatus ${target.status} dan tidak terkunci.`
+        );
+      }
+
+      const now = Date.now();
+      if (oldShoeQueueStatus !== 'ACTIVE' || shoe.status === 'ARCHIVED') {
+        const updatedShoe: Shoe = {
+          ...shoe,
+          queueStatus: 'ACTIVE',
+          status: shoe.status === 'COMPLETED' ? 'WAITING' : shoe.status,
+          holdReason: null,
+          heldById: null,
+          heldAtMillis: null,
+          updatedAt: now,
+        };
+        this.saveShoe(updatedShoe);
+      }
+
+      const nextStatus: AssignmentStatus = target.status === 'REWORK' ? 'REWORK' : 'READY';
+      const unlockedTask: WorkAssignment = {
+        ...target,
+        status: nextStatus,
+        ownerForceUnlocked: true,
+        ownerUnlockedById: owner.id,
+        ownerUnlockedByName: owner.displayName,
+        ownerUnlockedAtMillis: now,
+        ownerUnlockReason: reason,
+        updatedAt: now,
+      };
+      this.saveAssignment(unlockedTask);
+
+      this.insertAuditLog(
+        owner,
+        'OWNER_UNLOCK_QUEUE_LOCK',
+        'WorkAssignment',
+        target.id,
+        `Owner membuka kembali kunci antrean ${target.shoeCode} (${target.stageName}): ${oldAssignmentStatus} -> ${nextStatus} (${reason})`,
+        {
+          workOrderCode: target.shoeCode,
+          stageName: target.stageName,
+          oldValue: `${oldAssignmentStatus}${oldShoeQueueStatus !== 'ACTIVE' ? ` / ${oldShoeQueueStatus}` : ''}`,
+          newValue: `${nextStatus} / ACTIVE`,
+          reason,
+        }
+      );
+
+      this.insertStageHistory({
+        id: generateId('hist'),
+        orderId: target.orderId,
+        orderNumber: target.orderNumber,
+        shoeId: target.shoeId,
+        shoeCode: target.shoeCode,
+        assignmentId: target.id,
+        stageCode: target.stageCode,
+        stageName: target.stageName,
+        previousStageName: target.stageName,
+        nextStageName: target.stageName,
+        previousStatus: oldAssignmentStatus,
+        newStatus: nextStatus,
+        actorId: owner.id,
+        actorName: owner.displayName,
+        notes: `Owner membuka kunci antrean: ${reason}`,
+        createdAt: now,
+      });
+
+      if (nextStatus === 'READY') {
+        this.notifyEligibleTechnicians(target.requiredSkill, {
+          workOrderId: target.shoeId,
+          shoeCode: target.shoeCode,
+          type: 'TECHNICIAN_TURN',
+          title: 'Kunci Antrean Dibuka Owner',
+          message: `${target.shoeCode} · ${target.stageName} siap dikerjakan (${reason})`,
+          keyPrefix: `owner-unlock:${target.id}:${now}`,
+          deepLinkScreen: 'production_queue',
+        });
+      }
+
+      const stageQueueKey = target.stageQueueKey ?? `${target.serviceCode}:${target.stageCode}`;
+      this.recomputeAllStageQueues(stageQueueKey);
+      return this.resolveSnapshotForMode(params.snapshotMode, {
+        forceFullQueueTables: true,
+        includeHoldRequests: true,
+      });
+    });
+  }
+
   supervisorReassign(params: {
     actorId: string;
     assignmentId: string;
@@ -4536,6 +5021,20 @@ export class ProductionQueueEngine {
           });
         }
       });
+      // Auto-scan EOD potential absent entries when configured EOD time is passed
+      try {
+        const hrisSlice = this.hrisKas.readSnapshotSlice();
+        const eodTime = hrisSlice.attendanceSettings.eodAbsentScanTime || '18:30';
+        const [eH = '18', eM = '30'] = eodTime.split(':');
+        const nowD = new Date(now);
+        const nowMin = nowD.getHours() * 60 + nowD.getMinutes();
+        const eodMin = Number(eH) * 60 + Number(eM);
+        if (Number.isFinite(eodMin) && nowMin >= eodMin) {
+          this.hrisKas.scanEndOfDayAbsences();
+        }
+      } catch {
+        // Non-blocking EOD attendance scan
+      }
       const createdCount = (this.txDelta?.notifications.size ?? 0) - beforeCount;
       return {
         createdCount,
@@ -5279,6 +5778,70 @@ export class ProductionQueueEngine {
     });
   }
 
+  private syncShoePercentageAssignments(shoe: Shoe, now: number): void {
+    const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+    const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+    const catalogItems = this.getKv<MasterServiceItem[]>('catalogItems', [...RESHOES_MASTER_CATALOG]);
+    const shoeAssignments = (
+      this.db.prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ? ORDER BY stage_order ASC').all(shoe.id) as Array<{
+        data_json: string;
+      }>
+    ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+
+    const lines = shoe.serviceLines && shoe.serviceLines.length > 0
+      ? shoe.serviceLines
+      : [
+          {
+            serviceCatalogCode: shoe.serviceCatalogCode,
+            catalogDisplayName: shoe.serviceName,
+            serviceCode: shoe.serviceCode,
+            templateId: shoe.templateId,
+            financialCategory: shoe.financialCategory,
+            posPriceRp: shoe.posPriceRp,
+            directMaterialCostRp: shoe.directMaterialCostRp,
+            inventoryUsageQty: 0,
+          },
+        ];
+
+    lines.forEach((line) => {
+      const tpl = resolveTemplateForService({
+        templates,
+        templateId: line.templateId ?? shoe.templateId,
+        serviceCode: line.serviceCode,
+        serviceCatalogCode: line.serviceCatalogCode,
+        catalogItems,
+      });
+      if (!tpl) return;
+      const isPct = tpl.wageCalculationMode === 'PERCENT_OF_PRICE' || settings.wagePolicyMethod === 'PERCENTAGE_OF_PRICE';
+      if (!isPct) return;
+      const activeStages = [...tpl.stageConfigs].filter((s) => s.active).sort((a, b) => a.orderIndex - b.orderIndex);
+      const linePrice = line.posPriceRp > 0 || lines.length > 1 ? line.posPriceRp : shoe.posPriceRp;
+      const computed = computeStageWagesForTemplateLine({
+        template: tpl,
+        stages: activeStages,
+        linePosPriceRp: linePrice,
+        settings,
+      });
+      const wageByStage = new Map(computed.map((c) => [c.stageCode, c]));
+      shoeAssignments.forEach((asg) => {
+        if (asg.archived || asg.status === 'APPROVED') return;
+        if (asg.templateId && asg.templateId !== tpl.id) return;
+        if (!asg.templateId && asg.serviceCode !== line.serviceCode) return;
+        const w = wageByStage.get(asg.stageCode);
+        if (!w) return;
+        this.saveAssignment({
+          ...asg,
+          templateId: tpl.id,
+          wageSnapshotRp: w.wageRp,
+          wageSourceMode: w.wageSourceMode,
+          wagePercentSnapshot: w.wagePercentSnapshot,
+          serviceLinePriceRp: w.serviceLinePriceRp,
+          updatedAt: now,
+        });
+      });
+    });
+  }
+
   updateShoeFinancials(actorId: string | undefined, shoeId: string, posPriceRp: number, directMaterialCostRp: number): ServerStateSnapshot {
     const actor = this.requireManager(actorId);
     return this.runTx(() => {
@@ -5286,13 +5849,21 @@ export class ProductionQueueEngine {
       if (!sRow) throw new QueueEngineError(404, 'SHOE_NOT_FOUND', 'Sepatu tidak ditemukan.');
       const targetShoe = JSON.parse(sRow.data_json) as Shoe;
       const now = Date.now();
+      const safePos = Math.max(0, posPriceRp);
+      const safeMat = Math.max(0, directMaterialCostRp);
+      const updatedLines =
+        targetShoe.serviceLines && targetShoe.serviceLines.length === 1
+          ? [{ ...targetShoe.serviceLines[0], posPriceRp: safePos, directMaterialCostRp: safeMat }]
+          : targetShoe.serviceLines;
       const updatedShoe: Shoe = {
         ...targetShoe,
-        posPriceRp: Math.max(0, posPriceRp),
-        directMaterialCostRp: Math.max(0, directMaterialCostRp),
+        posPriceRp: safePos,
+        directMaterialCostRp: safeMat,
+        serviceLines: updatedLines,
         updatedAt: now,
       };
       this.saveShoe(updatedShoe);
+      this.syncShoePercentageAssignments(updatedShoe, now);
 
       const orderShoes = (
         this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(targetShoe.orderId) as Array<{ data_json: string }>
@@ -5314,9 +5885,55 @@ export class ProductionQueueEngine {
   deleteOrder(actorId: string | undefined, orderId: string): ServerStateSnapshot {
     const actor = this.requireManager(actorId);
     return this.runTx(() => {
-      const oRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(orderId) as { data_json: string } | undefined;
+      const now = Date.now();
+      const oRow = this.db.prepare('SELECT data_json, version FROM orders WHERE id = ?').get(orderId) as
+        | { data_json: string; version: number }
+        | undefined;
       const order = oRow ? (JSON.parse(oRow.data_json) as Order) : null;
+      const shoeRows = this.db.prepare('SELECT id, version FROM shoes WHERE order_id = ?').all(orderId) as Array<{
+        id: string;
+        version: number;
+      }>;
+      const asgRows = this.db.prepare('SELECT id, version FROM work_assignments WHERE order_id = ?').all(orderId) as Array<{
+        id: string;
+        version: number;
+      }>;
+
       this.db.prepare('DELETE FROM orders WHERE id = ?').run(orderId);
+      this.syncMedia.recordSyncChange({
+        entityType: 'ORDER',
+        recordId: orderId,
+        operation: 'DELETE',
+        version: (oRow?.version ?? 1) + 1,
+        updatedBy: actor.id,
+        actorName: actor.displayName,
+        payload: { id: orderId, deletedAt: now },
+        createdAt: now,
+      });
+      shoeRows.forEach((s) =>
+        this.syncMedia.recordSyncChange({
+          entityType: 'SHOE',
+          recordId: s.id,
+          operation: 'DELETE',
+          version: (s.version ?? 1) + 1,
+          updatedBy: actor.id,
+          actorName: actor.displayName,
+          payload: { id: s.id, orderId, deletedAt: now },
+          createdAt: now,
+        })
+      );
+      asgRows.forEach((a) =>
+        this.syncMedia.recordSyncChange({
+          entityType: 'ASSIGNMENT',
+          recordId: a.id,
+          operation: 'DELETE',
+          version: (a.version ?? 1) + 1,
+          updatedBy: actor.id,
+          actorName: actor.displayName,
+          payload: { id: a.id, orderId, deletedAt: now },
+          createdAt: now,
+        })
+      );
       this.recomputeAllStageQueues();
       this.insertAuditLog(actor, 'DELETE_ORDER', 'Order', orderId, `Hapus order ${order?.orderNumber ?? orderId}`);
       return this.getFullSnapshot();
@@ -5382,7 +5999,9 @@ export class ProductionQueueEngine {
         this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ? ORDER BY global_queue_seq ASC').all(order.id) as Array<{ data_json: string }>
       ).map((r) => JSON.parse(r.data_json) as Shoe);
 
+      const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
       const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+      const catalogItems = this.getKv<MasterServiceItem[]>('catalogItems', [...RESHOES_MASTER_CATALOG]);
       const shoePatchMap = new Map((input.shoes ?? []).map((s) => [s.id, s]));
       const affectedQueueKeys = new Set<string>();
 
@@ -5400,13 +6019,17 @@ export class ProductionQueueEngine {
         // Check if service catalog lines were edited on this POS order
         const hasEditedServiceLines = Array.isArray(patch?.serviceLines) && patch.serviceLines.length > 0;
         const nextServiceLines: ShoeServiceLine[] = hasEditedServiceLines
-          ? patch!.serviceLines!.map((l) => ({
-              ...l,
-              posPriceRp: Math.max(0, Number(l.posPriceRp) || 0),
-              directMaterialCostRp: Math.max(0, Number(l.directMaterialCostRp) || 0),
-              otherDirectCostRp: Math.max(0, Number(l.otherDirectCostRp) || 0),
-              inventoryUsageQty: Math.max(0, Number(l.inventoryUsageQty) || 0),
-            }))
+          ? patch!.serviceLines!.map((l) => {
+              const matchedCat = catalogItems.find((c) => c.catalogCode === l.serviceCatalogCode);
+              return {
+                ...l,
+                templateId: l.templateId ?? matchedCat?.templateId ?? null,
+                posPriceRp: Math.max(0, Number(l.posPriceRp) || 0),
+                directMaterialCostRp: Math.max(0, Number(l.directMaterialCostRp) || 0),
+                otherDirectCostRp: Math.max(0, Number(l.otherDirectCostRp) || 0),
+                inventoryUsageQty: Math.max(0, Number(l.inventoryUsageQty) || 0),
+              };
+            })
           : (shoe.serviceLines ?? []);
 
         const nextPrimaryLine = nextServiceLines[0];
@@ -5416,6 +6039,14 @@ export class ProductionQueueEngine {
           patch?.serviceCatalogCode ?? nextPrimaryLine?.serviceCatalogCode ?? shoe.serviceCatalogCode;
         const nextFinancialCategory =
           patch?.financialCategory ?? nextPrimaryLine?.financialCategory ?? shoe.financialCategory;
+        const nextPrimaryTpl =
+          resolveTemplateForService({
+            templates,
+            templateId: nextPrimaryLine?.templateId ?? shoe.templateId,
+            serviceCode: nextServiceCode,
+            serviceCatalogCode: nextServiceCatalogCode,
+            catalogItems,
+          }) ?? templates[0];
         const nextServiceName =
           patch?.serviceName?.trim() ||
           (hasEditedServiceLines
@@ -5452,8 +6083,8 @@ export class ProductionQueueEngine {
 
         const servicesChanged =
           hasEditedServiceLines &&
-          JSON.stringify(nextServiceLines.map((l) => l.serviceCatalogCode)) !==
-            JSON.stringify((shoe.serviceLines ?? []).map((l) => l.serviceCatalogCode));
+          JSON.stringify(nextServiceLines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}:${l.templateId ?? ''}`)) !==
+            JSON.stringify((shoe.serviceLines ?? []).map((l) => `${l.serviceCatalogCode}:${l.serviceCode}:${l.templateId ?? ''}`));
 
         const shouldRegenerateStages =
           Boolean(patch?.regenerateStages) || (servicesChanged && patch?.regenerateStages !== false);
@@ -5467,15 +6098,45 @@ export class ProductionQueueEngine {
             }
           });
 
-          const flattened: Array<{ line: ShoeServiceLine; displayName: string; stg: ServiceTemplate['stageConfigs'][number] }> = [];
+          const flattened: Array<{
+            line: ShoeServiceLine;
+            tpl: ServiceTemplate;
+            displayName: string;
+            stg: ServiceTemplate['stageConfigs'][number];
+            computedWage: ComputedStageWage;
+          }> = [];
           nextServiceLines.forEach((line) => {
             const tpl =
-              templates.find((t) => t.code === line.serviceCode && t.active) ??
-              templates.find((t) => t.code === line.serviceCode) ??
-              templates[0];
+              resolveTemplateForService({
+                templates,
+                templateId: line.templateId,
+                serviceCode: line.serviceCode,
+                serviceCatalogCode: line.serviceCatalogCode,
+                catalogItems,
+              }) ?? templates[0];
             const displayName = line.catalogDisplayName?.trim() || tpl.name;
             const activeStages = [...tpl.stageConfigs].filter((st) => st.active).sort((a, b) => a.orderIndex - b.orderIndex);
-            activeStages.forEach((stg) => flattened.push({ line, displayName, stg }));
+            const stageWages = computeStageWagesForTemplateLine({
+              template: tpl,
+              stages: activeStages,
+              linePosPriceRp: line.posPriceRp,
+              settings,
+            });
+            activeStages.forEach((stg, stgIdx) =>
+              flattened.push({
+                line,
+                tpl,
+                displayName,
+                stg,
+                computedWage: stageWages[stgIdx] ?? {
+                  stageCode: stg.stageCode,
+                  wageRp: stg.tariffRp,
+                  wageSourceMode: 'POLICY',
+                  wagePercentSnapshot: null,
+                  serviceLinePriceRp: line.posPriceRp,
+                },
+              })
+            );
           });
 
           const existingApprovedSig = new Set(approvedStages.map((a) => `${a.serviceCode}:${a.stageCode}`));
@@ -5508,12 +6169,16 @@ export class ProductionQueueEngine {
               shoeSummary: nextSummary,
               serviceCode: item.line.serviceCode,
               serviceName: item.displayName,
+              templateId: item.tpl.id,
               stageCode: item.stg.stageCode,
               stageName: nextServiceLines.length > 1 ? `${item.stg.name} (${item.displayName})` : item.stg.name,
               stageOrder,
               requiredSkill: item.stg.requiredSkill,
               estimatedMinutes: item.stg.estimatedMinutes,
-              wageSnapshotRp: item.stg.tariffRp,
+              wageSnapshotRp: item.computedWage.wageRp,
+              wageSourceMode: item.computedWage.wageSourceMode,
+              wagePercentSnapshot: item.computedWage.wagePercentSnapshot,
+              serviceLinePriceRp: item.computedWage.serviceLinePriceRp,
               requireQc: item.stg.requireQc,
               requirePhotoBefore: item.stg.requirePhotoBefore,
               requirePhotoProcess: item.stg.requirePhotoProcess,
@@ -5569,6 +6234,8 @@ export class ProductionQueueEngine {
           material: nextMaterial,
           serviceCode: nextServiceCode,
           serviceName: nextServiceName,
+          templateId: nextPrimaryTpl?.id ?? shoe.templateId,
+          templateVersion: nextPrimaryTpl?.version ?? shoe.templateVersion,
           serviceCatalogCode: nextServiceCatalogCode,
           financialCategory: nextFinancialCategory,
           serviceLines: nextServiceLines,
@@ -5582,6 +6249,9 @@ export class ProductionQueueEngine {
           updatedAt: now,
         };
         this.saveShoe(nextShoe);
+        if (!shouldRegenerateStages || !hasEditedServiceLines) {
+          this.syncShoePercentageAssignments(nextShoe, now);
+        }
         return nextShoe;
       });
 
@@ -5900,16 +6570,31 @@ export class ProductionQueueEngine {
           description: st.description?.trim() ?? '',
           orderIndex: idx,
           tariffRp: Math.max(0, Number(st.tariffRp) || 0),
+          tariffPct: Math.max(0, Math.min(100, Number(st.tariffPct) || 0)),
           estimatedMinutes: Math.max(5, Number(st.estimatedMinutes) || 15),
           requiredSkill: st.requiredSkill || template.code,
         };
       });
 
+      const wageMode = template.wageCalculationMode === 'PERCENT_OF_PRICE' ? 'PERCENT_OF_PRICE' : 'FIXED_RP';
+      const splitMode = template.wagePctSplitMode === 'CUSTOM_STAGE_PCT' ? 'CUSTOM_STAGE_PCT' : 'EQUAL';
+      const rawStagePctSum = normalizedStages
+        .filter((s) => s.active)
+        .reduce((acc, s) => acc + Math.max(0, Number(s.tariffPct ?? 0)), 0);
+      const resolvedWagePricePct =
+        splitMode === 'CUSTOM_STAGE_PCT' && rawStagePctSum > 0
+          ? Math.round(rawStagePctSum * 100) / 100
+          : Math.max(0, Math.min(100, Number(template.wagePricePct ?? 0) || 0));
+
       const nextTpl: ServiceTemplate = {
         ...template,
         id: cleanId,
+        categoryName: template.categoryName?.trim() || null,
         name: cleanName,
         description: template.description?.trim() ?? '',
+        wageCalculationMode: wageMode,
+        wagePricePct: resolvedWagePricePct,
+        wagePctSplitMode: splitMode,
         version: existingTpl ? (existingTpl.version ?? 1) + 1 : 1,
         stageConfigs: normalizedStages,
         createdAt: existingTpl?.createdAt ?? template.createdAt ?? now,
@@ -5924,24 +6609,61 @@ export class ProductionQueueEngine {
       if (syncActiveRates && nextTpl.active) {
         const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
         const technicians = this.getKv<Technician[]>('technicians', []);
+        const shoesById = new Map(this.getAllShoes().map((s) => [s.id, s]));
         const stageMap = new Map(normalizedStages.map((s) => [s.stageCode, s]));
+        const activeNormalizedStages = normalizedStages.filter((s) => s.active);
+        const isFirstForCode = nextTemplates.find((t) => t.code === nextTpl.code && t.active)?.id === nextTpl.id;
+        const usePctMode =
+          nextTpl.wageCalculationMode === 'PERCENT_OF_PRICE' || settings.wagePolicyMethod === 'PERCENTAGE_OF_PRICE';
+
         this.getAllAssignments().forEach((asg) => {
-          if (asg.archived || asg.status === 'APPROVED' || asg.serviceCode !== nextTpl.code) return;
+          if (asg.archived || asg.status === 'APPROVED') return;
+          const belongsByTemplate = asg.templateId ? asg.templateId === nextTpl.id : isFirstForCode && asg.serviceCode === nextTpl.code;
+          if (!belongsByTemplate) return;
           const matchedStage = stageMap.get(asg.stageCode);
           if (!matchedStage) return;
-          const techObj = asg.technicianId ? technicians.find((t) => t.id === asg.technicianId) : undefined;
-          const effectiveWage =
-            techObj && (settings.wagePolicyMethod === 'TECHNICIAN_BASED' || settings.wagePolicyMethod === 'HYBRID')
-              ? this.computeTaskWage({ ...asg, wageSnapshotRp: matchedStage.tariffRp }, techObj).amountRp
-              : matchedStage.tariffRp;
+
+          const shoe = shoesById.get(asg.shoeId);
+          const matchedLine = shoe?.serviceLines?.find(
+            (l) => l.serviceCode === asg.serviceCode && (!l.templateId || l.templateId === nextTpl.id)
+          );
+          const linePrice = asg.serviceLinePriceRp ?? matchedLine?.posPriceRp ?? shoe?.posPriceRp ?? 0;
+
+          let effectiveWage: number;
+          let nextWageSourceMode: WorkAssignment['wageSourceMode'] = 'POLICY';
+          let nextWagePctSnapshot: number | null = null;
+
+          if (usePctMode) {
+            const computedList = computeStageWagesForTemplateLine({
+              template: nextTpl,
+              stages: activeNormalizedStages,
+              linePosPriceRp: linePrice,
+              settings,
+            });
+            const hit = computedList.find((c) => c.stageCode === matchedStage.stageCode);
+            effectiveWage = hit?.wageRp ?? 0;
+            nextWageSourceMode = 'PERCENT_OF_PRICE';
+            nextWagePctSnapshot = hit?.wagePercentSnapshot ?? null;
+          } else {
+            const techObj = asg.technicianId ? technicians.find((t) => t.id === asg.technicianId) : undefined;
+            effectiveWage =
+              techObj && (settings.wagePolicyMethod === 'TECHNICIAN_BASED' || settings.wagePolicyMethod === 'HYBRID')
+                ? this.computeTaskWage({ ...asg, wageSourceMode: 'POLICY', wageSnapshotRp: matchedStage.tariffRp }, techObj).amountRp
+                : matchedStage.tariffRp;
+          }
+
           const hasMultiSuffix = asg.stageName.includes(` (${asg.serviceName})`);
           const nextStageName = hasMultiSuffix ? `${matchedStage.name} (${asg.serviceName})` : matchedStage.name;
 
           this.saveAssignment({
             ...asg,
+            templateId: nextTpl.id,
             stageName: nextStageName,
             estimatedMinutes: matchedStage.estimatedMinutes,
             wageSnapshotRp: effectiveWage,
+            wageSourceMode: nextWageSourceMode,
+            wagePercentSnapshot: nextWagePctSnapshot,
+            serviceLinePriceRp: linePrice,
             requireQc: matchedStage.requireQc,
             requirePhotoBefore: matchedStage.requirePhotoBefore,
             requirePhotoProcess: matchedStage.requirePhotoProcess,
@@ -5957,8 +6679,33 @@ export class ProductionQueueEngine {
         'SAVE_SERVICE_TEMPLATE',
         'ServiceTemplate',
         nextTpl.id,
-        `Template ${nextTpl.name} v${nextTpl.version} disimpan (${normalizedStages.length} tahap${syncActiveRates ? `, ${syncedCount} tugas aktif tersinkron` : ''})`
+        `Template ${nextTpl.name} v${nextTpl.version} disimpan (${normalizedStages.length} tahap${nextTpl.wageCalculationMode === 'PERCENT_OF_PRICE' ? `, ${nextTpl.wagePricePct}% harga` : ''}${syncActiveRates ? `, ${syncedCount} tugas aktif tersinkron` : ''})`
       );
+      return this.getFullSnapshot();
+    });
+  }
+
+  deleteServiceTemplate(actorId: string | undefined, templateId: string): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+      const target = templates.find((t) => t.id === templateId);
+      if (!target) {
+        throw new QueueEngineError(404, 'TEMPLATE_NOT_FOUND', 'Template tidak ditemukan.');
+      }
+      if (templates.length <= 1) {
+        throw new QueueEngineError(400, 'CANNOT_DELETE_LAST_TEMPLATE', 'Minimal harus ada 1 template alur kerja tersimpan.');
+      }
+      const remaining = templates.filter((t) => t.id !== templateId);
+      this.setKv('templates', remaining, now);
+
+      // Clear templateId on any catalog items referencing deleted template so they cleanly fall back to code
+      const catalogItems = this.getKv<MasterServiceItem[]>('catalogItems', [...RESHOES_MASTER_CATALOG]);
+      const updatedCatalog = catalogItems.map((c) => (c.templateId === templateId ? { ...c, templateId: null } : c));
+      this.setKv('catalogItems', updatedCatalog, now);
+
+      this.insertAuditLog(actor, 'DELETE_SERVICE_TEMPLATE', 'ServiceTemplate', templateId, `Template ${target.name} dihapus`);
       return this.getFullSnapshot();
     });
   }
@@ -5972,25 +6719,67 @@ export class ProductionQueueEngine {
       const now = Date.now();
       const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
       const templates = this.getKv<ServiceTemplate[]>('templates', createDefaultServiceTemplates(now));
+      const catalogItems = this.getKv<MasterServiceItem[]>('catalogItems', [...RESHOES_MASTER_CATALOG]);
       const technicians = this.getKv<Technician[]>('technicians', []);
-      const stageTariffByKey = new Map<string, number>();
-      templates.forEach((tpl) => {
-        tpl.stageConfigs.forEach((st) => {
-          stageTariffByKey.set(`${tpl.code}:${st.stageCode}`, Math.max(0, st.tariffRp));
-        });
-      });
+      const shoesById = new Map(this.getAllShoes().map((s) => [s.id, s]));
 
       let updatedCount = 0;
       this.getAllAssignments().forEach((asg) => {
         if (asg.archived || asg.status === 'APPROVED') return;
-        const baseStageTariff = stageTariffByKey.get(`${asg.serviceCode}:${asg.stageCode}`) ?? asg.wageSnapshotRp;
-        const techObj = asg.technicianId ? technicians.find((t) => t.id === asg.technicianId) : undefined;
-        let nextWage = baseStageTariff;
-        if (techObj) {
-          nextWage = this.computeTaskWage({ ...asg, wageSnapshotRp: baseStageTariff }, techObj).amountRp;
+        const shoe = shoesById.get(asg.shoeId);
+        const tpl = resolveTemplateForService({
+          templates,
+          templateId: asg.templateId ?? shoe?.templateId,
+          serviceCode: asg.serviceCode,
+          serviceCatalogCode: shoe?.serviceCatalogCode,
+          catalogItems,
+        });
+        const matchedStage = tpl?.stageConfigs.find((st) => st.stageCode === asg.stageCode);
+        const matchedLine = shoe?.serviceLines?.find(
+          (l) => l.serviceCode === asg.serviceCode && (!tpl || !l.templateId || l.templateId === tpl.id)
+        );
+        const linePrice = asg.serviceLinePriceRp ?? matchedLine?.posPriceRp ?? shoe?.posPriceRp ?? 0;
+
+        let nextWage = asg.wageSnapshotRp;
+        let nextWageSourceMode: WorkAssignment['wageSourceMode'] = 'POLICY';
+        let nextWagePctSnapshot: number | null = null;
+
+        if (tpl && (tpl.wageCalculationMode === 'PERCENT_OF_PRICE' || settings.wagePolicyMethod === 'PERCENTAGE_OF_PRICE')) {
+          const activeStages = [...tpl.stageConfigs].filter((s) => s.active).sort((a, b) => a.orderIndex - b.orderIndex);
+          const computedList = computeStageWagesForTemplateLine({
+            template: tpl,
+            stages: activeStages,
+            linePosPriceRp: linePrice,
+            settings,
+          });
+          const hit = computedList.find((c) => c.stageCode === asg.stageCode);
+          if (hit) {
+            nextWage = hit.wageRp;
+            nextWageSourceMode = 'PERCENT_OF_PRICE';
+            nextWagePctSnapshot = hit.wagePercentSnapshot;
+          }
+        } else {
+          const baseStageTariff = matchedStage ? Math.max(0, matchedStage.tariffRp) : asg.wageSnapshotRp;
+          const techObj = asg.technicianId ? technicians.find((t) => t.id === asg.technicianId) : undefined;
+          nextWage = techObj
+            ? this.computeTaskWage({ ...asg, wageSourceMode: 'POLICY', wageSnapshotRp: baseStageTariff }, techObj).amountRp
+            : baseStageTariff;
         }
-        if (nextWage !== asg.wageSnapshotRp) {
-          this.saveAssignment({ ...asg, wageSnapshotRp: nextWage, updatedAt: now });
+
+        if (
+          nextWage !== asg.wageSnapshotRp ||
+          nextWageSourceMode !== (asg.wageSourceMode ?? 'POLICY') ||
+          nextWagePctSnapshot !== (asg.wagePercentSnapshot ?? null)
+        ) {
+          this.saveAssignment({
+            ...asg,
+            templateId: tpl?.id ?? asg.templateId ?? null,
+            wageSnapshotRp: nextWage,
+            wageSourceMode: nextWageSourceMode,
+            wagePercentSnapshot: nextWagePctSnapshot,
+            serviceLinePriceRp: linePrice,
+            updatedAt: now,
+          });
           updatedCount += 1;
         }
       });
@@ -6015,21 +6804,78 @@ export class ProductionQueueEngine {
     const actor = this.requireActor(actorId);
     return this.runTx(() => {
       const now = Date.now();
+      const orderRow = this.db.prepare('SELECT order_number FROM orders WHERE id = ?').get(orderId) as
+        | { order_number: string }
+        | undefined;
+      const txNumber = orderRow?.order_number || orderId;
       const existing = this.getKv<OrderPhoto[]>('orderPhotos', []);
-      const items: OrderPhoto[] = photos.map((p, i) => ({
-        id: generateId('oph'),
-        orderId,
-        shoeId: p.shoeId ?? null,
-        docType: p.docType,
-        imageDataUrl: p.dataUrl,
-        isPrimary: i === 0,
-        caption: p.caption ?? 'Dokumentasi Order',
-        uploadedById: actor.id,
-        uploadedByName: actor.displayName,
-        fileSizeBytes: p.sizeBytes,
-        createdAt: now,
-      }));
+      const items: OrderPhoto[] = photos.map((p, i) => {
+        const photoId = generateId('oph');
+        let refUrl = p.dataUrl;
+        let thumbnailUrl: string | null = null;
+        let mediumUrl: string | null = null;
+        let originalUrl: string | null = null;
+        let checksumSha256: string | null = null;
+        let uploadStatus: OrderPhoto['uploadStatus'] = 'COMPLETED';
+
+        if (p.dataUrl && p.dataUrl.startsWith('data:image/')) {
+          try {
+            const savedMedia = this.syncMedia.saveMediaUpload({
+              photoId,
+              actor,
+              transactionId: txNumber,
+              orderId,
+              shoeId: p.shoeId ?? null,
+              entityKind: 'ORDER_PHOTO',
+              stageType: p.docType,
+              originalDataUrl: p.dataUrl,
+              idempotencyKey: `${orderId}:${photoId}`,
+            });
+            refUrl = savedMedia.asset.mediumUrl;
+            thumbnailUrl = savedMedia.asset.thumbnailUrl;
+            mediumUrl = savedMedia.asset.mediumUrl;
+            originalUrl = savedMedia.asset.originalUrl;
+            checksumSha256 = savedMedia.asset.checksumSha256;
+            uploadStatus = savedMedia.asset.uploadStatus;
+          } catch {
+            // Preserve legacy fallback
+          }
+        }
+        return {
+          id: photoId,
+          photoId,
+          orderId,
+          shoeId: p.shoeId ?? null,
+          docType: p.docType,
+          imageDataUrl: refUrl,
+          thumbnailUrl,
+          mediumUrl,
+          originalUrl,
+          checksumSha256,
+          uploadStatus,
+          isPrimary: i === 0,
+          caption: p.caption ?? 'Dokumentasi Order',
+          uploadedById: actor.id,
+          uploadedByName: actor.displayName,
+          fileSizeBytes: p.sizeBytes,
+          version: 1,
+          updatedAt: now,
+          createdAt: now,
+        };
+      });
       this.setKv('orderPhotos', [...items, ...existing], now);
+      items.forEach((item) => {
+        this.syncMedia.recordSyncChange({
+          entityType: 'ORDER_PHOTO',
+          recordId: item.id,
+          operation: 'INSERT',
+          version: 1,
+          updatedBy: actor.id,
+          actorName: actor.displayName,
+          payload: item as unknown as Record<string, unknown>,
+          createdAt: now,
+        });
+      });
       return this.resolveSnapshotForMode(snapshotMode, { addedOrderPhotos: items });
     });
   }
@@ -7805,6 +8651,9 @@ export class ProductionQueueEngine {
 
       // Backfill any missing technician earnings (including Panca) from approved order stages after backup/partial restore
       this.backfillMissingEarningsFromApprovedStagesInternal();
+
+      // Restore or preserve HRIS & Kas Dapur records atomically
+      this.hrisKas.restoreSnapshotSlice(s, now);
 
       this.setKv('schema_version', CURRENT_APP_SCHEMA_VERSION, now);
       this.setKv('app_build_tag', CURRENT_APP_BUILD_TAG, now);
@@ -10379,6 +11228,926 @@ export class ProductionQueueEngine {
         deletedId: cleanId,
         snapshot: this.getFullSnapshot(),
       };
+    });
+  }
+
+  // =========================================================================
+  // ENTERPRISE SYNC, MEDIA STORAGE & PAGINATION METHODS (MODULES A - J)
+  // =========================================================================
+
+  private migrateInlineBase64PhotosToMediaStore(): void {
+    const members = this.getKv<WorkshopMember[]>('members', []);
+    const fallbackActor =
+      members.find((m) => m.role === 'OWNER' && m.active) ??
+      members.find((m) => m.active) ??
+      createDefaultWorkshopMembers()[0];
+
+    const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+    const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+    const hasInlineWork = workPhotos.some((p) => typeof p.imageDataUrl === 'string' && p.imageDataUrl.startsWith('data:image/'));
+    const hasInlineOrder = orderPhotos.some((p) => typeof p.imageDataUrl === 'string' && p.imageDataUrl.startsWith('data:image/'));
+    if (!hasInlineWork && !hasInlineOrder) return;
+
+    this.runTx(() => {
+      const now = Date.now();
+      const ordersById = new Map(
+        (this.db.prepare('SELECT id, order_number FROM orders').all() as Array<{ id: string; order_number: string }>).map(
+          (o) => [o.id, o.order_number]
+        )
+      );
+      const assignmentsById = new Map(
+        (
+          this.db.prepare('SELECT id, order_id, shoe_id FROM work_assignments').all() as Array<{
+            id: string;
+            order_id: string;
+            shoe_id: string;
+          }>
+        ).map((a) => [a.id, a])
+      );
+
+      if (hasInlineWork) {
+        const migratedWork = workPhotos.map((wp) => {
+          if (!wp.imageDataUrl || !wp.imageDataUrl.startsWith('data:image/')) return wp;
+          try {
+            const asg = assignmentsById.get(wp.assignmentId);
+            const orderId = asg?.order_id || wp.assignmentId;
+            const txId = ordersById.get(orderId) || wp.shoeCode || orderId;
+            const photoId = wp.photoId || wp.id;
+            const saved = this.syncMedia.saveMediaUpload({
+              photoId,
+              actor: members.find((m) => m.id === wp.uploadedById) ?? fallbackActor,
+              transactionId: txId,
+              orderId,
+              shoeId: wp.shoeId ?? asg?.shoe_id ?? null,
+              assignmentId: wp.assignmentId,
+              entityKind: 'WORK_PHOTO',
+              stageType: wp.photoType,
+              originalDataUrl: wp.imageDataUrl,
+              idempotencyKey: `legacy_wp_${wp.id}`,
+            });
+            return {
+              ...wp,
+              photoId: saved.asset.photoId,
+              imageDataUrl: saved.asset.mediumUrl,
+              thumbnailUrl: saved.asset.thumbnailUrl,
+              mediumUrl: saved.asset.mediumUrl,
+              originalUrl: saved.asset.originalUrl,
+              checksumSha256: saved.asset.checksumSha256,
+              uploadStatus: saved.asset.uploadStatus,
+              updatedAt: now,
+            };
+          } catch {
+            return wp;
+          }
+        });
+        this.setKv('workPhotos', migratedWork, now);
+      }
+
+      if (hasInlineOrder) {
+        const migratedOrder = orderPhotos.map((op) => {
+          if (!op.imageDataUrl || !op.imageDataUrl.startsWith('data:image/')) return op;
+          try {
+            const txId = ordersById.get(op.orderId) || op.orderId;
+            const photoId = op.photoId || op.id;
+            const saved = this.syncMedia.saveMediaUpload({
+              photoId,
+              actor: members.find((m) => m.id === op.uploadedById) ?? fallbackActor,
+              transactionId: txId,
+              orderId: op.orderId,
+              shoeId: op.shoeId ?? null,
+              entityKind: 'ORDER_PHOTO',
+              stageType: op.docType,
+              originalDataUrl: op.imageDataUrl,
+              idempotencyKey: `legacy_op_${op.id}`,
+            });
+            return {
+              ...op,
+              photoId: saved.asset.photoId,
+              imageDataUrl: saved.asset.mediumUrl,
+              thumbnailUrl: saved.asset.thumbnailUrl,
+              mediumUrl: saved.asset.mediumUrl,
+              originalUrl: saved.asset.originalUrl,
+              checksumSha256: saved.asset.checksumSha256,
+              uploadStatus: saved.asset.uploadStatus,
+              updatedAt: now,
+            };
+          } catch {
+            return op;
+          }
+        });
+        this.setKv('orderPhotos', migratedOrder, now);
+      }
+    });
+  }
+
+  getOrdersPaginated(
+    actorId: string | undefined,
+    opts?: { page?: number; pageSize?: number; status?: string; search?: string; archived?: boolean }
+  ): { items: Order[]; page: number; pageSize: number; totalCount: number; hasMore: boolean } {
+    this.requireActor(actorId);
+    const page = Math.max(1, Math.floor(Number(opts?.page ?? 1) || 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(Number(opts?.pageSize ?? 25) || 25)));
+    const archivedVal = opts?.archived ? 1 : 0;
+
+    let whereSql = 'WHERE archived = ? AND deleted_at IS NULL';
+    const bindings: Array<string | number> = [archivedVal];
+    if (opts?.status && opts.status !== 'ALL') {
+      whereSql += ' AND status = ?';
+      bindings.push(opts.status);
+    }
+    if (opts?.search && opts.search.trim()) {
+      const like = `%${opts.search.trim()}%`;
+      whereSql += ' AND (order_number LIKE ? OR data_json LIKE ?)';
+      bindings.push(like, like);
+    }
+
+    const totalRow = this.db.prepare(`SELECT COUNT(*) AS c FROM orders ${whereSql}`).get(...bindings) as { c: number };
+    const totalCount = Number(totalRow?.c ?? 0);
+    const offset = (page - 1) * pageSize;
+    const rows = this.db
+      .prepare(`SELECT data_json FROM orders ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(...bindings, pageSize, offset) as Array<{ data_json: string }>;
+
+    const items = rows.map((r) => JSON.parse(r.data_json) as Order);
+    return {
+      items,
+      page,
+      pageSize,
+      totalCount,
+      hasMore: offset + items.length < totalCount,
+    };
+  }
+
+  getShoesPaginated(
+    actorId: string | undefined,
+    opts?: { page?: number; pageSize?: number; queueStatus?: string; serviceCode?: string; archived?: boolean }
+  ): { items: Shoe[]; page: number; pageSize: number; totalCount: number; hasMore: boolean } {
+    this.requireActor(actorId);
+    const page = Math.max(1, Math.floor(Number(opts?.page ?? 1) || 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(Number(opts?.pageSize ?? 25) || 25)));
+    const archivedVal = opts?.archived ? 1 : 0;
+
+    let whereSql = 'WHERE archived = ? AND deleted_at IS NULL';
+    const bindings: Array<string | number> = [archivedVal];
+    if (opts?.queueStatus && opts.queueStatus !== 'ALL') {
+      whereSql += ' AND queue_status = ?';
+      bindings.push(opts.queueStatus);
+    }
+    if (opts?.serviceCode && opts.serviceCode !== 'ALL') {
+      whereSql += ' AND service_code = ?';
+      bindings.push(opts.serviceCode);
+    }
+
+    const totalRow = this.db.prepare(`SELECT COUNT(*) AS c FROM shoes ${whereSql}`).get(...bindings) as { c: number };
+    const totalCount = Number(totalRow?.c ?? 0);
+    const offset = (page - 1) * pageSize;
+    const rows = this.db
+      .prepare(`SELECT data_json FROM shoes ${whereSql} ORDER BY global_queue_seq ASC, created_at ASC LIMIT ? OFFSET ?`)
+      .all(...bindings, pageSize, offset) as Array<{ data_json: string }>;
+
+    const items = rows.map((r) => JSON.parse(r.data_json) as Shoe);
+    return {
+      items,
+      page,
+      pageSize,
+      totalCount,
+      hasMore: offset + items.length < totalCount,
+    };
+  }
+
+  getSyncChangesForMember(params: {
+    actorId?: string;
+    cursor?: number;
+    limit?: number;
+    entityTypes?: Parameters<EnterpriseSyncMediaEngine['getSyncChanges']>[0]['entityTypes'];
+    deviceId?: string;
+  }) {
+    const actor = this.requireActor(params.actorId);
+    return this.syncMedia.getSyncChanges({
+      cursor: params.cursor,
+      limit: params.limit,
+      entityTypes: params.entityTypes,
+      deviceId: params.deviceId,
+      member: actor,
+    });
+  }
+
+  pushSyncMutations(params: {
+    actorId?: string;
+    deviceId: string;
+    mutations: ClientDeltaMutation[];
+  }): ClientDeltaPushResult {
+    const actor = this.requireActor(params.actorId);
+    const startedAt = Date.now();
+    return this.runTx(() => {
+      const applied: ClientDeltaPushResult['applied'] = [];
+      const conflicts: ClientDeltaPushResult['conflicts'] = [];
+      for (const mut of params.mutations ?? []) {
+        const res = this.syncMedia.applyClientDeltaMutation({
+          actor,
+          deviceId: params.deviceId,
+          mutation: mut,
+        });
+        if (res.ok) {
+          applied.push({
+            idempotencyKey: mut.idempotencyKey,
+            entityType: mut.entityType,
+            recordId: mut.recordId,
+            newVersion: res.newVersion,
+            changeId: res.changeId,
+            deduplicated: res.deduplicated,
+            mergedFields: res.mergedFields,
+          });
+        } else {
+          conflicts.push({
+            idempotencyKey: mut.idempotencyKey,
+            entityType: mut.entityType,
+            recordId: mut.recordId,
+            expectedVersion: res.expectedVersion,
+            serverVersion: res.serverVersion,
+            conflictFields: res.conflictFields,
+            serverRecord: res.serverRecord,
+            resolution: res.resolution,
+            message: res.message,
+          });
+        }
+      }
+      const latestCursor = this.syncMedia.getLatestCursor();
+      this.syncMedia.upsertDeviceCursor({
+        deviceId: params.deviceId,
+        memberId: actor.id,
+        memberName: actor.displayName,
+        role: actor.role,
+        lastCursor: latestCursor,
+        durationMs: Math.max(1, Date.now() - startedAt),
+        bytesTransferred: Buffer.byteLength(JSON.stringify(params.mutations ?? []), 'utf8'),
+        connectionStatus: 'ONLINE',
+      });
+      this.syncMedia.recordSyncMetric({
+        deviceId: params.deviceId,
+        memberId: actor.id,
+        syncType: 'PUSH',
+        cursorFrom: latestCursor,
+        cursorTo: latestCursor,
+        changesCount: applied.length,
+        bytesTransferred: Buffer.byteLength(JSON.stringify(params.mutations ?? []), 'utf8'),
+        durationMs: Math.max(1, Date.now() - startedAt),
+        status: conflicts.length > 0 ? 'PARTIAL' : 'SUCCESS',
+        errorMessage: conflicts.length > 0 ? `${conflicts.length} conflict(s) rejected` : null,
+      });
+      return { applied, conflicts, latestCursor };
+    });
+  }
+
+  acknowledgeSyncCursorForMember(params: {
+    actorId?: string;
+    deviceId: string;
+    cursor: number;
+    durationMs?: number;
+    bytesTransferred?: number;
+    connectionStatus?: 'ONLINE' | 'OFFLINE' | 'SYNCING' | 'ERROR';
+    pendingLocalChanges?: number;
+    pendingMediaUploads?: number;
+    failedMediaUploads?: number;
+    lastError?: string | null;
+    syncType?: 'INITIAL' | 'INCREMENTAL' | 'BACKGROUND' | 'MANUAL' | 'AUTO' | 'PUSH' | 'RETRY';
+    changesCount?: number;
+  }) {
+    const actor = this.requireActor(params.actorId);
+    const updated = this.syncMedia.upsertDeviceCursor({
+      deviceId: params.deviceId,
+      memberId: actor.id,
+      memberName: actor.displayName,
+      role: actor.role,
+      lastCursor: params.cursor,
+      durationMs: params.durationMs,
+      bytesTransferred: params.bytesTransferred,
+      connectionStatus: params.connectionStatus ?? 'ONLINE',
+      pendingLocalChanges: params.pendingLocalChanges,
+      pendingMediaUploads: params.pendingMediaUploads,
+      failedMediaUploads: params.failedMediaUploads,
+      lastError: params.lastError,
+    });
+    this.syncMedia.recordSyncMetric({
+      deviceId: params.deviceId,
+      memberId: actor.id,
+      syncType: params.syncType ?? 'INCREMENTAL',
+      cursorFrom: Math.max(0, params.cursor - (params.changesCount ?? 0)),
+      cursorTo: params.cursor,
+      changesCount: params.changesCount ?? 0,
+      bytesTransferred: params.bytesTransferred ?? 0,
+      durationMs: params.durationMs ?? 1,
+      status: params.lastError ? 'ERROR' : 'SUCCESS',
+      errorMessage: params.lastError ?? null,
+    });
+    return {
+      cursor: updated,
+      latestCursor: this.syncMedia.getLatestCursor(),
+    };
+  }
+
+  uploadAsyncMediaAndAttach(params: {
+    actorId?: string;
+    photoId?: string;
+    entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO';
+    transactionId?: string;
+    orderId: string;
+    shoeId?: string | null;
+    assignmentId?: string | null;
+    stageType: string;
+    caption?: string | null;
+    fileName?: string;
+    mimeType?: string;
+    imageWidth?: number;
+    imageHeight?: number;
+    originalDataUrl: string;
+    thumbnailDataUrl?: string;
+    mediumDataUrl?: string;
+    checksumSha256?: string;
+    idempotencyKey?: string;
+    originalFileId?: string | null;
+    thumbnailFileId?: string | null;
+    mediumFileId?: string | null;
+    driveWebViewLink?: string | null;
+    snapshotMode?: SnapshotResponseMode;
+  }): { media: SaveMediaResult; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(params.actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      let resolvedOrderId = params.orderId;
+      let resolvedTxId = params.transactionId || params.orderId;
+      let resolvedShoeId = params.shoeId ?? null;
+      let resolvedShoeCode: string | null = null;
+
+      if (params.entityKind === 'WORK_PHOTO' && params.assignmentId) {
+        const asgRow = this.db
+          .prepare('SELECT data_json FROM work_assignments WHERE id = ?')
+          .get(params.assignmentId) as { data_json: string } | undefined;
+        if (!asgRow) {
+          throw new QueueEngineError(404, 'TASK_NOT_FOUND', 'Tahapan tidak ditemukan.');
+        }
+        const task = JSON.parse(asgRow.data_json) as WorkAssignment;
+        resolvedOrderId = task.orderId;
+        resolvedTxId = task.orderNumber || task.orderId;
+        resolvedShoeId = task.shoeId;
+        resolvedShoeCode = task.shoeCode;
+      } else {
+        const orderRow = this.db
+          .prepare('SELECT order_number FROM orders WHERE id = ?')
+          .get(resolvedOrderId) as { order_number: string } | undefined;
+        if (orderRow?.order_number) {
+          resolvedTxId = orderRow.order_number;
+        }
+      }
+
+      const mediaResult = this.syncMedia.saveMediaUpload({
+        photoId: params.photoId,
+        actor,
+        transactionId: resolvedTxId,
+        orderId: resolvedOrderId,
+        shoeId: resolvedShoeId,
+        assignmentId: params.assignmentId ?? null,
+        entityKind: params.entityKind,
+        stageType: params.stageType,
+        fileName: params.fileName,
+        mimeType: params.mimeType,
+        imageWidth: params.imageWidth,
+        imageHeight: params.imageHeight,
+        originalDataUrl: params.originalDataUrl,
+        thumbnailDataUrl: params.thumbnailDataUrl,
+        mediumDataUrl: params.mediumDataUrl,
+        checksumSha256: params.checksumSha256,
+        idempotencyKey: params.idempotencyKey,
+        originalFileId: params.originalFileId,
+        thumbnailFileId: params.thumbnailFileId,
+        mediumFileId: params.mediumFileId,
+        driveWebViewLink: params.driveWebViewLink,
+      });
+
+      const asset = mediaResult.asset;
+      if (params.entityKind === 'WORK_PHOTO' && params.assignmentId) {
+        const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+        const alreadyLinked = workPhotos.some(
+          (w) => (w.photoId && w.photoId === asset.photoId) || w.id === asset.photoId
+        );
+        let addedWorkPhoto: WorkPhoto | undefined;
+        if (!alreadyLinked) {
+          addedWorkPhoto = {
+            id: asset.photoId,
+            photoId: asset.photoId,
+            assignmentId: params.assignmentId,
+            shoeId: resolvedShoeId,
+            shoeCode: resolvedShoeCode,
+            photoType: params.stageType as PhotoType,
+            imageDataUrl: asset.mediumUrl,
+            thumbnailUrl: asset.thumbnailUrl,
+            mediumUrl: asset.mediumUrl,
+            originalUrl: asset.originalUrl,
+            uploadStatus: asset.uploadStatus,
+            driveFileId: asset.originalFileId,
+            checksumSha256: asset.checksumSha256,
+            caption: params.caption ?? null,
+            uploadedById: actor.id,
+            uploadedByName: actor.displayName,
+            fileSizeBytes: asset.fileSize,
+            version: 1,
+            updatedAt: now,
+            createdAt: now,
+          };
+          this.setKv('workPhotos', [addedWorkPhoto, ...workPhotos], now);
+          const asgRow = this.db
+            .prepare('SELECT data_json FROM work_assignments WHERE id = ?')
+            .get(params.assignmentId) as { data_json: string } | undefined;
+          if (asgRow) {
+            const task = JSON.parse(asgRow.data_json) as WorkAssignment;
+            this.saveAssignment({ ...task, photoCount: task.photoCount + 1, updatedAt: now });
+          }
+        }
+        return {
+          media: mediaResult,
+          snapshot: this.resolveSnapshotForMode(params.snapshotMode, { addedWorkPhoto }),
+        };
+      }
+
+      const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+      const alreadyOrderLinked = orderPhotos.some(
+        (o) => (o.photoId && o.photoId === asset.photoId) || o.id === asset.photoId
+      );
+      let addedOrderPhotos: OrderPhoto[] | undefined;
+      if (!alreadyOrderLinked) {
+        const orderPhoto: OrderPhoto = {
+          id: asset.photoId,
+          photoId: asset.photoId,
+          orderId: resolvedOrderId,
+          shoeId: resolvedShoeId,
+          docType: (params.stageType as OrderPhotoDocType) || 'INITIAL_CONDITION',
+          imageDataUrl: asset.mediumUrl,
+          thumbnailUrl: asset.thumbnailUrl,
+          mediumUrl: asset.mediumUrl,
+          originalUrl: asset.originalUrl,
+          uploadStatus: asset.uploadStatus,
+          driveFileId: asset.originalFileId,
+          checksumSha256: asset.checksumSha256,
+          isPrimary: !orderPhotos.some((o) => o.orderId === resolvedOrderId),
+          caption: params.caption ?? 'Dokumentasi Order',
+          uploadedById: actor.id,
+          uploadedByName: actor.displayName,
+          fileSizeBytes: asset.fileSize,
+          version: 1,
+          updatedAt: now,
+          createdAt: now,
+        };
+        this.setKv('orderPhotos', [orderPhoto, ...orderPhotos], now);
+        addedOrderPhotos = [orderPhoto];
+      }
+      return {
+        media: mediaResult,
+        snapshot: this.resolveSnapshotForMode(params.snapshotMode, { addedOrderPhotos }),
+      };
+    });
+  }
+
+  linkMediaDriveLinks(params: {
+    actorId?: string;
+    photoId: string;
+    originalFileId?: string | null;
+    thumbnailFileId?: string | null;
+    mediumFileId?: string | null;
+    driveWebViewLink?: string | null;
+    uploadStatus?: MediaAsset['uploadStatus'];
+    lastError?: string | null;
+  }): { asset: MediaAsset; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(params.actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const asset = this.syncMedia.linkGoogleDriveFiles({
+        photoId: params.photoId,
+        actor,
+        originalFileId: params.originalFileId,
+        thumbnailFileId: params.thumbnailFileId,
+        mediumFileId: params.mediumFileId,
+        driveWebViewLink: params.driveWebViewLink,
+        uploadStatus: params.uploadStatus,
+        lastError: params.lastError,
+      });
+
+      const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+      let wpChanged = false;
+      const nextWp = workPhotos.map((w) => {
+        if (w.photoId === asset.photoId || w.id === asset.photoId) {
+          wpChanged = true;
+          return {
+            ...w,
+            driveFileId: asset.originalFileId ?? w.driveFileId,
+            uploadStatus: asset.uploadStatus,
+            updatedAt: now,
+          };
+        }
+        return w;
+      });
+      if (wpChanged) this.setKv('workPhotos', nextWp, now);
+
+      const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+      let opChanged = false;
+      const nextOp = orderPhotos.map((o) => {
+        if (o.photoId === asset.photoId || o.id === asset.photoId) {
+          opChanged = true;
+          return {
+            ...o,
+            driveFileId: asset.originalFileId ?? o.driveFileId,
+            uploadStatus: asset.uploadStatus,
+            updatedAt: now,
+          };
+        }
+        return o;
+      });
+      if (opChanged) this.setKv('orderPhotos', nextOp, now);
+
+      return { asset, snapshot: this.resolveSnapshotForMode('QUEUE_DELTA') };
+    });
+  }
+
+  getMediaBinaryForMember(
+    actorId: string | undefined,
+    photoId: string,
+    variant: 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL'
+  ): MediaBinaryResult | null {
+    this.requireActor(actorId);
+    return this.syncMedia.readMediaBinary(photoId, variant);
+  }
+
+  getSyncDashboardForOwner(actorId: string | undefined) {
+    this.requireOwner(actorId);
+    const ordersCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;
+    const shoesCount = (this.db.prepare('SELECT COUNT(*) AS c FROM shoes').get() as { c: number }).c;
+    const assignmentsCount = (this.db.prepare('SELECT COUNT(*) AS c FROM work_assignments').get() as { c: number }).c;
+    const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+    const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+    const inlineBase64PhotosRemaining =
+      workPhotos.filter((p) => p.imageDataUrl?.startsWith('data:image/')).length +
+      orderPhotos.filter((p) => p.imageDataUrl?.startsWith('data:image/')).length;
+
+    return this.syncMedia.getSyncDashboardSummary({
+      ordersCount,
+      shoesCount,
+      assignmentsCount,
+      inlineBase64PhotosRemaining,
+    });
+  }
+
+  // =========================================================================
+  // MODUL 1 & 2 DELEGATES: HRIS ATTENDANCE & KAS DAPUR
+  // =========================================================================
+
+  getHrisKasOverview(actorId: string | undefined, monthKey?: string) {
+    const actor = this.requireActor(actorId);
+    return this.hrisKas.getOverviewForActor(actor, monthKey);
+  }
+
+  hrisUpdateSettings(
+    actorId: string | undefined,
+    patch: Partial<AttendanceSettings> & { changeReason?: string; effectiveFromDate?: string },
+  ): { attendanceSettings: AttendanceSettings; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const attendanceSettings = this.hrisKas.updateAttendanceSettings(actor, patch);
+      return { attendanceSettings, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisUpsertWorkSchedule(
+    actorId: string | undefined,
+    input: Partial<WorkSchedule> & { name: string },
+  ): { schedule: WorkSchedule; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const schedule = this.hrisKas.upsertWorkSchedule(actor, input);
+      return { schedule, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisAssignWorkSchedule(
+    actorId: string | undefined,
+    memberId: string,
+    scheduleId: string,
+    effectiveFrom?: string,
+  ): { assignment: WorkScheduleAssignment; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const assignment = this.hrisKas.assignWorkSchedule(actor, memberId, scheduleId, effectiveFrom);
+      return { assignment, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisUpsertHoliday(
+    actorId: string | undefined,
+    input: { holidayDate: string; title: string; isNationalHoliday?: boolean; isWorkshopClosed?: boolean },
+  ): { holiday: HolidayCalendarItem; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const holiday = this.hrisKas.upsertHoliday(actor, input);
+      return { holiday, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisDeleteHoliday(actorId: string | undefined, holidayId: string): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      this.hrisKas.deleteHoliday(actor, holidayId);
+      return this.getFullSnapshot();
+    });
+  }
+
+  hrisCheckIn(
+    actorId: string | undefined,
+    input: {
+      latitude?: number | null;
+      longitude?: number | null;
+      accuracyMeters?: number | null;
+      isMockFlag?: boolean;
+      notes?: string | null;
+      photoDataUrl?: string | null;
+      deviceId?: string | null;
+      clientTimestampMs?: number | null;
+    },
+  ): { record: AttendanceRecord; penalty: AttendancePenalty | null; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const res = this.hrisKas.checkIn(actor, input);
+      return { ...res, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisCheckOut(
+    actorId: string | undefined,
+    input: {
+      latitude?: number | null;
+      longitude?: number | null;
+      accuracyMeters?: number | null;
+      isMockFlag?: boolean;
+      notes?: string | null;
+      deviceId?: string | null;
+    },
+  ): { record: AttendanceRecord; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const record = this.hrisKas.checkOut(actor, input);
+      return { record, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisVerifyAttendance(
+    actorId: string | undefined,
+    attendanceId: string,
+    input: { decision: 'APPROVE_GPS' | 'OVERRIDE_STATUS'; newStatus?: AttendanceStatus; notes?: string },
+  ): { record: AttendanceRecord; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const record = this.hrisKas.verifyAttendanceRecord(actor, attendanceId, input);
+      return { record, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisSubmitLeave(
+    actorId: string | undefined,
+    input: {
+      leaveType: LeaveRequestType;
+      startDate: string;
+      endDate: string;
+      reason: string;
+      attachmentUrl?: string | null;
+      attachmentName?: string | null;
+    },
+  ): { leave: AttendanceLeaveRequest; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const leave = this.hrisKas.submitLeaveRequest(actor, input);
+      return { leave, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisReviewLeave(
+    actorId: string | undefined,
+    leaveId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reviewNotes?: string,
+  ): { leave: AttendanceLeaveRequest; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const leave = this.hrisKas.reviewLeaveRequest(actor, leaveId, decision, reviewNotes);
+      return { leave, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisSubmitCorrection(
+    actorId: string | undefined,
+    input: {
+      attendanceId?: string | null;
+      targetDate: string;
+      correctionType: AttendanceCorrectionType;
+      requestedCheckInTime?: string | null;
+      requestedCheckOutTime?: string | null;
+      requestedStatus?: AttendanceStatus | null;
+      reason: string;
+      evidenceUrl?: string | null;
+    },
+  ): { correction: AttendanceCorrectionRequest; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const correction = this.hrisKas.submitCorrectionRequest(actor, input);
+      return { correction, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisReviewCorrection(
+    actorId: string | undefined,
+    correctionId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reviewNotes?: string,
+  ): { correction: AttendanceCorrectionRequest; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const correction = this.hrisKas.reviewCorrectionRequest(actor, correctionId, decision, reviewNotes);
+      return { correction, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisDisputePenalty(
+    actorId: string | undefined,
+    penaltyId: string,
+    disputeReason: string,
+  ): { penalty: AttendancePenalty; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const penalty = this.hrisKas.disputePenalty(actor, penaltyId, disputeReason);
+      return { penalty, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisReviewPenalty(
+    actorId: string | undefined,
+    penaltyId: string,
+    input: { decision: 'APPROVE' | 'WAIVE' | 'ADJUST'; adjustedAmountRp?: number; notes?: string },
+  ): { penalty: AttendancePenalty; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const penalty = this.hrisKas.reviewPenalty(actor, penaltyId, input);
+      return { penalty, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisCollectPenaltyToKasDapur(
+    actorId: string | undefined,
+    penaltyId: string,
+    input: { paymentMethod: PenaltyPaymentMethod; notes?: string; idempotencyKey?: string },
+  ): {
+    penalty: AttendancePenalty;
+    payment: AttendancePenaltyPayment;
+    kasTransaction: KasDapurTransaction;
+    snapshot: ServerStateSnapshot;
+  } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const res = this.hrisKas.collectPenaltyToKasDapur(actor, penaltyId, input);
+      return { ...res, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisScanEodAbsences(actorId: string | undefined, targetDateYmd?: string): { flaggedCount: number; snapshot: ServerStateSnapshot } {
+    this.requireManager(actorId);
+    return this.runTx(() => {
+      const res = this.hrisKas.scanEndOfDayAbsences(targetDateYmd);
+      return { ...res, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  hrisLockMonth(
+    actorId: string | undefined,
+    monthKey: string,
+    notes?: string,
+  ): { summary: AttendanceMonthlySummary; snapshot: ServerStateSnapshot } {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const summary = this.hrisKas.lockAttendanceMonth(actor, monthKey, notes);
+      return { summary, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurUpdateSettings(
+    actorId: string | undefined,
+    patch: Partial<KasDapurSettings>,
+  ): { settings: KasDapurSettings; snapshot: ServerStateSnapshot } {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const settings = this.hrisKas.updateKasDapurSettings(actor, patch);
+      return { settings, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurUpsertCategory(
+    actorId: string | undefined,
+    input: Partial<KasDapurCategory> & { name: string; direction: KasDapurDirection; code?: string },
+  ): { category: KasDapurCategory; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const category = this.hrisKas.upsertKasDapurCategory(actor, input);
+      return { category, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurRecordIncome(
+    actorId: string | undefined,
+    input: {
+      transactionType: 'OWNER_CASH_DEPOSIT' | 'OTHER_INCOME' | 'OPENING_BALANCE_ADJUSTMENT';
+      categoryId?: string;
+      amountRp: number;
+      transactionDate?: string;
+      description: string;
+      notes?: string;
+      attachmentDataUrl?: string | null;
+      attachmentFileName?: string | null;
+      idempotencyKey?: string;
+    },
+  ): { transaction: KasDapurTransaction; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const transaction = this.hrisKas.recordKasDapurIncome(actor, input);
+      return { transaction, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurRecordExpense(
+    actorId: string | undefined,
+    input: {
+      categoryId: string;
+      amountRp: number;
+      transactionDate?: string;
+      description: string;
+      notes?: string;
+      attachmentDataUrl?: string | null;
+      attachmentFileName?: string | null;
+      idempotencyKey?: string;
+    },
+  ): { transaction: KasDapurTransaction; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const transaction = this.hrisKas.recordKasDapurExpense(actor, input);
+      return { transaction, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurSubmitExpenseRequest(
+    actorId: string | undefined,
+    input: {
+      categoryId: string;
+      amountRp: number;
+      title: string;
+      description: string;
+      urgency?: 'NORMAL' | 'URGENT';
+      attachmentUrl?: string | null;
+      attachmentName?: string | null;
+    },
+  ): { request: KasDapurExpenseRequest; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const request = this.hrisKas.submitKasDapurExpenseRequest(actor, input);
+      return { request, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurReviewExpenseRequest(
+    actorId: string | undefined,
+    requestId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reviewNotes?: string,
+  ): { request: KasDapurExpenseRequest; transaction: KasDapurTransaction | null; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const res = this.hrisKas.reviewKasDapurExpenseRequest(actor, requestId, decision, reviewNotes);
+      return { ...res, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurReverseTransaction(
+    actorId: string | undefined,
+    transactionId: string,
+    reason: string,
+  ): { reversal: KasDapurTransaction; snapshot: ServerStateSnapshot } {
+    const actor = this.requireOwner(actorId);
+    return this.runTx(() => {
+      const reversal = this.hrisKas.reverseKasDapurTransaction(actor, transactionId, reason);
+      return { reversal, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  kasDapurReconcileMonth(
+    actorId: string | undefined,
+    input: { monthKey: string; physicalCashCountedRp: number; varianceNotes?: string; lockPeriod: boolean },
+  ): { reconciliation: KasDapurReconciliation; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(actorId);
+    return this.runTx(() => {
+      const reconciliation = this.hrisKas.reconcileKasDapurMonth(actor, input);
+      return { reconciliation, snapshot: this.getFullSnapshot() };
     });
   }
 }

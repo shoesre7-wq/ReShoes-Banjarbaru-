@@ -122,7 +122,27 @@ import {
   MarketingResearchSource,
   SopLibraryDocument,
   SopLibraryDocumentInput,
+  AttendanceSettings,
+  WorkSchedule,
+  AttendanceRecord,
+  AttendancePenalty,
+  AttendanceStatus,
+  LeaveRequestType,
+  AttendanceCorrectionType,
+  PenaltyPaymentMethod,
+  KasDapurSettings,
+  KasDapurCategory,
+  KasDapurDirection,
 } from '../types/models';
+import {
+  createDefaultAttendanceSettings,
+  createDefaultWorkSchedule,
+  createInitialRateLog,
+} from '../domain/hrisAttendanceEngine';
+import {
+  createDefaultKasDapurCategories,
+  createDefaultKasDapurSettings,
+} from '../domain/kasDapurEngine';
 import {
   compareSnapshotFreshness,
   computeIntegrityHash,
@@ -179,6 +199,22 @@ import {
   saveStateToIndexedDbVault,
   stageLocalSnapshotForDrive,
 } from '../services/indexedDbVault';
+import {
+  clearAllLocalMediaCache,
+  cancelPendingMediaUpload,
+  enqueueOfflineMutation,
+  flushOfflineMutationOutbox,
+  getOfflineSyncEngineStatus,
+  getSyncCursorMeta,
+  type OfflineSyncEngineStatus,
+  processAsyncMediaUploadQueue,
+  retryFailedMediaUploads,
+  stagePhotoForAsyncUpload,
+  subscribeOfflineSyncEngine,
+  updateSyncCursorMeta,
+} from '../services/offlineSyncEngine';
+import { setSmartMediaAuthConfig } from '../components/SmartMediaImage';
+import type { SyncChangeRecord, SyncDashboardSummary } from '../types/models';
 
 interface SsotBackupPayloadShape {
   backupFormat?: string;
@@ -538,6 +574,24 @@ function createInitialPersistedState(): PersistedState {
     notifications: [],
     queueOverrides: [],
     productionAuditLogs: [],
+    attendanceSettings: createDefaultAttendanceSettings(now),
+    attendanceRateHistory: [createInitialRateLog(createDefaultAttendanceSettings(now), now)],
+    workSchedules: [createDefaultWorkSchedule(now)],
+    workScheduleAssignments: [],
+    holidayCalendar: [],
+    attendanceRecords: [],
+    attendanceLocationLogs: [],
+    attendanceLeaves: [],
+    attendanceCorrections: [],
+    attendancePenalties: [],
+    attendancePenaltyPayments: [],
+    attendanceMonthlyLocks: [],
+    kasDapurSettings: createDefaultKasDapurSettings(now),
+    kasDapurCategories: createDefaultKasDapurCategories(now),
+    kasDapurTransactions: [],
+    kasDapurAttachments: [],
+    kasDapurExpenseRequests: [],
+    kasDapurReconciliations: [],
     ...createDefaultBiFields(),
   };
 }
@@ -958,6 +1012,7 @@ interface ReShoesContextValue {
 
   supervisorOverrideQueue: (params: { assignmentId: string; newQueueNumber: number; reason: string }) => Promise<ActionResult>;
   supervisorHoldRelease: (params: { shoeId: string; queueStatus: ShoeQueueStatus; reason: string }) => Promise<ActionResult>;
+  ownerUnlockQueueTask: (params: { assignmentId: string; reason?: string }) => Promise<ActionResult>;
 
   myNotifications: ProductionNotification[];
   unreadNotificationCount: number;
@@ -990,6 +1045,7 @@ interface ReShoesContextValue {
   resetPeriodPayroll: (periodMonth: string) => Promise<ActionResult>;
 
   saveServiceTemplate: (template: ServiceTemplate, syncActiveRates?: boolean) => Promise<ActionResult>;
+  deleteServiceTemplate: (templateId: string) => Promise<ActionResult>;
   syncActiveRates: (reason?: string) => Promise<{ ok: boolean; updatedCount?: number; error?: string }>;
   saveCatalogItem: (item: MasterServiceItem) => void;
   deleteCatalogItem: (catalogCode: string) => void;
@@ -1273,6 +1329,156 @@ interface ReShoesContextValue {
   loadDemoWorkshopData: (forceOverwrite?: boolean) => Promise<void>;
   loadFullMonthSimulationData: (forceOverwrite?: boolean, days?: number) => Promise<ActionResult>;
   clearAllOperationalData: () => Promise<void>;
+
+  offlineSyncStatus: OfflineSyncEngineStatus | null;
+  stageAndUploadWorkPhoto: (params: {
+    assignmentId: string;
+    shoeId?: string | null;
+    shoeCode?: string | null;
+    orderId: string;
+    transactionId: string;
+    photoType: PhotoType;
+    file: File;
+    caption?: string;
+  }) => Promise<ActionResult>;
+  stageAndUploadOrderPhotos: (params: {
+    orderId: string;
+    transactionId: string;
+    files: Array<{
+      file: File;
+      docType: OrderPhotoDocType;
+      caption?: string;
+      shoeId?: string | null;
+    }>;
+  }) => Promise<ActionResult>;
+  retryMediaUploads: () => Promise<number>;
+  cancelQueuedMediaUpload: (photoId: string) => Promise<boolean>;
+  clearLocalMediaCache: () => Promise<void>;
+  triggerDeltaSync: (
+    manual?: boolean,
+    syncTypeOverride?: 'INITIAL' | 'INCREMENTAL' | 'BACKGROUND' | 'MANUAL' | 'AUTO'
+  ) => Promise<{ ok: boolean; changesApplied: number; latestCursor: number }>;
+  fetchSyncDashboard: () => Promise<{ ok: boolean; summary?: SyncDashboardSummary; error?: string }>;
+
+  // MODUL 1: HRIS & Attendance + GPS Tracking
+  fetchHrisKasOverview: (monthKey?: string) => Promise<{ ok: boolean; error?: string }>;
+  hrisUpdateSettings: (
+    patch: Partial<AttendanceSettings> & { changeReason?: string; effectiveFromDate?: string },
+  ) => Promise<ActionResult>;
+  hrisUpsertWorkSchedule: (input: Partial<WorkSchedule> & { name: string }) => Promise<ActionResult>;
+  hrisAssignWorkSchedule: (memberId: string, scheduleId: string, effectiveFrom?: string) => Promise<ActionResult>;
+  hrisUpsertHoliday: (input: {
+    holidayDate: string;
+    title: string;
+    isNationalHoliday?: boolean;
+    isWorkshopClosed?: boolean;
+  }) => Promise<ActionResult>;
+  hrisDeleteHoliday: (holidayId: string) => Promise<ActionResult>;
+  hrisCheckIn: (input: {
+    latitude?: number | null;
+    longitude?: number | null;
+    accuracyMeters?: number | null;
+    isMockFlag?: boolean;
+    notes?: string | null;
+    photoDataUrl?: string | null;
+    deviceId?: string | null;
+    clientTimestampMs?: number | null;
+  }) => Promise<{ ok: boolean; record?: AttendanceRecord; penalty?: AttendancePenalty | null; error?: string }>;
+  hrisCheckOut: (input: {
+    latitude?: number | null;
+    longitude?: number | null;
+    accuracyMeters?: number | null;
+    isMockFlag?: boolean;
+    notes?: string | null;
+    deviceId?: string | null;
+  }) => Promise<{ ok: boolean; record?: AttendanceRecord; error?: string }>;
+  hrisVerifyAttendance: (
+    attendanceId: string,
+    input: { decision: 'APPROVE_GPS' | 'OVERRIDE_STATUS'; newStatus?: AttendanceStatus; notes?: string },
+  ) => Promise<ActionResult>;
+  hrisSubmitLeave: (input: {
+    leaveType: LeaveRequestType;
+    startDate: string;
+    endDate: string;
+    reason: string;
+    attachmentUrl?: string | null;
+    attachmentName?: string | null;
+  }) => Promise<ActionResult>;
+  hrisReviewLeave: (leaveId: string, decision: 'APPROVED' | 'REJECTED', reviewNotes?: string) => Promise<ActionResult>;
+  hrisSubmitCorrection: (input: {
+    attendanceId?: string | null;
+    targetDate: string;
+    correctionType: AttendanceCorrectionType;
+    requestedCheckInTime?: string | null;
+    requestedCheckOutTime?: string | null;
+    requestedStatus?: AttendanceStatus | null;
+    reason: string;
+    evidenceUrl?: string | null;
+  }) => Promise<ActionResult>;
+  hrisReviewCorrection: (
+    correctionId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reviewNotes?: string,
+  ) => Promise<ActionResult>;
+  hrisDisputePenalty: (penaltyId: string, disputeReason: string) => Promise<ActionResult>;
+  hrisReviewPenalty: (
+    penaltyId: string,
+    input: { decision: 'APPROVE' | 'WAIVE' | 'ADJUST'; adjustedAmountRp?: number; notes?: string },
+  ) => Promise<ActionResult>;
+  hrisCollectPenaltyToKasDapur: (
+    penaltyId: string,
+    input: { paymentMethod: PenaltyPaymentMethod; notes?: string; idempotencyKey?: string },
+  ) => Promise<ActionResult>;
+  hrisScanEodAbsences: (targetDateYmd?: string) => Promise<{ ok: boolean; flaggedCount?: number; error?: string }>;
+  hrisLockMonth: (monthKey: string, notes?: string) => Promise<ActionResult>;
+
+  // MODUL 2: Kas Dapur & Internal Cash Management
+  kasDapurUpdateSettings: (patch: Partial<KasDapurSettings>) => Promise<ActionResult>;
+  kasDapurUpsertCategory: (
+    input: Partial<KasDapurCategory> & { name: string; direction: KasDapurDirection; code?: string },
+  ) => Promise<ActionResult>;
+  kasDapurRecordIncome: (input: {
+    transactionType: 'OWNER_CASH_DEPOSIT' | 'OTHER_INCOME' | 'OPENING_BALANCE_ADJUSTMENT';
+    categoryId?: string;
+    amountRp: number;
+    transactionDate?: string;
+    description: string;
+    notes?: string;
+    attachmentDataUrl?: string | null;
+    attachmentFileName?: string | null;
+    idempotencyKey?: string;
+  }) => Promise<ActionResult>;
+  kasDapurRecordExpense: (input: {
+    categoryId: string;
+    amountRp: number;
+    transactionDate?: string;
+    description: string;
+    notes?: string;
+    attachmentDataUrl?: string | null;
+    attachmentFileName?: string | null;
+    idempotencyKey?: string;
+  }) => Promise<ActionResult>;
+  kasDapurSubmitExpenseRequest: (input: {
+    categoryId: string;
+    amountRp: number;
+    title: string;
+    description: string;
+    urgency?: 'NORMAL' | 'URGENT';
+    attachmentUrl?: string | null;
+    attachmentName?: string | null;
+  }) => Promise<ActionResult>;
+  kasDapurReviewExpenseRequest: (
+    requestId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reviewNotes?: string,
+  ) => Promise<ActionResult>;
+  kasDapurReverseTransaction: (transactionId: string, reason: string) => Promise<ActionResult>;
+  kasDapurReconcileMonth: (input: {
+    monthKey: string;
+    physicalCashCountedRp: number;
+    varianceNotes?: string;
+    lockPeriod: boolean;
+  }) => Promise<ActionResult>;
 }
 
 const ReShoesContext = createContext<ReShoesContextValue | null>(null);
@@ -1528,10 +1734,31 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const [offlineSyncStatus, setOfflineSyncStatus] = useState<OfflineSyncEngineStatus | null>(null);
+  const lastAppliedDeltaCursorRef = useRef<number>(0);
+
+  useEffect(() => {
+    void getSyncCursorMeta().then((meta) => {
+      if (meta.lastAppliedCursor > lastAppliedDeltaCursorRef.current) {
+        lastAppliedDeltaCursorRef.current = meta.lastAppliedCursor;
+      }
+    });
+    return subscribeOfflineSyncEngine((status) => {
+      setOfflineSyncStatus(status);
+    });
+  }, []);
+
   const buildApiUrl = useCallback((path: string) => {
     const base = normalizeServerBaseUrl(serverUrlRef.current);
     return base ? `${base}${path}` : path;
   }, []);
+
+  useEffect(() => {
+    setSmartMediaAuthConfig({
+      getAuthToken: () => authTokenRef.current,
+      buildApiUrl,
+    });
+  }, [buildApiUrl]);
 
   const buildWsUrl = useCallback(() => {
     const base = normalizeServerBaseUrl(serverUrlRef.current);
@@ -1783,6 +2010,24 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           marketingAgentSettings: snapshot.marketingAgentSettings ?? prev.marketingAgentSettings,
           marketingAgentLogs: snapshot.marketingAgentLogs ?? prev.marketingAgentLogs,
           marketingEconomicAnalyses: snapshot.marketingEconomicAnalyses ?? prev.marketingEconomicAnalyses,
+          attendanceSettings: snapshot.attendanceSettings ?? prev.attendanceSettings,
+          attendanceRateHistory: snapshot.attendanceRateHistory ?? prev.attendanceRateHistory,
+          workSchedules: snapshot.workSchedules ?? prev.workSchedules,
+          workScheduleAssignments: snapshot.workScheduleAssignments ?? prev.workScheduleAssignments,
+          holidayCalendar: snapshot.holidayCalendar ?? prev.holidayCalendar,
+          attendanceRecords: snapshot.attendanceRecords ?? prev.attendanceRecords,
+          attendanceLocationLogs: snapshot.attendanceLocationLogs ?? prev.attendanceLocationLogs,
+          attendanceLeaves: snapshot.attendanceLeaves ?? prev.attendanceLeaves,
+          attendanceCorrections: snapshot.attendanceCorrections ?? prev.attendanceCorrections,
+          attendancePenalties: snapshot.attendancePenalties ?? prev.attendancePenalties,
+          attendancePenaltyPayments: snapshot.attendancePenaltyPayments ?? prev.attendancePenaltyPayments,
+          attendanceMonthlyLocks: snapshot.attendanceMonthlyLocks ?? prev.attendanceMonthlyLocks,
+          kasDapurSettings: snapshot.kasDapurSettings ?? prev.kasDapurSettings,
+          kasDapurCategories: snapshot.kasDapurCategories ?? prev.kasDapurCategories,
+          kasDapurTransactions: snapshot.kasDapurTransactions ?? prev.kasDapurTransactions,
+          kasDapurAttachments: snapshot.kasDapurAttachments ?? prev.kasDapurAttachments,
+          kasDapurExpenseRequests: snapshot.kasDapurExpenseRequests ?? prev.kasDapurExpenseRequests,
+          kasDapurReconciliations: snapshot.kasDapurReconciliations ?? prev.kasDapurReconciliations,
         };
       });
       setLastSyncedAt(snapshot.serverTimestamp ?? Date.now());
@@ -2026,6 +2271,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           wsOpen = true;
           retryDelayMs = 1500;
           setConnectionStatus('online');
+          void flushOfflineMutationOutbox({
+            getAuthToken: () => authTokenRef.current,
+            buildApiUrl,
+            onSnapshotApplied: (snap) => applyServerSnapshot(snap as DeltaSnapshotPayload),
+          }).then(() =>
+            processAsyncMediaUploadQueue({
+              getAuthToken: () => authTokenRef.current,
+              buildApiUrl,
+              onAssetCompleted: ({ snapshot }) => {
+                if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
+              },
+            })
+          );
         };
         ws.onmessage = (evt) => {
           try {
@@ -2035,6 +2293,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               reason?: string;
               timestamp?: number;
               stateVersion?: number;
+              latestCursor?: number;
               snapshot?: DeltaSnapshotPayload;
             };
             if (msg.type === 'container:pre_expiry_save') {
@@ -2049,11 +2308,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               if (typeof msg.stateVersion === 'number' && msg.stateVersion > lastAppliedStateVersionRef.current) {
                 lastAppliedStateVersionRef.current = msg.stateVersion;
               }
+              if (typeof msg.latestCursor === 'number' && msg.latestCursor > lastAppliedDeltaCursorRef.current) {
+                lastAppliedDeltaCursorRef.current = msg.latestCursor;
+                void updateSyncCursorMeta({ lastAppliedCursor: msg.latestCursor, lastSyncAt: Date.now() });
+              }
               setLastSyncedAt(msg.timestamp ?? Date.now());
               return;
             }
             if (msg.type === 'state:sync' && msg.snapshot) {
               applyServerSnapshot(msg.snapshot);
+              if (typeof msg.latestCursor === 'number' && msg.latestCursor > lastAppliedDeltaCursorRef.current) {
+                lastAppliedDeltaCursorRef.current = msg.latestCursor;
+                void updateSyncCursorMeta({ lastAppliedCursor: msg.latestCursor, lastSyncAt: Date.now() });
+              }
               const isRecentLocal = Date.now() - lastLocalMutationAtRef.current < 800;
               if (!isRecentLocal && msg.event && msg.event !== 'ws:connected') {
                 const remoteLabels: Record<string, string> = {
@@ -2113,6 +2380,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }, 0);
 
     const handleOnline = () => {
+      void flushOfflineMutationOutbox({
+        getAuthToken: () => authTokenRef.current,
+        buildApiUrl,
+        onSnapshotApplied: (snap) => applyServerSnapshot(snap as DeltaSnapshotPayload),
+      }).then(() =>
+        processAsyncMediaUploadQueue({
+          getAuthToken: () => authTokenRef.current,
+          buildApiUrl,
+          onAssetCompleted: ({ snapshot }) => {
+            if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
+          },
+        })
+      );
       void refreshFromServer(false);
       if (!ws || ws.readyState === WebSocket.CLOSED) {
         connectWs();
@@ -2143,6 +2423,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
 
+    const backgroundMediaTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void flushOfflineMutationOutbox({
+        getAuthToken: () => authTokenRef.current,
+        buildApiUrl,
+        onSnapshotApplied: (snap) => applyServerSnapshot(snap as DeltaSnapshotPayload),
+      });
+      void processAsyncMediaUploadQueue({
+        getAuthToken: () => authTokenRef.current,
+        buildApiUrl,
+        onAssetCompleted: ({ snapshot }) => {
+          if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
+        },
+      });
+    }, 60_000);
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('focus', handleFocus);
@@ -2151,6 +2448,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => {
       unmounted = true;
       clearTimeout(initialTimer);
+      clearInterval(backgroundMediaTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -2158,7 +2456,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       document.removeEventListener('visibilitychange', handleVisibilityCheck);
       ws?.close();
     };
-  }, [applyServerSnapshot, authToken, buildWsUrl, clearSessionState, isStandaloneApp, refreshFromServer, serverUrl, showToast]);
+  }, [applyServerSnapshot, authToken, buildApiUrl, buildWsUrl, clearSessionState, isStandaloneApp, refreshFromServer, serverUrl, showToast]);
 
   // Persist ONLY UI preferences (appearanceMode) in localStorage; operational state comes exclusively from Backend + Cloud Firestore SSOT
   useEffect(() => {
@@ -3120,10 +3418,109 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const now = Date.now();
+        const offlineOrderId = generateId('ord_off');
+        const offlineOrderNo = `OFF-${now.toString(36).toUpperCase().slice(-6)}`;
+        const deadlineDays = Math.max(1, Math.round(params.deadlineDays || 2));
+        const deadlineMillis = now + deadlineDays * 86_400_000;
+        const subtotal = params.shoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0);
+        const totalBill = Math.max(
+          0,
+          subtotal + (params.billing.expressFeeRp ?? 0) + (params.billing.deliveryFeeRp ?? 0) - (params.billing.discountRp ?? 0)
+        );
+        const paid = Math.max(0, Math.min(totalBill, params.billing.amountPaidRp ?? 0));
+        const offlineOrder: Order = {
+          id: offlineOrderId,
+          orderNumber: offlineOrderNo,
+          entityType: params.billing.entityType ?? 'CUSTOMER',
+          customerId: params.billing.customerId ?? null,
+          partnerId: params.billing.partnerId ?? null,
+          partnerName: null,
+          partnerOrderNumber: params.billing.partnerOrderNumber ?? null,
+          customerName: params.customerName.trim(),
+          customerPhone: params.customerPhone?.trim() || null,
+          notes: params.notes?.trim() || null,
+          status: 'IN_PROGRESS',
+          totalShoes: params.shoes.length,
+          archived: false,
+          deadlineMillis,
+          createdAt: now,
+          updatedAt: now,
+          posSubtotalRp: subtotal,
+          expressFeeRp: params.billing.expressFeeRp ?? 0,
+          deliveryFeeRp: params.billing.deliveryFeeRp ?? 0,
+          discountRp: params.billing.discountRp ?? 0,
+          totalBillRp: totalBill,
+          downPaymentRp: paid,
+          amountPaidRp: paid,
+          paymentStatus: paid >= totalBill && totalBill > 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID',
+          paymentMethod: params.billing.paymentMethod ?? null,
+          orderSource: params.billing.orderSource ?? 'POS_COUNTER',
+          version: 1,
+          updatedBy: activeMember?.id ?? 'offline',
+          syncStatus: 'PENDING',
+        };
+        const offlineShoes: Shoe[] = params.shoes.map((s, idx) => {
+          const tpl = state.templates.find((t) => t.code === s.serviceCode);
+          const shoeCode = `${offlineOrderNo}-P${idx + 1}`;
+          return {
+            id: generateId('shoe_off'),
+            orderId: offlineOrderId,
+            orderNumber: offlineOrderNo,
+            shoeCode,
+            queueCode: `OFF#${idx + 1}`,
+            globalQueueSeq: now + idx,
+            customerName: offlineOrder.customerName,
+            brand: s.brand,
+            model: s.model ?? null,
+            color: s.color ?? null,
+            material: s.material ?? null,
+            serviceCode: s.serviceCode,
+            serviceName: s.catalogDisplayName || s.serviceCode,
+            serviceCatalogCode: s.serviceCatalogCode,
+            financialCategory: s.financialCategory,
+            serviceLines: s.services ?? [],
+            templateId: tpl?.id ?? `tpl_${s.serviceCode}`,
+            templateVersion: tpl?.version ?? 1,
+            qrPayload: `RESHOES:${shoeCode}`,
+            posPriceRp: s.posPriceRp,
+            directMaterialCostRp: s.directMaterialCostRp,
+            recognizedRevenueAtMillis: null,
+            initialConditionNotes: s.initialConditionNotes ?? null,
+            currentStageIndex: 1,
+            totalStages: tpl?.stageConfigs.length ?? 1,
+            status: 'WAITING',
+            queueStatus: 'ACTIVE',
+            deadlineMillis: s.deadlineMillis ?? deadlineMillis,
+            archived: false,
+            version: 1,
+            updatedBy: activeMember?.id ?? 'offline',
+            syncStatus: 'PENDING',
+            createdAt: now,
+            updatedAt: now,
+          };
+        });
+        await enqueueOfflineMutation({
+          mutationType: 'CREATE_ORDER',
+          endpoint: '/api/orders',
+          method: 'POST',
+          payload: { ...params, idempotencyKey: key },
+          idempotencyKey: key,
+          recordId: offlineOrderId,
+        });
+        setState((prev) => ({
+          ...prev,
+          orders: [offlineOrder, ...prev.orders],
+          shoes: [...offlineShoes, ...prev.shoes],
+        }));
+        showToast(
+          `Order ${offlineOrderNo} disimpan di antrean offline & otomatis disinkronkan saat koneksi kembali.`,
+          'warning'
+        );
         return {
-          ok: false,
-          isNetworkTimeout: true,
-          error: 'Koneksi internet terputus. Data form tetap aman — coba simpan ulang saat online.',
+          ok: true,
+          order: offlineOrder,
+          shoes: offlineShoes,
         };
       }
       const token = authTokenRef.current;
@@ -3221,7 +3618,17 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         inFlightOrderKeysRef.current.delete(key);
       }
     },
-    [applyServerSnapshot, buildApiUrl, clearSessionState, fetchPublicAccounts, isStandaloneApp, showToast, updateCloudRestoreState]
+    [
+      activeMember?.id,
+      applyServerSnapshot,
+      buildApiUrl,
+      clearSessionState,
+      fetchPublicAccounts,
+      isStandaloneApp,
+      showToast,
+      state.templates,
+      updateCloudRestoreState,
+    ]
   );
 
   const recordOrderPosPayment = useCallback<ReShoesContextValue['recordOrderPosPayment']>(
@@ -3459,6 +3866,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const updateOrderStatus = useCallback(
     async (orderId: string, status: OrderStatus) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await enqueueOfflineMutation({
+          mutationType: 'UPDATE_ORDER_STATUS',
+          endpoint: '/api/orders/' + encodeURIComponent(orderId) + '/status',
+          method: 'PATCH',
+          payload: { status },
+          recordId: orderId,
+        });
+        setState((prev) => ({
+          ...prev,
+          orders: prev.orders.map((o) =>
+            o.id === orderId ? { ...o, status, syncStatus: 'PENDING', updatedAt: Date.now() } : o
+          ),
+        }));
+        showToast('Perubahan status order disimpan offline & menunggu sinkronisasi.', 'warning');
+        return;
+      }
       const res = await apiRequest('/api/orders/' + encodeURIComponent(orderId) + '/status', {
         method: 'PATCH',
         body: { status },
@@ -3664,6 +4088,27 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return { ok: true };
     },
     [apiRequest, showToast]
+  );
+
+  const ownerUnlockQueueTask = useCallback<ReShoesContextValue['ownerUnlockQueueTask']>(
+    async (params): Promise<ActionResult> => {
+      if (!activeMember || activeMember.role !== 'OWNER') {
+        const msg = 'Hanya Owner yang memiliki hak membuka kembali kunci pengerjaan antrean.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      const res = await apiRequest('/api/queue/owner/unlock', {
+        method: 'POST',
+        body: params,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal membuka kembali kunci pengerjaan antrean.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Kunci pengerjaan antrean dibuka oleh Owner & siap diklaim.', 'success');
+      return { ok: true };
+    },
+    [activeMember, apiRequest, showToast]
   );
 
   const myNotifications = useMemo(() => {
@@ -3891,6 +4336,22 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : `Template layanan ${template.name} disimpan.`,
         'success'
       );
+      return { ok: true };
+    },
+    [apiRequest, showToast]
+  );
+
+  const deleteServiceTemplate = useCallback<ReShoesContextValue['deleteServiceTemplate']>(
+    async (templateId) => {
+      const res = await apiRequest('/api/templates/delete', {
+        method: 'POST',
+        body: { templateId },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menghapus template layanan.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Template alur kerja dihapus.', 'info');
       return { ok: true };
     },
     [apiRequest, showToast]
@@ -7211,6 +7672,795 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showToast('Semua data operasional telah dibersihkan (backup pengaman tersimpan otomatis).', 'info');
   }, [apiRequest, isOwner, showToast, syncNowToFirestore, updateCloudRestoreState]);
 
+  const applyDeltaChangesToState = useCallback((changes: SyncChangeRecord[]) => {
+    if (!changes || changes.length === 0) return;
+    setState((prev) => {
+      let nextOrders = prev.orders;
+      let nextShoes = prev.shoes;
+      let nextAssignments = prev.assignments;
+      let nextWorkPhotos = prev.workPhotos;
+      let nextOrderPhotos = prev.orderPhotos;
+
+      for (const ch of changes) {
+        const rec = ch.payload as Record<string, unknown> | null;
+        if (ch.entityType === 'ORDER') {
+          if (ch.operation === 'DELETE') {
+            nextOrders = nextOrders.filter((o) => o.id !== ch.recordId);
+          } else if (rec && typeof rec.id === 'string') {
+            nextOrders = mergeById(nextOrders, [rec as unknown as Order], { prepend: true });
+          }
+        } else if (ch.entityType === 'SHOE') {
+          if (ch.operation === 'DELETE') {
+            nextShoes = nextShoes.filter((s) => s.id !== ch.recordId);
+          } else if (rec && typeof rec.id === 'string') {
+            nextShoes = mergeById(nextShoes, [rec as unknown as Shoe]);
+          }
+        } else if (ch.entityType === 'ASSIGNMENT') {
+          if (ch.operation === 'DELETE') {
+            nextAssignments = nextAssignments.filter((a) => a.id !== ch.recordId);
+          } else if (rec && typeof rec.id === 'string') {
+            nextAssignments = mergeById(nextAssignments, [rec as unknown as WorkAssignment]);
+          }
+        } else if (ch.entityType === 'WORK_PHOTO') {
+          if (ch.operation === 'DELETE') {
+            nextWorkPhotos = nextWorkPhotos.filter((w) => w.id !== ch.recordId && w.photoId !== ch.recordId);
+          } else if (rec && 'assignmentId' in rec && 'photoType' in rec) {
+            nextWorkPhotos = mergeById(nextWorkPhotos, [rec as unknown as WorkPhoto], { prepend: true });
+          }
+        } else if (ch.entityType === 'ORDER_PHOTO') {
+          if (ch.operation === 'DELETE') {
+            nextOrderPhotos = nextOrderPhotos.filter((o) => o.id !== ch.recordId && o.photoId !== ch.recordId);
+          } else if (rec && 'orderId' in rec && 'docType' in rec) {
+            nextOrderPhotos = mergeById(nextOrderPhotos, [rec as unknown as OrderPhoto], { prepend: true });
+          }
+        } else if (ch.entityType === 'MEDIA_ASSET' && rec) {
+          const uploadStatus = rec.uploadStatus as WorkPhoto['uploadStatus'];
+          const originalFileId = (rec.originalFileId as string | null) ?? null;
+          const thumbnailUrl = (rec.thumbnailUrl as string | null) ?? null;
+          const mediumUrl = (rec.mediumUrl as string | null) ?? null;
+          const originalUrl = (rec.originalUrl as string | null) ?? null;
+          if (ch.operation === 'DELETE') {
+            nextWorkPhotos = nextWorkPhotos.filter((w) => w.photoId !== ch.recordId && w.id !== ch.recordId);
+            nextOrderPhotos = nextOrderPhotos.filter((o) => o.photoId !== ch.recordId && o.id !== ch.recordId);
+          } else {
+            nextWorkPhotos = nextWorkPhotos.map((w) =>
+              w.photoId === ch.recordId || w.id === ch.recordId
+                ? {
+                    ...w,
+                    uploadStatus: uploadStatus ?? w.uploadStatus,
+                    driveFileId: originalFileId ?? w.driveFileId,
+                    thumbnailUrl: thumbnailUrl ?? w.thumbnailUrl,
+                    mediumUrl: mediumUrl ?? w.mediumUrl,
+                    originalUrl: originalUrl ?? w.originalUrl,
+                  }
+                : w
+            );
+            nextOrderPhotos = nextOrderPhotos.map((o) =>
+              o.photoId === ch.recordId || o.id === ch.recordId
+                ? {
+                    ...o,
+                    uploadStatus: uploadStatus ?? o.uploadStatus,
+                    driveFileId: originalFileId ?? o.driveFileId,
+                    thumbnailUrl: thumbnailUrl ?? o.thumbnailUrl,
+                    mediumUrl: mediumUrl ?? o.mediumUrl,
+                    originalUrl: originalUrl ?? o.originalUrl,
+                  }
+                : o
+            );
+          }
+        }
+      }
+
+      return {
+        ...prev,
+        orders: nextOrders,
+        shoes: nextShoes,
+        assignments: nextAssignments,
+        workPhotos: nextWorkPhotos,
+        orderPhotos: nextOrderPhotos,
+      };
+    });
+  }, []);
+
+  const triggerDeltaSync = useCallback<ReShoesContextValue['triggerDeltaSync']>(
+    async (manual = false, syncTypeOverride) => {
+      const token = authTokenRef.current;
+      if (!token || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        if (manual) showToast('Perangkat offline. Delta sync menunggu koneksi aktif.', 'warning');
+        return { ok: false, changesApplied: 0, latestCursor: lastAppliedDeltaCursorRef.current };
+      }
+
+      const startedAt = Date.now();
+      try {
+        await flushOfflineMutationOutbox({
+          getAuthToken: () => authTokenRef.current,
+          buildApiUrl,
+          onSnapshotApplied: (snap) => applyServerSnapshot(snap as DeltaSnapshotPayload),
+        });
+
+        const meta = await getSyncCursorMeta();
+        let cursor = Math.max(meta.lastAppliedCursor, lastAppliedDeltaCursorRef.current);
+        let changesApplied = 0;
+        let bytesTransferred = 0;
+        let hasMore = true;
+        let guard = 0;
+
+        while (hasMore && guard < 25) {
+          guard += 1;
+          const res = await fetch(
+            buildApiUrl(
+              `/api/sync/changes?cursor=${cursor}&limit=200&deviceId=${encodeURIComponent(meta.deviceId)}`
+            ),
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            }
+          );
+          if (!res.ok) {
+            throw new Error(`Delta sync HTTP ${res.status}`);
+          }
+          const rawText = await res.text();
+          bytesTransferred += rawText.length;
+          const data = JSON.parse(rawText) as {
+            changes?: SyncChangeRecord[];
+            nextCursor?: number;
+            latestCursor?: number;
+            hasMore?: boolean;
+          };
+          const batch = data.changes ?? [];
+          if (batch.length > 0) {
+            applyDeltaChangesToState(batch);
+            changesApplied += batch.length;
+          }
+          cursor = Math.max(cursor, Number(data.nextCursor ?? data.latestCursor ?? cursor));
+          hasMore = Boolean(data.hasMore) && batch.length > 0;
+        }
+
+        lastAppliedDeltaCursorRef.current = cursor;
+        const durationMs = Math.max(1, Date.now() - startedAt);
+        await updateSyncCursorMeta({
+          lastAppliedCursor: cursor,
+          lastSyncAt: Date.now(),
+          lastDurationMs: durationMs,
+          lastBytesTransferred: bytesTransferred,
+        });
+
+        const statusNow = await getOfflineSyncEngineStatus();
+        await fetch(buildApiUrl('/api/sync/acknowledge'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            deviceId: meta.deviceId,
+            cursor,
+            durationMs,
+            bytesTransferred,
+            connectionStatus: 'ONLINE',
+            pendingLocalChanges: statusNow.pendingMutationsCount,
+            pendingMediaUploads:
+              statusNow.mediaQueueCounts.waitingUpload +
+              statusNow.mediaQueueCounts.uploading +
+              statusNow.mediaQueueCounts.retrying,
+            failedMediaUploads: statusNow.mediaQueueCounts.failed,
+            syncType: syncTypeOverride ?? (manual ? 'MANUAL' : 'INCREMENTAL'),
+            changesCount: changesApplied,
+          }),
+        }).catch(() => undefined);
+
+        void processAsyncMediaUploadQueue({
+          getAuthToken: () => authTokenRef.current,
+          buildApiUrl,
+          onAssetCompleted: ({ snapshot }) => {
+            if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
+          },
+        });
+
+        setLastSyncedAt(Date.now());
+        if (manual) {
+          showToast(
+            changesApplied > 0
+              ? `Delta Sync selesai: ${changesApplied} perubahan diterapkan (cursor #${cursor}, ${durationMs} ms).`
+              : `Data sudah sinkron pada cursor #${cursor} (${durationMs} ms).`,
+            'success'
+          );
+        }
+        return { ok: true, changesApplied, latestCursor: cursor };
+      } catch (err) {
+        if (manual) {
+          showToast(err instanceof Error ? err.message : 'Delta sync gagal.', 'error');
+        }
+        return { ok: false, changesApplied: 0, latestCursor: lastAppliedDeltaCursorRef.current };
+      }
+    },
+    [applyDeltaChangesToState, applyServerSnapshot, buildApiUrl, showToast]
+  );
+
+  const stageAndUploadWorkPhoto = useCallback<ReShoesContextValue['stageAndUploadWorkPhoto']>(
+    async (params) => {
+      try {
+        const staged = await stagePhotoForAsyncUpload({
+          file: params.file,
+          entityKind: 'WORK_PHOTO',
+          transactionId: params.transactionId,
+          orderId: params.orderId,
+          shoeId: params.shoeId ?? null,
+          assignmentId: params.assignmentId,
+          stageType: params.photoType,
+          caption: params.caption ?? null,
+          createdBy: activeMember?.id ?? 'system',
+        });
+
+        const now = Date.now();
+        const optimisticPhoto: WorkPhoto = {
+          id: staged.item.photoId,
+          photoId: staged.item.photoId,
+          assignmentId: params.assignmentId,
+          shoeId: params.shoeId ?? null,
+          shoeCode: params.shoeCode ?? null,
+          photoType: params.photoType,
+          imageDataUrl: staged.localMediumUrl,
+          thumbnailUrl: staged.localThumbnailUrl,
+          mediumUrl: staged.localMediumUrl,
+          originalUrl: staged.localMediumUrl,
+          uploadStatus: staged.deduplicatedLocally ? staged.item.status : 'WAITING_UPLOAD',
+          checksumSha256: staged.item.checksumSha256,
+          caption: params.caption ?? null,
+          uploadedById: activeMember?.id ?? 'system',
+          uploadedByName: activeMember?.displayName ?? 'Teknisi',
+          fileSizeBytes: staged.item.fileSize,
+          version: 1,
+          updatedAt: now,
+          createdAt: now,
+        };
+
+        setState((prev) => ({
+          ...prev,
+          workPhotos: mergeById(prev.workPhotos, [optimisticPhoto], { prepend: true }),
+        }));
+
+        // Background non-blocking upload
+        void processAsyncMediaUploadQueue({
+          getAuthToken: () => authTokenRef.current,
+          buildApiUrl,
+          onAssetCompleted: ({ snapshot }) => {
+            if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
+          },
+        });
+
+        showToast(
+          staged.deduplicatedLocally
+            ? 'Foto identik terdeteksi — menggunakan referensi cache yang sudah ada.'
+            : 'Foto disimpan & dijadwalkan upload otomatis di latar belakang.',
+          'success'
+        );
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal memproses foto bukti kerja.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [activeMember, applyServerSnapshot, buildApiUrl, showToast]
+  );
+
+  const stageAndUploadOrderPhotos = useCallback<ReShoesContextValue['stageAndUploadOrderPhotos']>(
+    async (params) => {
+      if (!params.files || params.files.length === 0) return { ok: true };
+      try {
+        const optimisticList: OrderPhoto[] = [];
+        for (let idx = 0; idx < params.files.length; idx += 1) {
+          const entry = params.files[idx];
+          const staged = await stagePhotoForAsyncUpload({
+            file: entry.file,
+            entityKind: 'ORDER_PHOTO',
+            transactionId: params.transactionId,
+            orderId: params.orderId,
+            shoeId: entry.shoeId ?? null,
+            assignmentId: null,
+            stageType: entry.docType,
+            caption: entry.caption ?? null,
+            createdBy: activeMember?.id ?? 'system',
+          });
+          const now = Date.now();
+          optimisticList.push({
+            id: staged.item.photoId,
+            photoId: staged.item.photoId,
+            orderId: params.orderId,
+            shoeId: entry.shoeId ?? null,
+            docType: entry.docType,
+            imageDataUrl: staged.localMediumUrl,
+            thumbnailUrl: staged.localThumbnailUrl,
+            mediumUrl: staged.localMediumUrl,
+            originalUrl: staged.localMediumUrl,
+            uploadStatus: staged.deduplicatedLocally ? staged.item.status : 'WAITING_UPLOAD',
+            checksumSha256: staged.item.checksumSha256,
+            isPrimary: idx === 0,
+            caption: entry.caption ?? 'Dokumentasi Order',
+            uploadedById: activeMember?.id ?? 'system',
+            uploadedByName: activeMember?.displayName ?? 'Admin',
+            fileSizeBytes: staged.item.fileSize,
+            version: 1,
+            updatedAt: now,
+            createdAt: now,
+          });
+        }
+
+        setState((prev) => ({
+          ...prev,
+          orderPhotos: mergeById(prev.orderPhotos, optimisticList, { prepend: true }),
+        }));
+
+        void processAsyncMediaUploadQueue({
+          getAuthToken: () => authTokenRef.current,
+          buildApiUrl,
+          onAssetCompleted: ({ snapshot }) => {
+            if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
+          },
+        });
+
+        showToast(`${optimisticList.length} foto diantrekan upload background (3-tier).`, 'success');
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal menjadwalkan upload foto order.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [activeMember, applyServerSnapshot, buildApiUrl, showToast]
+  );
+
+  const retryMediaUploads = useCallback(async () => {
+    const count = await retryFailedMediaUploads();
+    void processAsyncMediaUploadQueue({
+      getAuthToken: () => authTokenRef.current,
+      buildApiUrl,
+      onAssetCompleted: ({ snapshot }) => {
+        if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
+      },
+    });
+    showToast(
+      count > 0 ? `${count} antrean upload foto dijadwalkan ulang.` : 'Tidak ada antrean upload foto gagal.',
+      count > 0 ? 'info' : 'success'
+    );
+    return count;
+  }, [applyServerSnapshot, buildApiUrl, showToast]);
+
+  const cancelQueuedMediaUpload = useCallback(
+    async (photoId: string) => {
+      const ok = await cancelPendingMediaUpload(photoId);
+      if (ok) showToast('Antrean upload foto dibatalkan.', 'info');
+      return ok;
+    },
+    [showToast]
+  );
+
+  const clearLocalMediaCache = useCallback(async () => {
+    await clearAllLocalMediaCache();
+    showToast('Cache media lokal (IndexedDB LRU) dibersihkan.', 'success');
+  }, [showToast]);
+
+  const fetchSyncDashboard = useCallback<ReShoesContextValue['fetchSyncDashboard']>(async () => {
+    const res = await apiRequest<{ summary: SyncDashboardSummary }>('/api/sync/dashboard', {
+      method: 'GET',
+    });
+    if (!res.ok || !res.data?.summary) {
+      return { ok: false, error: res.error || 'Gagal memuat dashboard monitoring sync.' };
+    }
+    return { ok: true, summary: res.data.summary };
+  }, [apiRequest]);
+
+  // =========================================================================
+  // MODUL 1 & 2: HRIS ATTENDANCE, GPS TRACKING & KAS DAPUR ACTIONS
+  // =========================================================================
+
+  const fetchHrisKasOverview = useCallback<ReShoesContextValue['fetchHrisKasOverview']>(
+    async (monthKey) => {
+      const qs = monthKey ? `?monthKey=${encodeURIComponent(monthKey)}` : '';
+      const res = await apiRequest<{ slice: Partial<PersistedState> }>(`/api/hris/overview${qs}`, {
+        method: 'GET',
+      });
+      if (!res.ok || !res.data?.slice) {
+        return { ok: false, error: res.error || 'Gagal memuat ringkasan HRIS & Kas Dapur.' };
+      }
+      setState((prev) => ({
+        ...prev,
+        ...res.data!.slice,
+      }));
+      return { ok: true };
+    },
+    [apiRequest],
+  );
+
+  const hrisUpdateSettings = useCallback<ReShoesContextValue['hrisUpdateSettings']>(
+    async (patch) => {
+      const res = await apiRequest<{ attendanceSettings: AttendanceSettings }>('/api/hris/settings', {
+        method: 'PUT',
+        body: patch,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan pengaturan HRIS.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pengaturan absensi & tarif denda diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisUpsertWorkSchedule = useCallback<ReShoesContextValue['hrisUpsertWorkSchedule']>(
+    async (input) => {
+      const res = await apiRequest('/api/hris/schedules', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan jadwal kerja.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Jadwal kerja disimpan.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisAssignWorkSchedule = useCallback<ReShoesContextValue['hrisAssignWorkSchedule']>(
+    async (memberId, scheduleId, effectiveFrom) => {
+      const res = await apiRequest('/api/hris/schedules/assign', {
+        method: 'POST',
+        body: { memberId, scheduleId, effectiveFrom },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menetapkan shift karyawan.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Shift karyawan diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisUpsertHoliday = useCallback<ReShoesContextValue['hrisUpsertHoliday']>(
+    async (input) => {
+      const res = await apiRequest('/api/hris/holidays', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan hari libur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Kalender libur diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisDeleteHoliday = useCallback<ReShoesContextValue['hrisDeleteHoliday']>(
+    async (holidayId) => {
+      const res = await apiRequest(`/api/hris/holidays/${encodeURIComponent(holidayId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menghapus hari libur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Hari libur dihapus.', 'info');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisCheckIn = useCallback<ReShoesContextValue['hrisCheckIn']>(
+    async (input) => {
+      const res = await apiRequest<{ record: AttendanceRecord; penalty: AttendancePenalty | null }>(
+        '/api/hris/check-in',
+        { method: 'POST', body: input },
+      );
+      if (!res.ok || !res.data?.record) {
+        showToast(res.error || 'Gagal mencatat absensi masuk.', 'error');
+        return { ok: false, error: res.error };
+      }
+      const rec = res.data.record;
+      const tone = rec.attendanceStatus === 'PRESENT' && rec.checkInGpsStatus === 'VALID' ? 'success' : 'warning';
+      showToast(
+        rec.lateMinutes > 0
+          ? `Absen masuk tercatat (terlambat ${rec.lateMinutes} menit).`
+          : 'Absen masuk berhasil tercatat.',
+        tone,
+      );
+      return { ok: true, record: rec, penalty: res.data.penalty };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisCheckOut = useCallback<ReShoesContextValue['hrisCheckOut']>(
+    async (input) => {
+      const res = await apiRequest<{ record: AttendanceRecord }>('/api/hris/check-out', {
+        method: 'POST',
+        body: input,
+      });
+      if (!res.ok || !res.data?.record) {
+        showToast(res.error || 'Gagal mencatat absen pulang.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Absen pulang berhasil dicatat.', 'success');
+      return { ok: true, record: res.data.record };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisVerifyAttendance = useCallback<ReShoesContextValue['hrisVerifyAttendance']>(
+    async (attendanceId, input) => {
+      const res = await apiRequest(`/api/hris/attendance/${encodeURIComponent(attendanceId)}/verify`, {
+        method: 'POST',
+        body: input,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memverifikasi absensi.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Verifikasi kehadiran disimpan.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisSubmitLeave = useCallback<ReShoesContextValue['hrisSubmitLeave']>(
+    async (input) => {
+      const res = await apiRequest('/api/hris/leaves', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengirim pengajuan izin/cuti.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pengajuan izin/cuti berhasil dikirim.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisReviewLeave = useCallback<ReShoesContextValue['hrisReviewLeave']>(
+    async (leaveId, decision, reviewNotes) => {
+      const res = await apiRequest(`/api/hris/leaves/${encodeURIComponent(leaveId)}/review`, {
+        method: 'POST',
+        body: { decision, reviewNotes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memproses izin/cuti.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        decision === 'APPROVED' ? 'Izin/cuti disetujui dan kalender kehadiran tersinkron.' : 'Pengajuan izin/cuti ditolak.',
+        decision === 'APPROVED' ? 'success' : 'info',
+      );
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisSubmitCorrection = useCallback<ReShoesContextValue['hrisSubmitCorrection']>(
+    async (input) => {
+      const res = await apiRequest('/api/hris/corrections', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengirim koreksi absensi.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pengajuan koreksi absensi dikirim ke Owner/Admin.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisReviewCorrection = useCallback<ReShoesContextValue['hrisReviewCorrection']>(
+    async (correctionId, decision, reviewNotes) => {
+      const res = await apiRequest(`/api/hris/corrections/${encodeURIComponent(correctionId)}/review`, {
+        method: 'POST',
+        body: { decision, reviewNotes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memproses koreksi absensi.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        decision === 'APPROVED' ? 'Koreksi absensi disetujui.' : 'Koreksi absensi ditolak.',
+        decision === 'APPROVED' ? 'success' : 'info',
+      );
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisDisputePenalty = useCallback<ReShoesContextValue['hrisDisputePenalty']>(
+    async (penaltyId, disputeReason) => {
+      const res = await apiRequest(`/api/hris/penalties/${encodeURIComponent(penaltyId)}/dispute`, {
+        method: 'POST',
+        body: { disputeReason },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengajukan keberatan denda.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Keberatan denda dikirim untuk ditinjau Owner.', 'info');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisReviewPenalty = useCallback<ReShoesContextValue['hrisReviewPenalty']>(
+    async (penaltyId, input) => {
+      const res = await apiRequest(`/api/hris/penalties/${encodeURIComponent(penaltyId)}/review`, {
+        method: 'POST',
+        body: input,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memproses review denda.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Status denda diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisCollectPenaltyToKasDapur = useCallback<ReShoesContextValue['hrisCollectPenaltyToKasDapur']>(
+    async (penaltyId, input) => {
+      const res = await apiRequest(`/api/hris/penalties/${encodeURIComponent(penaltyId)}/collect`, {
+        method: 'POST',
+        body: input,
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyetor denda ke Kas Dapur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pembayaran denda dicatat & otomatis masuk ke Kas Dapur.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisScanEodAbsences = useCallback<ReShoesContextValue['hrisScanEodAbsences']>(
+    async (targetDateYmd) => {
+      const res = await apiRequest<{ flaggedCount: number }>('/api/hris/scan-eod', {
+        method: 'POST',
+        body: { targetDateYmd },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memindai potensi alpa.', 'error');
+        return { ok: false, error: res.error };
+      }
+      const count = res.data?.flaggedCount ?? 0;
+      showToast(
+        count > 0 ? `${count} anggota belum check-in ditandai Potensi Alpa.` : 'Semua karyawan terjadwal sudah tercatat hari ini.',
+        count > 0 ? 'warning' : 'success',
+      );
+      return { ok: true, flaggedCount: count };
+    },
+    [apiRequest, showToast],
+  );
+
+  const hrisLockMonth = useCallback<ReShoesContextValue['hrisLockMonth']>(
+    async (monthKey, notes) => {
+      const res = await apiRequest('/api/hris/lock-month', {
+        method: 'POST',
+        body: { monthKey, notes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengunci bulan absensi.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(`Rekap absensi bulan ${monthKey} berhasil dikunci.`, 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurUpdateSettings = useCallback<ReShoesContextValue['kasDapurUpdateSettings']>(
+    async (patch) => {
+      const res = await apiRequest('/api/kas-dapur/settings', { method: 'PUT', body: patch });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan pengaturan Kas Dapur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Kebijakan Kas Dapur diperbarui.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurUpsertCategory = useCallback<ReShoesContextValue['kasDapurUpsertCategory']>(
+    async (input) => {
+      const res = await apiRequest('/api/kas-dapur/categories', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan kategori Kas Dapur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Kategori Kas Dapur disimpan.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurRecordIncome = useCallback<ReShoesContextValue['kasDapurRecordIncome']>(
+    async (input) => {
+      const res = await apiRequest('/api/kas-dapur/income', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mencatat pemasukan Kas Dapur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pemasukan Kas Dapur tercatat.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurRecordExpense = useCallback<ReShoesContextValue['kasDapurRecordExpense']>(
+    async (input) => {
+      const res = await apiRequest('/api/kas-dapur/expense', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mencatat pengeluaran Kas Dapur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pengeluaran Kas Dapur berhasil dicatat.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurSubmitExpenseRequest = useCallback<ReShoesContextValue['kasDapurSubmitExpenseRequest']>(
+    async (input) => {
+      const res = await apiRequest('/api/kas-dapur/requests', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengirim pengajuan belanja.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Pengajuan belanja dikirim (saldo belum berkurang sampai disetujui).', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurReviewExpenseRequest = useCallback<ReShoesContextValue['kasDapurReviewExpenseRequest']>(
+    async (requestId, decision, reviewNotes) => {
+      const res = await apiRequest(`/api/kas-dapur/requests/${encodeURIComponent(requestId)}/review`, {
+        method: 'POST',
+        body: { decision, reviewNotes },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memproses pengajuan belanja.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        decision === 'APPROVED' ? 'Pengajuan disetujui & pengeluaran langsung diposting.' : 'Pengajuan belanja ditolak.',
+        decision === 'APPROVED' ? 'success' : 'info',
+      );
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurReverseTransaction = useCallback<ReShoesContextValue['kasDapurReverseTransaction']>(
+    async (transactionId, reason) => {
+      const res = await apiRequest(`/api/kas-dapur/transactions/${encodeURIComponent(transactionId)}/reverse`, {
+        method: 'POST',
+        body: { reason },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal membuat jurnal reversal.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast('Jurnal koreksi/reversal berhasil dicatat tanpa menghapus histori.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
+  const kasDapurReconcileMonth = useCallback<ReShoesContextValue['kasDapurReconcileMonth']>(
+    async (input) => {
+      const res = await apiRequest('/api/kas-dapur/reconcile', { method: 'POST', body: input });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal menyimpan rekonsiliasi Kas Dapur.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(input.lockPeriod ? 'Rekonsiliasi disimpan & periode dikunci.' : 'Rekonsiliasi kas fisik disimpan.', 'success');
+      return { ok: true };
+    },
+    [apiRequest, showToast],
+  );
+
   const value = useMemo<ReShoesContextValue>(
     () => ({
       state,
@@ -7301,6 +8551,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       processQcInspection,
       supervisorOverrideQueue,
       supervisorHoldRelease,
+      ownerUnlockQueueTask,
       myNotifications,
       unreadNotificationCount,
       markNotificationsRead,
@@ -7314,6 +8565,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       resetPayroll,
       resetPeriodPayroll,
       saveServiceTemplate,
+      deleteServiceTemplate,
       syncActiveRates,
       saveCatalogItem,
       deleteCatalogItem,
@@ -7397,6 +8649,40 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       loadDemoWorkshopData,
       loadFullMonthSimulationData,
       clearAllOperationalData,
+      offlineSyncStatus,
+      stageAndUploadWorkPhoto,
+      stageAndUploadOrderPhotos,
+      retryMediaUploads,
+      cancelQueuedMediaUpload,
+      clearLocalMediaCache,
+      triggerDeltaSync,
+      fetchSyncDashboard,
+      fetchHrisKasOverview,
+      hrisUpdateSettings,
+      hrisUpsertWorkSchedule,
+      hrisAssignWorkSchedule,
+      hrisUpsertHoliday,
+      hrisDeleteHoliday,
+      hrisCheckIn,
+      hrisCheckOut,
+      hrisVerifyAttendance,
+      hrisSubmitLeave,
+      hrisReviewLeave,
+      hrisSubmitCorrection,
+      hrisReviewCorrection,
+      hrisDisputePenalty,
+      hrisReviewPenalty,
+      hrisCollectPenaltyToKasDapur,
+      hrisScanEodAbsences,
+      hrisLockMonth,
+      kasDapurUpdateSettings,
+      kasDapurUpsertCategory,
+      kasDapurRecordIncome,
+      kasDapurRecordExpense,
+      kasDapurSubmitExpenseRequest,
+      kasDapurReviewExpenseRequest,
+      kasDapurReverseTransaction,
+      kasDapurReconcileMonth,
     }),
     [
       state,
@@ -7485,6 +8771,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       processQcInspection,
       supervisorOverrideQueue,
       supervisorHoldRelease,
+      ownerUnlockQueueTask,
       myNotifications,
       unreadNotificationCount,
       markNotificationsRead,
@@ -7498,6 +8785,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       resetPayroll,
       resetPeriodPayroll,
       saveServiceTemplate,
+      deleteServiceTemplate,
       syncActiveRates,
       saveCatalogItem,
       deleteCatalogItem,
@@ -7580,6 +8868,40 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       loadDemoWorkshopData,
       loadFullMonthSimulationData,
       clearAllOperationalData,
+      offlineSyncStatus,
+      stageAndUploadWorkPhoto,
+      stageAndUploadOrderPhotos,
+      retryMediaUploads,
+      cancelQueuedMediaUpload,
+      clearLocalMediaCache,
+      triggerDeltaSync,
+      fetchSyncDashboard,
+      fetchHrisKasOverview,
+      hrisUpdateSettings,
+      hrisUpsertWorkSchedule,
+      hrisAssignWorkSchedule,
+      hrisUpsertHoliday,
+      hrisDeleteHoliday,
+      hrisCheckIn,
+      hrisCheckOut,
+      hrisVerifyAttendance,
+      hrisSubmitLeave,
+      hrisReviewLeave,
+      hrisSubmitCorrection,
+      hrisReviewCorrection,
+      hrisDisputePenalty,
+      hrisReviewPenalty,
+      hrisCollectPenaltyToKasDapur,
+      hrisScanEodAbsences,
+      hrisLockMonth,
+      kasDapurUpdateSettings,
+      kasDapurUpsertCategory,
+      kasDapurRecordIncome,
+      kasDapurRecordExpense,
+      kasDapurSubmitExpenseRequest,
+      kasDapurReviewExpenseRequest,
+      kasDapurReverseTransaction,
+      kasDapurReconcileMonth,
     ]
   );
 

@@ -11,6 +11,7 @@ import {
   Lock,
   Megaphone,
   Printer,
+  RefreshCw,
   Settings,
   Sliders,
   Upload,
@@ -49,6 +50,8 @@ import {
 } from '../../domain/biCustomerAiServices';
 import { buildFinancialCharts, formatPercentOrNa } from '../../domain/financialEngine';
 import { computeOperationalIntelligence } from '../../domain/operationalEngine';
+import { buildHrisAnalytics, createDefaultAttendanceSettings, formatMonthKey } from '../../domain/hrisAttendanceEngine';
+import { computeKasDapurLedgerState, createDefaultKasDapurSettings } from '../../domain/kasDapurEngine';
 import { useReShoes } from '../../store/ReShoesContext';
 import {
   CapacityConfig,
@@ -76,6 +79,7 @@ import { CommandCenterFinancialPanel } from './CommandCenterFinancialPanel';
 import { CommandCenterOperationalPanel } from './CommandCenterOperationalPanel';
 import { CommandCenterCustomerAiPanel } from './CommandCenterCustomerAiPanel';
 import { OwnerMarketingScreen } from './OwnerMarketingScreen';
+import { SyncMonitoringDashboardPanel } from './SyncMonitoringDashboardPanel';
 import { SubModuleSystemInfoCard } from '../../components/VisionMissionSystemShowcase';
 
 export type OwnerCommandSection =
@@ -86,7 +90,8 @@ export type OwnerCommandSection =
   | 'AI'
   | 'REPORTS'
   | 'SETTINGS'
-  | 'MARKETING';
+  | 'MARKETING'
+  | 'SYNC_HEALTH';
 
 const FALLBACK_TECH_WEIGHTS: TechScoreWeights = {
   productivityWeight: 25,
@@ -192,6 +197,7 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
     runOwnerCopilot,
     runAiShoeAssessment,
     approveAiShoeAssessment,
+    setCurrentScreen,
     showToast,
   } = useReShoes();
 
@@ -493,6 +499,48 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
     [state.shoes, activeTechniciansCount, capacityConfig]
   );
 
+  const [nowMs] = useState(() => Date.now());
+
+  const ownerHrisSummary = useMemo(
+    () =>
+      buildHrisAnalytics({
+        monthKey: formatMonthKey(nowMs),
+        members: state.members || [],
+        records: state.attendanceRecords || [],
+        penalties: state.attendancePenalties || [],
+        leaves: state.attendanceLeaves || [],
+        corrections: state.attendanceCorrections || [],
+        schedules: state.workSchedules || [],
+        assignments: state.workScheduleAssignments || [],
+        holidays: state.holidayCalendar || [],
+        settings: state.attendanceSettings || createDefaultAttendanceSettings(),
+      }),
+    [
+      nowMs,
+      state.members,
+      state.attendanceRecords,
+      state.attendancePenalties,
+      state.attendanceLeaves,
+      state.attendanceCorrections,
+      state.workSchedules,
+      state.workScheduleAssignments,
+      state.holidayCalendar,
+      state.attendanceSettings,
+    ],
+  );
+
+  const ownerKasDapurSummary = useMemo(
+    () =>
+      computeKasDapurLedgerState({
+        transactions: state.kasDapurTransactions || [],
+        expenseRequests: state.kasDapurExpenseRequests || [],
+        categories: state.kasDapurCategories || [],
+        settings: state.kasDapurSettings || createDefaultKasDapurSettings(),
+        monthKey: formatMonthKey(nowMs),
+      }),
+    [nowMs, state.kasDapurTransactions, state.kasDapurExpenseRequests, state.kasDapurCategories, state.kasDapurSettings],
+  );
+
   // Strict Owner-only hard gate
   if (!isOwner) {
     return (
@@ -590,6 +638,7 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
     { id: 'REPORTS', label: '6. Executive Reports & CSV', icon: <FileText className="h-3.5 w-3.5" /> },
     { id: 'SETTINGS', label: '7. Pengaturan Owner', icon: <Settings className="h-3.5 w-3.5" /> },
     { id: 'MARKETING', label: '8. Marketing AI Agent', icon: <Megaphone className="h-3.5 w-3.5" />, badge: pendingMarketingCount },
+    { id: 'SYNC_HEALTH', label: '9. Sync & Media Engine', icon: <RefreshCw className="h-3.5 w-3.5" /> },
   ];
 
   const ownerSubModuleKeyMap: Record<OwnerCommandSection, string> = {
@@ -601,6 +650,7 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
     REPORTS: 'owner_sub_reports',
     SETTINGS: 'owner_sub_settings',
     MARKETING: 'owner_sub_marketing',
+    SYNC_HEALTH: 'owner_sub_settings',
   };
   const activeOwnerSubModuleInfoKey = ownerSubModuleKeyMap[activeSection] ?? 'owner_sub_overview';
 
@@ -798,6 +848,9 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
           loyalty={loyaltySummary}
           anomalyAlerts={anomalyAlerts}
           snapshots={state.financialSnapshots}
+          hrisSummary={ownerHrisSummary}
+          kasDapurSummary={ownerKasDapurSummary}
+          onOpenScreen={(screen) => setCurrentScreen(screen)}
           onEditTarget={() => {
             setTargetRev(state.ownerTarget.targetMonthlyRevenueRp);
             setTargetCm(state.ownerTarget.targetContributionMarginPct);
@@ -949,6 +1002,9 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
 
       {/* SECTION 8: MARKETING AI AGENT */}
       {activeSection === 'MARKETING' && <OwnerMarketingScreen />}
+
+      {/* SECTION 9: ENTERPRISE SYNC & MEDIA ENGINE */}
+      {activeSection === 'SYNC_HEALTH' && <SyncMonitoringDashboardPanel />}
 
       {/* SECTION 6: EXECUTIVE REPORTS & CSV EXPORTS */}
       {activeSection === 'REPORTS' && (

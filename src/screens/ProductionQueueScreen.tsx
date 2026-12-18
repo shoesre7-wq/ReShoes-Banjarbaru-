@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   Lock,
+  LockOpen,
   Package,
   PauseCircle,
   Play,
@@ -32,6 +33,7 @@ import {
   StatusBadge,
   TransitionFlagDot,
 } from '../components/SharedComponents';
+import { SmartMediaImage } from '../components/SmartMediaImage';
 import { useReShoes } from '../store/ReShoesContext';
 import {
   ASSIGNMENT_STATUS_LABELS,
@@ -51,7 +53,6 @@ import {
   WorkPhoto,
 } from '../types/models';
 import {
-  compressImageFileToDataUrl,
   formatDateTime,
   formatLiveCountdown,
   formatRupiah,
@@ -153,15 +154,17 @@ export const ProductionQueueScreen: React.FC = () => {
     state,
     activeTechnician,
     isManager,
+    isOwner,
     connectionStatus,
     highlightedShoeId,
     setHighlightedShoeId,
     setCurrentScreen,
     claimAssignment,
     startAssignment,
-    uploadWorkPhoto,
     submitToQc,
+    stageAndUploadWorkPhoto,
     requestHold,
+    ownerUnlockQueueTask,
     addPairInventoryUsage,
     updatePairInventoryUsageStatus,
     refreshFromServer,
@@ -184,6 +187,10 @@ export const ProductionQueueScreen: React.FC = () => {
   const [holdReason, setHoldReason] = useState('');
   const [holdMinutes, setHoldMinutes] = useState(120);
 
+  // Owner queue unlock modal
+  const [ownerUnlockTarget, setOwnerUnlockTarget] = useState<WorkAssignment | null>(null);
+  const [ownerUnlockReason, setOwnerUnlockReason] = useState('');
+
   // Pair inventory usage modal
   const [usageTargetShoe, setUsageTargetShoe] = useState<Shoe | null>(null);
   const [usageItemId, setUsageItemId] = useState('');
@@ -193,10 +200,19 @@ export const ProductionQueueScreen: React.FC = () => {
 
   // Quick photo / QR / lightbox / expanded card details state
   const [qrShoe, setQrShoe] = useState<Shoe | null>(null);
-  const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{
+    url: string;
+    photoId?: string | null;
+    thumbnailUrl?: string | null;
+    mediumUrl?: string | null;
+    originalUrl?: string | null;
+    caption?: string;
+  } | null>(null);
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
 
-  const hasOpenModal = Boolean(completeModalTask || holdTargetShoe || usageTargetShoe || qrShoe || lightbox);
+  const hasOpenModal = Boolean(
+    completeModalTask || holdTargetShoe || ownerUnlockTarget || usageTargetShoe || qrShoe || lightbox
+  );
   useEffect(() => {
     if (hasOpenModal) return;
     const id = setInterval(() => setNowTick(Date.now()), 30_000);
@@ -393,12 +409,17 @@ export const ProductionQueueScreen: React.FC = () => {
   const handleModalPhotoUpload = async (assignmentId: string, photoType: PhotoType, file: File) => {
     setCompleteUploading(true);
     try {
-      const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
-      await uploadWorkPhoto({
+      const asg = completeModalTask?.id === assignmentId
+        ? completeModalTask
+        : state.assignments.find((a) => a.id === assignmentId);
+      await stageAndUploadWorkPhoto({
         assignmentId,
+        shoeId: asg?.shoeId ?? null,
+        shoeCode: asg?.shoeCode ?? null,
+        orderId: asg?.orderId ?? '',
+        transactionId: asg?.orderNumber || asg?.orderId || '',
         photoType,
-        imageDataUrl: dataUrl,
-        fileSizeBytes: sizeBytes,
+        file,
         caption: PHOTO_TYPE_LABELS[photoType],
       });
     } catch (err) {
@@ -501,10 +522,10 @@ export const ProductionQueueScreen: React.FC = () => {
           <span className="h-2 w-2 rounded-full bg-red-600" /> Lewat Deadline
         </span>
         <span className="inline-flex items-center gap-1.5 rounded-md bg-rose-500/15 px-2 py-0.5 font-bold text-rose-600 dark:text-rose-400">
-          <span className="h-2 w-2 rounded-full bg-rose-500" /> Dekat Deadline (&le;{state.settings.deadlineCriticalHours}j)
+          <span className="h-2 w-2 rounded-full bg-rose-500" /> Dekat Deadline (&le;{Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 72) / 24))} hari)
         </span>
         <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/15 px-2 py-0.5 font-bold text-amber-700 dark:text-amber-300">
-          <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian (&le;{state.settings.deadlineWarningHours}j)
+          <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian (&le;{Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 72) / 24)), Math.round((state.settings.deadlineWarningHours ?? 120) / 24))} hari)
         </span>
         <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/15 px-2 py-0.5 font-bold text-sky-700 dark:text-sky-300">
           <span className="h-2 w-2 rounded-full bg-sky-500" /> On Hold
@@ -602,10 +623,8 @@ export const ProductionQueueScreen: React.FC = () => {
             const shoePhotos = (orderPhotosByOrderId.get(shoe.orderId) ?? []).filter(
               (p) => p.shoeId === shoe.id || !p.shoeId
             );
-            const thumbPhoto =
-              shoePhotos[0]?.imageDataUrl ||
-              workPhotoByShoeId.get(shoe.id)?.imageDataUrl ||
-              null;
+            const thumbPhotoObj = shoePhotos[0] ?? workPhotoByShoeId.get(shoe.id) ?? null;
+            const thumbPhoto = thumbPhotoObj?.imageDataUrl ?? null;
 
             const queueStat = shoe.queueStatus ?? 'ACTIVE';
             const isHeld = queueStat === 'HOLD' || queueStat === 'BLOCKED';
@@ -662,13 +681,32 @@ export const ProductionQueueScreen: React.FC = () => {
                 {/* Compact Header */}
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                    {thumbPhoto ? (
+                    {thumbPhoto && thumbPhotoObj ? (
                       <button
                         type="button"
-                        onClick={() => setLightbox({ url: thumbPhoto, caption: `${shoe.shoeCode} · ${shoe.brand}` })}
+                        onClick={() =>
+                          setLightbox({
+                            url: thumbPhotoObj.originalUrl || thumbPhotoObj.mediumUrl || thumbPhoto,
+                            photoId: thumbPhotoObj.photoId ?? thumbPhotoObj.id,
+                            thumbnailUrl: thumbPhotoObj.thumbnailUrl,
+                            mediumUrl: thumbPhotoObj.mediumUrl,
+                            originalUrl: thumbPhotoObj.originalUrl,
+                            caption: `${shoe.shoeCode} · ${shoe.brand}`,
+                          })
+                        }
                         className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] sm:h-14 sm:w-14"
                       >
-                        <img src={thumbPhoto} alt={shoe.shoeCode} className="h-full w-full object-cover" />
+                        <SmartMediaImage
+                          photoId={thumbPhotoObj.photoId ?? thumbPhotoObj.id}
+                          src={thumbPhoto}
+                          thumbnailUrl={thumbPhotoObj.thumbnailUrl}
+                          mediumUrl={thumbPhotoObj.mediumUrl}
+                          originalUrl={thumbPhotoObj.originalUrl}
+                          variant="THUMBNAIL"
+                          uploadStatus={thumbPhotoObj.uploadStatus}
+                          alt={shoe.shoeCode}
+                          className="h-full w-full object-cover"
+                        />
                       </button>
                     ) : (
                       <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)] sm:h-14 sm:w-14">
@@ -797,6 +835,9 @@ export const ProductionQueueScreen: React.FC = () => {
                       <span className="font-extrabold text-[var(--text-primary)]">
                         {activeTask ? activeTask.stageName : 'Selesai'}
                       </span>
+                      {activeTask?.ownerForceUnlocked && (
+                        <StatusBadge label="Dibuka Owner" tone="gold" />
+                      )}
                       {activeTask && (
                         <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
                           · #{activeTask.queueNumber ?? 1} ·{' '}
@@ -836,9 +877,24 @@ export const ProductionQueueScreen: React.FC = () => {
                   </div>
 
                   {/* Primary Action CTA */}
-                  {!isHeld && activeTask && shoe.status !== 'COMPLETED' && (
-                    <div className="shrink-0">
-                      {activeTask.status === 'READY' && (
+                  {activeTask && shoe.status !== 'COMPLETED' && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {isOwner && isHeld && activeTask.status !== 'APPROVED' && (
+                        <button
+                          type="button"
+                          disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id}
+                          onClick={() => {
+                            setOwnerUnlockTarget(activeTask);
+                            setOwnerUnlockReason('');
+                          }}
+                          className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--brand-gold)]/70 bg-[var(--brand-gold)]/20 px-3.5 py-2 text-xs font-extrabold text-[var(--text-primary)] hover:bg-[var(--brand-gold)]/30 disabled:opacity-50 sm:w-auto"
+                        >
+                          <LockOpen className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
+                          Buka Kunci Antrean
+                        </button>
+                      )}
+
+                      {!isHeld && activeTask.status === 'READY' && (
                         <button
                           type="button"
                           disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || (!hasRequiredSkill && !isManager)}
@@ -858,14 +914,29 @@ export const ProductionQueueScreen: React.FC = () => {
                         </button>
                       )}
 
-                      {(activeTask.status === 'WAITING' || activeTask.status === 'LOCKED') && (
-                        <div className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-muted)] sm:w-auto">
-                          <Lock className="h-3 w-3 shrink-0" />
-                          <span>{activeTask.status === 'WAITING' ? 'Batas 5 Pasang Penuh' : 'Tahap Sebelumnya Belum Selesai'}</span>
-                        </div>
+                      {!isHeld && (activeTask.status === 'WAITING' || activeTask.status === 'LOCKED') && (
+                        isOwner ? (
+                          <button
+                            type="button"
+                            disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id}
+                            onClick={() => {
+                              setOwnerUnlockTarget(activeTask);
+                              setOwnerUnlockReason('');
+                            }}
+                            className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--brand-gold)]/70 bg-[var(--brand-gold)]/20 px-3.5 py-2 text-xs font-extrabold text-[var(--text-primary)] hover:bg-[var(--brand-gold)]/30 disabled:opacity-50 sm:w-auto"
+                          >
+                            <LockOpen className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
+                            Buka Kunci Antrean
+                          </button>
+                        ) : (
+                          <div className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-muted)] sm:w-auto">
+                            <Lock className="h-3 w-3 shrink-0" />
+                            <span>{activeTask.status === 'WAITING' ? 'Batas 5 Pasang Penuh' : 'Tahap Sebelumnya Belum Selesai'}</span>
+                          </div>
+                        )
                       )}
 
-                      {activeTask.status === 'CLAIMED' && (
+                      {!isHeld && activeTask.status === 'CLAIMED' && (
                         <button
                           type="button"
                           disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || !canTechOperate}
@@ -877,7 +948,7 @@ export const ProductionQueueScreen: React.FC = () => {
                         </button>
                       )}
 
-                      {(activeTask.status === 'IN_PROGRESS' || activeTask.status === 'REWORK') && (
+                      {!isHeld && (activeTask.status === 'IN_PROGRESS' || activeTask.status === 'REWORK') && (
                         <button
                           type="button"
                           disabled={isOfflineOrReconnecting || !canTechOperate}
@@ -892,7 +963,7 @@ export const ProductionQueueScreen: React.FC = () => {
                         </button>
                       )}
 
-                      {activeTask.status === 'PENDING_QC' && (
+                      {!isHeld && activeTask.status === 'PENDING_QC' && (
                         isManager ? (
                           <button
                             type="button"
@@ -946,6 +1017,22 @@ export const ProductionQueueScreen: React.FC = () => {
                               <span className="truncate">{stage.technicianName || 'Belum diambil'} · {ASSIGNMENT_STATUS_LABELS[stage.status]}</span>
                               <span>{lastActivity ? formatDateTime(lastActivity) : '-'}</span>
                             </div>
+                            {isOwner &&
+                              stage.status !== 'APPROVED' &&
+                              (stage.status === 'LOCKED' || stage.status === 'WAITING' || isHeld) && (
+                                <button
+                                  type="button"
+                                  disabled={isOfflineOrReconnecting || busyAssignmentId === stage.id}
+                                  onClick={() => {
+                                    setOwnerUnlockTarget(stage);
+                                    setOwnerUnlockReason('');
+                                  }}
+                                  className="mt-1.5 inline-flex w-full items-center justify-center gap-1 rounded-md border border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/15 px-2 py-1 text-[10px] font-bold text-[var(--text-primary)] hover:bg-[var(--brand-gold)]/25 disabled:opacity-50"
+                                >
+                                  <LockOpen className="h-3 w-3 text-[var(--brand-gold)]" />
+                                  Buka Kunci Tahap
+                                </button>
+                              )}
                           </div>
                         );
                       })}
@@ -1026,7 +1113,17 @@ export const ProductionQueueScreen: React.FC = () => {
                       key={ph.id}
                       className="relative aspect-square overflow-hidden rounded-lg border border-[var(--border-default)]"
                     >
-                      <img src={ph.imageDataUrl} alt={ph.photoType} loading="lazy" className="h-full w-full object-cover" />
+                      <SmartMediaImage
+                        photoId={ph.photoId ?? ph.id}
+                        src={ph.imageDataUrl}
+                        thumbnailUrl={ph.thumbnailUrl}
+                        mediumUrl={ph.mediumUrl}
+                        originalUrl={ph.originalUrl}
+                        variant="MEDIUM"
+                        uploadStatus={ph.uploadStatus}
+                        alt={ph.photoType}
+                        className="h-full w-full object-cover"
+                      />
                       <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1 text-[9px] font-bold text-white">
                         {ph.photoType}
                       </span>
@@ -1266,9 +1363,80 @@ export const ProductionQueueScreen: React.FC = () => {
       <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} printerSettings={state.printerSettings} />
       <FullScreenPhotoModal
         imageUrl={lightbox?.url ?? null}
+        photoId={lightbox?.photoId}
+        thumbnailUrl={lightbox?.thumbnailUrl}
+        mediumUrl={lightbox?.mediumUrl}
+        originalUrl={lightbox?.originalUrl}
         caption={lightbox?.caption}
         onClose={() => setLightbox(null)}
       />
+
+      {/* Owner Queue Unlock Modal */}
+      <ModalDialog
+        open={Boolean(ownerUnlockTarget)}
+        onClose={() => setOwnerUnlockTarget(null)}
+        title={`Buka Kunci Pengerjaan Antrean · ${ownerUnlockTarget?.shoeCode ?? ''}`}
+        subtitle={
+          ownerUnlockTarget
+            ? `Hak Khusus Owner · Tahap ${ownerUnlockTarget.stageName} (${ASSIGNMENT_STATUS_LABELS[ownerUnlockTarget.status]})`
+            : ''
+        }
+        maxWidthClass="max-w-md"
+      >
+        {ownerUnlockTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setBusyAssignmentId(ownerUnlockTarget.id);
+              try {
+                const res = await ownerUnlockQueueTask({
+                  assignmentId: ownerUnlockTarget.id,
+                  reason: ownerUnlockReason.trim() || undefined,
+                });
+                if (res.ok) {
+                  setOwnerUnlockTarget(null);
+                  setOwnerUnlockReason('');
+                }
+              } finally {
+                setBusyAssignmentId(null);
+              }
+            }}
+            className="space-y-4"
+          >
+            <div className="rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--brand-gold)]/10 p-3 text-xs text-[var(--text-primary)]">
+              Membuka kunci antrean akan mengaktifkan tahap <strong>{ownerUnlockTarget.stageName}</strong> ke status{' '}
+              <strong>Siap Diambil</strong> sehingga teknisi dapat langsung mengambil dan mengerjakan tanpa terblokir batas antrean atau urutan tahap sebelumnya.
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Catatan / Alasan Owner (Opsional)</label>
+              <textarea
+                rows={3}
+                value={ownerUnlockReason}
+                onChange={(e) => setOwnerUnlockReason(e.target.value)}
+                placeholder="Contoh: Prioritas pelanggan VIP / teknisi siap paralel."
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs outline-none focus:border-[var(--primary)]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setOwnerUnlockTarget(null)}
+                className="rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={busyAssignmentId === ownerUnlockTarget.id}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5C744] px-4 py-2 text-xs font-extrabold text-[#031827] hover:bg-[#E7B83F] disabled:opacity-50"
+              >
+                <LockOpen className="h-3.5 w-3.5" />
+                {busyAssignmentId === ownerUnlockTarget.id ? 'Membuka Kunci...' : 'Konfirmasi Buka Kunci'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
     </div>
   );
 };

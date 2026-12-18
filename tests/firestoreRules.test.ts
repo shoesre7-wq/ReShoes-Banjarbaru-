@@ -20,12 +20,14 @@ import {
   buildShoeRecordFields,
   chunkWriteOpsByLimits,
   clearFirestoreQuotaPause,
+  computeHydratedUpdateDigest,
   db,
   estimateUtf8Bytes,
   finiteNum,
   FIRESTORE_QUOTA_UPGRADE_URL,
   FirestoreQuotaExceededError,
   handleFirestoreError,
+  hasLegacySchemaDrift,
   isFirestoreQuotaError,
   isFirestoreQuotaPaused,
   isValidFirestoreId,
@@ -1109,4 +1111,55 @@ test('SOP_DOC ledger records match blueprint and firestore.rules allows all work
     rulesContent.includes("existing().recordKind == 'SOP_DOC' && isWorkshopStaff(workshopId)"),
     'firestore.rules must allow all active workshop staff to delete SOP_DOC ledger records'
   );
+});
+
+test('computeHydratedUpdateDigest aligns with updateFields and hasLegacySchemaDrift detects drifted Firestore docs', () => {
+  const now = Date.now();
+  const member: WorkshopMember = {
+    id: 'acc_owner',
+    uid: 'acc_owner',
+    firebaseUid: '49aJjGT6jRUlCDF8SdiovKsFBt53',
+    email: WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL,
+    displayName: 'Owner ReShoes',
+    role: 'OWNER',
+    slotCode: 'OWNER',
+    linkedTechnicianId: null,
+    hasPin: false,
+    pinUpdatedAt: null,
+    active: true,
+    createdAt: now - 1000,
+    updatedAt: now,
+  };
+  const fullMember = buildMemberRecordFields(member, 'reshoes_main', '49aJjGT6jRUlCDF8SdiovKsFBt53');
+  const hydratedDoc = {
+    ...fullMember,
+    createdAt: { seconds: 1700000000, nanoseconds: 0 },
+    updatedAt: { seconds: 1700000000, nanoseconds: 0 },
+  };
+  const memberUpdateDigest = stableDigest({
+    uid: fullMember.uid,
+    email: fullMember.email,
+    displayName: fullMember.displayName,
+    role: fullMember.role,
+    slotCode: fullMember.slotCode,
+    linkedTechnicianId: fullMember.linkedTechnicianId,
+    hasPin: fullMember.hasPin,
+    pinUpdatedAt: fullMember.pinUpdatedAt,
+    active: fullMember.active,
+    recordUpdatedAt: fullMember.recordUpdatedAt,
+  });
+  assert.equal(computeHydratedUpdateDigest('members', hydratedDoc, 'OWNER'), memberUpdateDigest);
+  assert.equal(hasLegacySchemaDrift(hydratedDoc, fullMember), false);
+
+  // Legacy doc missing createdByUid or containing extra legacy keys or numeric createdAt must flag drift
+  assert.equal(
+    hasLegacySchemaDrift({ ...hydratedDoc, firebaseUid: 'legacy_uid' }, fullMember),
+    true
+  );
+  assert.equal(
+    hasLegacySchemaDrift({ ...hydratedDoc, createdAt: now }, fullMember),
+    true
+  );
+  const { createdByUid: _omitted, ...missingCreator } = hydratedDoc;
+  assert.equal(hasLegacySchemaDrift(missingCreator, fullMember), true);
 });

@@ -27,10 +27,12 @@ export const TechniciansScreen: React.FC = () => {
   const [syncingPolicy, setSyncingPolicy] = useState(false);
   const [policyMethodDraft, setPolicyMethodDraft] = useState<WagePolicyMethod | null>(null);
   const [hybridPctDraft, setHybridPctDraft] = useState<number | null>(null);
+  const [defaultPricePctDraft, setDefaultPricePctDraft] = useState<number | null>(null);
   const [levelRatesDraft, setLevelRatesDraft] = useState<Record<TechnicianLevelCode, number> | null>(null);
 
   const policyMethod = policyMethodDraft ?? state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
   const hybridPct = hybridPctDraft ?? state.settings.hybridStageSharePct ?? 50;
+  const defaultPricePct = defaultPricePctDraft ?? state.settings.defaultPriceWagePct ?? 40;
   const levelRates = levelRatesDraft ?? state.settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
 
   const canConfigureWagePolicy = isOwner || isAdmin;
@@ -128,6 +130,22 @@ export const TechniciansScreen: React.FC = () => {
                   </div>
                 </div>
               )}
+              {policyMethod === 'PERCENTAGE_OF_PRICE' && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Persentase Default Upah dari Harga (%)</label>
+                  <NumericInput
+                    allowDecimal
+                    min={0}
+                    max={100}
+                    value={defaultPricePct}
+                    onChange={(val) => setDefaultPricePctDraft(Math.max(0, Math.min(100, val)))}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                  />
+                  <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                    Dipakai jika template tidak menyetel % khusus (dapat diatur per-template di Master Layanan)
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -177,10 +195,12 @@ export const TechniciansScreen: React.FC = () => {
                       await updateSystemSettings({
                         wagePolicyMethod: policyMethod,
                         hybridStageSharePct: hybridPct,
+                        defaultPriceWagePct: defaultPricePct,
                         levelRatesRp: levelRates,
                       });
                       setPolicyMethodDraft(null);
                       setHybridPctDraft(null);
+                      setDefaultPricePctDraft(null);
                       setLevelRatesDraft(null);
                     } finally {
                       setSyncingPolicy(false);
@@ -199,11 +219,13 @@ export const TechniciansScreen: React.FC = () => {
                       await updateSystemSettings({
                         wagePolicyMethod: policyMethod,
                         hybridStageSharePct: hybridPct,
+                        defaultPriceWagePct: defaultPricePct,
                         levelRatesRp: levelRates,
                       });
                       await syncActiveRates(`Sinkronisasi kebijakan upah (${policyMethod})`);
                       setPolicyMethodDraft(null);
                       setHybridPctDraft(null);
+                      setDefaultPricePctDraft(null);
                       setLevelRatesDraft(null);
                     } finally {
                       setSyncingPolicy(false);

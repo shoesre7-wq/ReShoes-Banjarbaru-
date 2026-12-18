@@ -15,6 +15,7 @@ import {
 } from '../types/models';
 import { DeadlineUrgency, formatCompactRupiah, formatDate, formatLiveCountdown, formatRupiah } from '../utils/formatters';
 import { printDirectToThermal, useThermalPrinterStatus } from '../services/thermalPrinter';
+import { SmartMediaImage } from './SmartMediaImage';
 
 export const ReShoesCard: React.FC<{
   children: React.ReactNode;
@@ -566,9 +567,13 @@ export const ShoeQrCodeModal: React.FC<{
 
 export const FullScreenPhotoModal: React.FC<{
   imageUrl: string | null;
+  photoId?: string | null;
+  thumbnailUrl?: string | null;
+  mediumUrl?: string | null;
+  originalUrl?: string | null;
   caption?: string;
   onClose: () => void;
-}> = ({ imageUrl, caption, onClose }) => {
+}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, caption, onClose }) => {
   if (!imageUrl) return null;
   return (
     <div
@@ -584,7 +589,18 @@ export const FullScreenPhotoModal: React.FC<{
         >
           <X className="h-5 w-5" />
         </button>
-        <img src={imageUrl} alt={caption || 'Dokumentasi'} className="max-h-[78vh] rounded-2xl object-contain" />
+        <div className="overflow-hidden rounded-2xl">
+          <SmartMediaImage
+            photoId={photoId}
+            src={imageUrl}
+            thumbnailUrl={thumbnailUrl}
+            mediumUrl={mediumUrl}
+            originalUrl={originalUrl}
+            variant="ORIGINAL"
+            alt={caption || 'Dokumentasi'}
+            className="max-h-[78vh] max-w-full rounded-2xl object-contain"
+          />
+        </div>
         {caption && <p className="mt-2 text-center text-xs text-white/85">{caption}</p>}
       </div>
     </div>
@@ -689,8 +705,8 @@ export const LiveDeadlineBadge: React.FC<{
   ({
     deadlineMillis,
     queueStatus,
-    warningHours = 24,
-    criticalHours = 6,
+    warningHours = 120,
+    criticalHours = 72,
     isCompleted = false,
     slaIncludeHoldTime,
     nowMillis: externalNowMillis,

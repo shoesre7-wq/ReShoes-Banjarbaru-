@@ -153,6 +153,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     deadlineWarningDays?: number;
     deadlineCriticalDays?: number;
     wagePolicyMethod?: WagePolicyMethod;
+    defaultPriceWagePct?: number;
   }>({});
   const shopName = settingsDraft.shopName ?? state.settings.shopName;
   const maxTasks = settingsDraft.maxTasks ?? state.settings.maxActiveTasksPerTech;
@@ -162,13 +163,14 @@ export const AuditAndProfileScreen: React.FC = () => {
   const slaIncludeHoldTime = settingsDraft.slaIncludeHoldTime ?? state.settings.slaIncludeHoldTime ?? false;
   const autoBackupSupabase = settingsDraft.autoBackupSupabase ?? state.settings.autoBackupSupabase ?? true;
   const autoSyncFirestore = settingsDraft.autoSyncFirestore ?? state.settings.autoSyncFirestore ?? true;
-  const deadlineWarningDays =
-    settingsDraft.deadlineWarningDays ??
-    Math.max(0.5, Math.round(((state.settings.deadlineWarningHours ?? 24) / 24) * 10) / 10);
   const deadlineCriticalDays =
     settingsDraft.deadlineCriticalDays ??
-    Math.max(0.25, Math.round(((state.settings.deadlineCriticalHours ?? 6) / 24) * 10) / 10);
+    Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 72) / 24));
+  const deadlineWarningDays =
+    settingsDraft.deadlineWarningDays ??
+    Math.max(deadlineCriticalDays, Math.round((state.settings.deadlineWarningHours ?? 120) / 24));
   const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
+  const defaultPriceWagePct = settingsDraft.defaultPriceWagePct ?? state.settings.defaultPriceWagePct ?? 40;
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
@@ -483,9 +485,14 @@ export const AuditAndProfileScreen: React.FC = () => {
       slaIncludeHoldTime,
       autoBackupSupabase,
       autoSyncFirestore,
-      deadlineWarningHours: Math.max(6, Math.round((deadlineWarningDays || 1) * 24)),
-      deadlineCriticalHours: Math.max(3, Math.round((deadlineCriticalDays || 0.5) * 24)),
+      deadlineWarningHours:
+        Math.max(
+          Math.max(1, Math.round(deadlineCriticalDays || 3)),
+          Math.round(deadlineWarningDays || 5),
+        ) * 24,
+      deadlineCriticalHours: Math.max(1, Math.round(deadlineCriticalDays || 3)) * 24,
       wagePolicyMethod,
+      defaultPriceWagePct: Math.max(0, Math.min(100, defaultPriceWagePct)),
     });
     setSettingsDraft({});
   };
@@ -839,22 +846,20 @@ export const AuditAndProfileScreen: React.FC = () => {
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block font-semibold">Ambang Warning (Hari)</label>
+                  <label className="mb-1 block font-semibold">Perhatian / Warning (Hari)</label>
                   <NumericInput
-                    allowDecimal
-                    min={0.5}
-                    emptyFallback={1}
+                    min={1}
+                    emptyFallback={5}
                     value={deadlineWarningDays}
                     onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineWarningDays: val }))}
                     className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">Ambang Critical (Hari)</label>
+                  <label className="mb-1 block font-semibold">Dekat Deadline / Critical (Hari)</label>
                   <NumericInput
-                    allowDecimal
-                    min={0.25}
-                    emptyFallback={0.5}
+                    min={1}
+                    emptyFallback={3}
                     value={deadlineCriticalDays}
                     onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineCriticalDays: val }))}
                     className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
@@ -876,6 +881,25 @@ export const AuditAndProfileScreen: React.FC = () => {
                     ))}
                   </select>
                 </div>
+                {wagePolicyMethod === 'PERCENTAGE_OF_PRICE' && (
+                  <div>
+                    <label className="mb-1 block font-semibold">Persentase Default Upah Harga (%)</label>
+                    <NumericInput
+                      allowDecimal
+                      min={0}
+                      max={100}
+                      emptyFallback={40}
+                      value={defaultPriceWagePct}
+                      onChange={(val) =>
+                        setSettingsDraft((prev) => ({
+                          ...prev,
+                          defaultPriceWagePct: Math.max(0, Math.min(100, val)),
+                        }))
+                      }
+                      className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                    />
+                  </div>
+                )}
               </div>
               <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold">
                 <input

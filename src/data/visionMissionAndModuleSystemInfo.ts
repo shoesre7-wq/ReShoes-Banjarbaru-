@@ -1,4 +1,4 @@
-import { AppScreenId } from '../types/models';
+import type { AppScreenId } from '../types/models.ts';
 
 export interface DesignTokenItem {
   tokenName: string;
@@ -467,10 +467,10 @@ export const MODULE_SYSTEM_INFO_CATALOG: Record<string, ModuleSystemInfoEntry> =
     domainLabel: 'Infrastruktur & SSOT',
     featureSummaryHeading: 'Diagram visual alur kerja aplikasi standar tampilan direktori fitur modul dan riset arsitektur AI',
     featureFunctionNarrative:
-      'Halaman Workflow dan Arsitektur Sistem menyajikan dokumentasi interaktif cara kerja keseluruhan aplikasi melalui empat sub-modul yaitu Diagram Visual Arsitektur Modern Katalog Design Token Direktori Fungsi Tiap Modul serta Sintesis Riset Arsitektur berbantuan AI.',
+      'Halaman Workflow dan Arsitektur Sistem menyajikan dokumentasi interaktif cara kerja keseluruhan aplikasi melalui lima sub-modul yaitu ERD Sistem Bisnis dalam bahasa sederhana untuk anak kecil, Diagram Visual Arsitektur Modern, Katalog Design Token, Direktori Fungsi Tiap Modul, serta Sintesis Riset Arsitektur berbantuan AI.',
     featureWorkflowNarrative:
-      'Pengguna dapat mengklik setiap kotak pada diagram untuk membaca penjelasan rinci mengekspor diagram visual ke format gambar maupun menekan tombol riset ulang AI untuk menyusun ringkasan arsitektur terbaru.',
-    keyFeatures: ['Diagram Interaktif 4 Lapis', 'Direktori Fungsi Semua Modul', 'Katalog Standar Visual', 'Riset Ulang Arsitektur via AI'],
+      'Pengguna dapat mengklik setiap kotak pada ERD maupun diagram untuk membaca penjelasan sederhana, mengikuti alur perjalanan sepatu, maupun menekan tombol riset ulang AI untuk menyusun ringkasan arsitektur terbaru.',
+    keyFeatures: ['ERD Bisnis Bahasa Sederhana', 'Diagram Interaktif 4 Lapis', 'Direktori Fungsi Semua Modul', 'Katalog Standar Visual'],
     flowStepOrder: 21,
   },
   audit_profile: {
@@ -572,6 +572,21 @@ export const SUB_MODULE_SYSTEM_INFO_CATALOG: Record<string, ModuleSystemInfoEntr
       'Pengguna dapat mengganti empat tombol fokus analisis dan menekan tombol riset ulang kapan saja untuk memperbarui narasi beserta daftar rujukan teknisnya.',
     keyFeatures: ['4 Pilihan Fokus Analisis AI', 'Tombol Riset Ulang Langsung', 'Daftar Tautan Referensi Teknis'],
     flowStepOrder: 4,
+  },
+  arch_sub_business_erd: {
+    id: 'arch_sub_business_erd',
+    parentModuleTitle: 'Workflow & Arsitektur Sistem',
+    title: 'Sub-Modul · ERD Sistem Bisnis (Bahasa Sederhana untuk Anak Kecil)',
+    categoryLabel: 'Sub-Modul Logika Bisnis',
+    domainCode: 'OPERASIONAL',
+    domainLabel: 'Logika Bisnis & Data',
+    featureSummaryHeading: 'Peta hubungan data bisnis bengkel sepatu (Tamu, Nota, Sepatu, Tugas, Teknisi, QC, Upah & Untung) dalam bahasa yang mudah dipahami anak kecil',
+    featureFunctionNarrative:
+      'Sub-modul ini menerjemahkan struktur data dan logika bisnis bengkel ReShoes ke dalam perumpamaan sehari-hari yang sederhana sehingga siapa saja—bahkan anak kecil—langsung paham hubungan 1 ke Banyak antara Tamu, Kartu Nota, Resep Layanan, Pasangan Sepatu, Kotak Tugas Antrean 5 Terdepan, Teknisi, Pemeriksa Rapi (QC), Celengan Upah, serta Lemari Bahan & Dompet Toko.',
+    featureWorkflowNarrative:
+      'Klik tombol langkah perjalanan 1 pasang sepatu untuk menyorot jalur hubungannya di peta, atau klik kotak tabel mana saja untuk membaca cerita sederhana, isi catatan, aturan main, serta tombol pintas menuju modul terkait.',
+    keyFeatures: ['Peta ERD Interaktif 9 Kotak', 'Cerita Sederhana Bahasa Anak', 'Simulasi Perjalanan 1 Sepatu', '5 Aturan Main Bengkel'],
+    flowStepOrder: 0,
   },
 
   // Sub-modules inside OwnerFinancialCenterScreen
@@ -898,6 +913,86 @@ export const SUB_MODULE_SYSTEM_INFO_CATALOG: Record<string, ModuleSystemInfoEntr
       'Generator Diagram, Chart & Infografis AI Siap Unduh',
     ],
     flowStepOrder: 25,
+  },
+  absensi_saya: {
+    id: 'absensi_saya',
+    screenId: 'absensi_saya',
+    title: 'Absensi Saya & GPS Check-In',
+    categoryLabel: 'HRIS & Kehadiran Staf',
+    domainCode: 'OPERASIONAL',
+    domainLabel: 'Operasional',
+    featureSummaryHeading: 'Absen masuk berbasis GPS live, absen pulang opsional, pengajuan izin/cuti, koreksi, dan riwayat keberatan denda pribadi',
+    featureFunctionNarrative:
+      'Halaman Absensi Saya memudahkan teknisi, admin, dan QC melakukan absen masuk secara langsung dari perangkat sambil memverifikasi koordinat GPS terhadap radius bengkel ReShoes, melihat kalender 7-warna bulanan, mengajukan izin/sakit/cuti maupun koreksi lupa absen, dan meninjau atau mengajukan keberatan denda tanpa pernah memotong komisi kerja per pasang.',
+    featureWorkflowNarrative:
+      'Saat menekan ABSEN MASUK, browser atau aplikasi APK membaca koordinat GPS, server menghitung jarak Haversine & keterlambatan sesuai shift aktif, lalu mencatat log lokasi secara aman. Absen pulang bersifat opsional sehingga tidak ada hukuman alpa jika lupa absen pulang.',
+    keyFeatures: [
+      'Live GPS Check-In & Deteksi Radius Otomatis',
+      'Absen Pulang Opsional (Tanpa Salah Alpa)',
+      'Kalender 7-Warna & Pengajuan Izin/Cuti/Koreksi',
+      'Transparansi Denda & Ajukan Keberatan',
+    ],
+    flowStepOrder: 26,
+  },
+  hr_management: {
+    id: 'hr_management',
+    screenId: 'hr_management',
+    title: 'HRIS, Absensi & GPS Center',
+    categoryLabel: 'Manajemen SDM & Disiplin',
+    domainCode: 'OPERASIONAL',
+    domainLabel: 'Operasional',
+    featureSummaryHeading: 'Pusat kontrol kehadiran tim, monitoring GPS anti-manipulasi, shift kerja, approval izin/koreksi, denda, dan kunci bulan',
+    featureFunctionNarrative:
+      'Halaman HRIS & Absensi Center menyatukan monitoring absensi harian seluruh tim, peta sebaran check-in GPS dan deteksi anomali (Mock Location, di luar radius, akurasi rendah), kalender 7-warna lintas staf, manajemen shift & hari libur, alur verifikasi izin/cuti/koreksi, kontrol denda keterlambatan yang terpisah total dari payroll komisi, serta penutupan buku bulanan.',
+    featureWorkflowNarrative:
+      'Owner dan Admin memantau absensi harian, memverifikasi check-in berstatus Perlu Review atau Potensi Alpa, menyetujui izin/koreksi, lalu Owner dapat menyesuaikan, membebaskan, atau mencatat setoran denda ke Kas Dapur sebelum mengunci rekap bulanan.',
+    keyFeatures: [
+      'Dashboard Kedisiplinan & Kalender 7-Warna Tim',
+      'GPS Monitoring, Radius Plot & Anti-Fake GPS',
+      'Denda Terpisah Total dari Payroll Komisi Teknisi',
+      'Tutup & Kunci Bulan dengan Validasi Zero-Pending',
+    ],
+    flowStepOrder: 27,
+  },
+  kas_dapur: {
+    id: 'kas_dapur',
+    screenId: 'kas_dapur',
+    title: 'Kas Dapur & Kas Internal',
+    categoryLabel: 'Keuangan Internal & Pantry',
+    domainCode: 'KEUANGAN_BI',
+    domainLabel: 'Keuangan',
+    featureSummaryHeading: 'Buku kas internal terpisah dari omzet order untuk kebutuhan pantry/harian workshop, pengajuan belanja, reversal, dan rekonsiliasi fisik',
+    featureFunctionNarrative:
+      'Modul Kas Dapur mengelola saldo internal workshop yang berasal dari setoran modal Owner dan alokasi denda absensi terverifikasi. Setiap pengeluaran dan pengajuan belanja diawasi plafon transaksi/harian/bulanan, wajib foto struk di atas batas nominal, serta dilindungi buku besar anti-hapus (immutable ledger) yang hanya mendukung jurnal koreksi/reversal oleh Owner.',
+    featureWorkflowNarrative:
+      'Saldo dihitung otomatis dari Saldo Awal + Pemasukan - Pengeluaran. Pengajuan belanja berstatus PENDING tidak memotong saldo sampai disetujui. Pada akhir bulan Owner/Admin melakukan rekonsiliasi kas fisik vs sistem dan mengunci periode.',
+    keyFeatures: [
+      'Ledger Anti-Hapus (Hanya Koreksi Reversal)',
+      'Limit Per Transaksi, Harian & Bulanan + Bukti Foto',
+      'Alur Pengajuan & Approval Belanja Tanpa Memotong Saldo Awal',
+      'Rekonsiliasi Kas Fisik & Kunci Periode Bulanan',
+    ],
+    flowStepOrder: 28,
+  },
+  report_center: {
+    id: 'report_center',
+    screenId: 'report_center',
+    title: 'Pusat Ekspor Laporan (PDF/Excel/CSV)',
+    categoryLabel: 'Pelaporan & Audit',
+    domainCode: 'KEUANGAN_BI',
+    domainLabel: 'Keuangan',
+    featureSummaryHeading: 'Ekspor satu klik untuk laporan absensi, GPS, denda, buku Kas Dapur, rekonsiliasi, dan audit aktivitas dalam format PDF, Excel, & CSV',
+    featureFunctionNarrative:
+      'Report Center menyediakan 5 paket laporan siap cetak dan olah ulang untuk Owner maupun Admin: Rekap Absensi Bulanan & Disiplin Teknisi, Log Absensi Harian & Verifikasi GPS, Daftar Denda & Setoran ke Kas Dapur, Buku Kas Dapur & Rekonsiliasi, serta Log Audit Aktivitas Sistem.',
+    featureWorkflowNarrative:
+      'Pilih periode bulan yang diinginkan lalu unduh langsung dalam format PDF multi-halaman, Excel Multi-Sheet (.xls), atau CSV UTF-8 tanpa membuka popup eksternal.',
+    keyFeatures: [
+      'PDF Laporan Multi-Halaman Siap Cetak',
+      'Excel (.xls) Multi-Sheet Terstruktur',
+      'CSV UTF-8 (BOM) Siap Olah Spreadsheet',
+      'Cakupan HRIS, GPS, Denda, Kas Dapur & Audit',
+    ],
+    flowStepOrder: 29,
   },
 };
 

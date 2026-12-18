@@ -25,7 +25,9 @@ import type { LoyaltyAnalyticsSummary } from '../../domain/biCustomerAiServices'
 import type { FinancialChartsBundle, OwnerFinancialAnalytics } from '../../domain/financialEngine';
 import { formatPercentOrNa, formatSignedGrowthOrNa } from '../../domain/financialEngine';
 import type { OperationalIntelligenceBundle } from '../../domain/operationalEngine';
-import type { AnomalyAlert, FinancialPeriodSnapshot } from '../../types/models';
+import type { HrisAnalyticsSummary } from '../../domain/hrisAttendanceEngine';
+import type { KasDapurLedgerAnalytics } from '../../domain/kasDapurEngine';
+import type { AnomalyAlert, AppScreenId, FinancialPeriodSnapshot } from '../../types/models';
 import { formatDateTime, formatRupiah } from '../../utils/formatters';
 
 interface ExecutivePanelProps {
@@ -38,6 +40,9 @@ interface ExecutivePanelProps {
   loyalty: LoyaltyAnalyticsSummary;
   anomalyAlerts: AnomalyAlert[];
   snapshots: FinancialPeriodSnapshot[];
+  hrisSummary?: HrisAnalyticsSummary;
+  kasDapurSummary?: KasDapurLedgerAnalytics;
+  onOpenScreen?: (screen: AppScreenId) => void;
   onEditTarget: () => void;
   onJumpSection: (section: 'FINANCIAL' | 'OPERATIONAL' | 'CUSTOMER' | 'AI' | 'REPORTS' | 'SETTINGS') => void;
 }
@@ -52,6 +57,9 @@ export const CommandCenterExecutivePanel: React.FC<ExecutivePanelProps> = ({
   loyalty,
   anomalyAlerts,
   snapshots,
+  hrisSummary,
+  kasDapurSummary,
+  onOpenScreen,
   onEditTarget,
   onJumpSection,
 }) => {
@@ -438,6 +446,96 @@ export const CommandCenterExecutivePanel: React.FC<ExecutivePanelProps> = ({
           )}
         </ReShoesCard>
       </div>
+
+      {/* Module 3 & 9: HRIS Discipline, GPS Compliance & Kas Dapur Prescriptive Intelligence */}
+      {hrisSummary && kasDapurSummary && (
+        <ReShoesCard className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-extrabold">Intelijen SDM (HRIS GPS) &amp; Kas Dapur Internal</h3>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Pemantauan kedisiplinan tim, denda terpisah dari komisi, dan likuiditas kas pantry workshop
+              </p>
+            </div>
+            {onOpenScreen && (
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onOpenScreen('hr_management')}
+                  className="rounded-xl border border-[var(--border-default)] px-3 py-1 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                >
+                  Buka HRIS Center
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenScreen('kas_dapur')}
+                  className="rounded-xl border border-[var(--border-default)] px-3 py-1 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                >
+                  Buka Kas Dapur
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenScreen('report_center')}
+                  className="rounded-xl bg-[var(--primary)] px-3 py-1 text-xs font-bold text-[var(--text-inverted)]"
+                >
+                  Ekspor PDF / Excel
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4 text-xs">
+            <div className="rounded-xl border border-[var(--border-default)] p-3">
+              <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">Kehadiran Hari Ini</div>
+              <div className="font-mono-num mt-1 text-base font-extrabold">
+                {hrisSummary.todayPresent + hrisSummary.todayLate} / {hrisSummary.activeStaffCount}
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                Disiplin bulan ini: {hrisSummary.monthPresenceRatePct}%
+              </div>
+            </div>
+            <div className="rounded-xl border border-[var(--border-default)] p-3">
+              <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">Denda → Kas Dapur</div>
+              <div className="font-mono-num mt-1 text-base font-extrabold text-emerald-600 dark:text-emerald-400">
+                {formatRupiah(hrisSummary.totalPenaltiesCollectedRp)}
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                Pending setor: {formatRupiah(hrisSummary.totalPenaltiesPendingRp)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-[var(--border-default)] p-3">
+              <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">Saldo Kas Dapur</div>
+              <div className="font-mono-num mt-1 text-base font-extrabold">
+                {formatRupiah(kasDapurSummary.currentBalanceRp)}
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                Keluar bulan ini: {formatRupiah(kasDapurSummary.monthTotalExpenseRp)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-[var(--border-default)] p-3">
+              <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">Antrean Verifikasi</div>
+              <div className="font-mono-num mt-1 text-base font-extrabold">
+                {hrisSummary.todayPendingVerification + hrisSummary.disputedPenaltiesCount + kasDapurSummary.pendingRequestsCount} item
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                GPS {hrisSummary.monthGpsFlaggedCount} · Belanja {kasDapurSummary.pendingRequestsCount}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 text-xs">
+            {[...hrisSummary.insights.slice(0, 2), ...kasDapurSummary.insights.slice(0, 2)].map((ins) => (
+              <div
+                key={ins.id}
+                className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 p-2.5"
+              >
+                <div className="font-bold text-[var(--text-primary)]">{ins.title}</div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">{ins.recommendation}</div>
+              </div>
+            ))}
+          </div>
+        </ReShoesCard>
+      )}
     </div>
   );
 };

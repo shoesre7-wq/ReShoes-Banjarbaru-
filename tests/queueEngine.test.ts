@@ -926,7 +926,13 @@ test('TEST 28: QUEUE_DELTA emits tiny row-level patches on claim/start/photo/com
 
     const fullSnap = engine.getFullSnapshot();
     const fullBytes = Buffer.byteLength(JSON.stringify(fullSnap), 'utf8');
-    assert.ok(fullBytes > 1_000_000, `Full snapshot should exceed 1MB with base64 photos, got ${fullBytes}`);
+    // Enterprise Media Engine decouples 12x120KB inline base64 photos into media_assets + media_store, keeping full snapshot lean
+    assert.ok(fullBytes < 300_000, `Full snapshot should stay compact without inline base64 blobs, got ${fullBytes}`);
+    assert.equal(
+      fullSnap.orderPhotos.every((op) => !op.imageDataUrl.startsWith('data:image/')),
+      true,
+      'Order photos in snapshot must reference /api/media/... instead of raw base64'
+    );
 
     const firstReady = fullSnap.assignments.find(
       (a) => a.status === 'READY' && a.requiredSkill === 'REGLUE'
@@ -1807,5 +1813,303 @@ test('TEST 36: Auto-backup guards reject empty databases and always select stric
     newerEngine.close();
   }
 });
+
+test('TEST 37: Owner-only queue unlock reopens LOCKED sequential stages, WAITING >5 FIFO tasks, and HOLD shoes', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    // Create 6 REGLUE orders so pair #6 stage 0 is WAITING behind the 5-pair FIFO window,
+    // and pair #1 stage > 0 is LOCKED behind stage 0.
+    const createdShoes: Array<{ shoeId: string }> = [];
+    for (let i = 0; i < 6; i += 1) {
+      const res = engine.createOrderWithShoes('acc_admin', {
+        customerName: `Customer ${i + 1}`,
+        deadlineHours: 48,
+        shoes: [makeShoe('REGLUE', `Nike ${i + 1}`)],
+        billing: makeBilling(120_000),
+      });
+      createdShoes.push({ shoeId: res.shoes[0].id });
+    }
+
+    const snap1 = engine.getFullSnapshot();
+    const adminMember = snap1.members.find((m) => m.active && m.role === 'ADMIN')!;
+    const nonOwners = snap1.members.filter((m) => m.active && m.role !== 'OWNER');
+    const techMember = snap1.members.find((m) => m.active && m.role === 'TECHNICIAN')!;
+    assert.ok(adminMember && nonOwners.length >= 2 && techMember);
+    const techObj =
+      snap1.technicians.find((t) => t.id === techMember.linkedTechnicianId && t.active) ??
+      snap1.technicians.find((t) => t.active)!;
+
+    const firstShoeTasks = snap1.assignments
+      .filter((a) => a.shoeId === createdShoes[0].shoeId)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    assert.ok(firstShoeTasks.length >= 2);
+    const lockedStage = firstShoeTasks[1];
+    assert.equal(lockedStage.status, 'LOCKED');
+
+    const sixthShoeStage0 = snap1.assignments
+      .filter((a) => a.shoeId === createdShoes[5].shoeId)
+      .sort((a, b) => a.stageOrder - b.stageOrder)[0];
+    assert.equal(sixthShoeStage0.status, 'WAITING');
+
+    // Hold shoe #6 first
+    engine.supervisorHoldRelease({
+      actorId: adminMember.id,
+      shoeId: createdShoes[5].shoeId,
+      queueStatus: 'HOLD',
+      reason: 'Menunggu konfirmasi customer',
+    });
+
+    // Non-Owner roles (ADMIN, QC_INSPECTOR, TECHNICIAN) must be rejected with 403
+    for (const nonOwner of nonOwners) {
+      assert.throws(
+        () =>
+          engine.ownerUnlockQueueLock({
+            actorId: nonOwner.id,
+            assignmentId: lockedStage.id,
+            reason: 'Unauthorized attempt',
+          }),
+        (err: unknown) => err instanceof QueueEngineError && err.statusCode === 403 && err.code === 'FORBIDDEN_OWNER_ONLY'
+      );
+    }
+
+    // Owner unlocks sequential LOCKED stage on pair #1
+    const unlockLockedRes = engine.ownerUnlockQueueLock({
+      actorId: 'acc_owner',
+      assignmentId: lockedStage.id,
+      reason: 'Kerjakan paralel prioritas Owner',
+    });
+    const unlockedStageAfter = unlockLockedRes.assignments.find((a) => a.id === lockedStage.id);
+    assert.ok(unlockedStageAfter);
+    assert.equal(unlockedStageAfter.status, 'READY');
+    assert.equal(unlockedStageAfter.ownerForceUnlocked, true);
+    assert.equal(unlockedStageAfter.ownerUnlockedById, 'acc_owner');
+
+    // Technician can now claim the Owner-unlocked stage even though prior stage is not APPROVED
+    const claimLockedRes = engine.claimStageTask({
+      actorId: techMember.id,
+      assignmentId: lockedStage.id,
+      technicianId: techObj.id,
+    });
+    assert.equal(claimLockedRes.assignment.status, 'CLAIMED');
+
+    // Owner unlocks WAITING (>5 FIFO) & HOLD stage on pair #6
+    const unlockWaitingRes = engine.ownerUnlockQueueLock({
+      actorId: 'acc_owner',
+      assignmentId: sixthShoeStage0.id,
+      reason: 'Pelanggan sudah konfirmasi & VIP',
+    });
+    const sixthShoeAfter = unlockWaitingRes.shoes.find((s) => s.id === createdShoes[5].shoeId);
+    const sixthTaskAfter = unlockWaitingRes.assignments.find((a) => a.id === sixthShoeStage0.id);
+    assert.equal(sixthShoeAfter?.queueStatus, 'ACTIVE');
+    assert.equal(sixthTaskAfter?.status, 'READY');
+    assert.equal(sixthTaskAfter?.ownerForceUnlocked, true);
+
+    // Technician can claim pair #6 stage 0 despite 5-pair FIFO window being full
+    const claimSixthRes = engine.claimStageTask({
+      actorId: techMember.id,
+      assignmentId: sixthShoeStage0.id,
+      technicianId: techObj.id,
+    });
+    assert.equal(claimSixthRes.assignment.status, 'CLAIMED');
+  } finally {
+    engine.close();
+  }
+});
+
+test('TEST 17: Custom workflow template category, templateId binding, and percentage-based wage (Reglue Minor 40% dari harga)', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const now = Date.now();
+    // Global policy remains TECHNICIAN_BASED (Rp20.000 flat) to verify per-template PERCENT_OF_PRICE still overrides cleanly
+    const initSnap = engine.getFullSnapshot();
+    assert.equal(initSnap.settings.wagePolicyMethod, 'TECHNICIAN_BASED');
+
+    // 1. Create custom template "Reglue Minor" with custom categoryName & 40% wage split equally across 2 stages
+    const reglueMinorTplId = 'tpl_reglue_minor_test';
+    const afterTplSave = engine.saveServiceTemplate(
+      'acc_owner',
+      {
+        id: reglueMinorTplId,
+        code: 'REGLUE',
+        categoryName: 'Reglue Minor',
+        name: 'Reglue Minor',
+        description: 'Reglue ringan dengan upah 40% dari harga layanan',
+        wageCalculationMode: 'PERCENT_OF_PRICE',
+        wagePricePct: 40,
+        wagePctSplitMode: 'EQUAL',
+        version: 1,
+        active: true,
+        stageConfigs: [
+          {
+            stageCode: 'CLEAN_PREP',
+            name: 'Pembersihan & Amplas Ringan',
+            description: 'Bersihkan area lem lepas',
+            orderIndex: 0,
+            tariffRp: 0,
+            tariffPct: 20,
+            estimatedMinutes: 20,
+            requiredSkill: 'REGLUE',
+            requirePhotoBefore: true,
+            requirePhotoProcess: false,
+            requirePhotoAfter: false,
+            requireQc: false,
+            active: true,
+          },
+          {
+            stageCode: 'BOND_PRESS',
+            name: 'Bonding & Pressing Minor',
+            description: 'Lem dan press ulang bagian terlepas',
+            orderIndex: 1,
+            tariffRp: 0,
+            tariffPct: 20,
+            estimatedMinutes: 30,
+            requiredSkill: 'REGLUE',
+            requirePhotoBefore: false,
+            requirePhotoProcess: false,
+            requirePhotoAfter: true,
+            requireQc: true,
+            active: true,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      },
+      true
+    );
+
+    const savedTpl = afterTplSave.templates.find((t) => t.id === reglueMinorTplId);
+    assert.ok(savedTpl, 'Template Reglue Minor harus tersimpan');
+    assert.equal(savedTpl.categoryName, 'Reglue Minor');
+    assert.equal(savedTpl.wageCalculationMode, 'PERCENT_OF_PRICE');
+    assert.equal(savedTpl.wagePricePct, 40);
+
+    // 2. Bind a catalog item specifically to this templateId via syncNonQueueCollections
+    const customCatItem = {
+      catalogCode: 'REGLUE_MINOR_CAT',
+      displayName: 'Reglue Minor',
+      groupName: 'Reglue & Repair',
+      financialCategory: 'REPAIR_STRUCTURAL' as const,
+      workshopServiceCode: 'REGLUE' as const,
+      templateId: reglueMinorTplId,
+      defaultPosPriceRp: 100_000,
+      defaultDirectMaterialCostRp: 15_000,
+      inventoryUsageQty: 0,
+      active: true,
+      sortOrder: 99,
+    };
+    engine.syncNonQueueCollections('acc_owner', {
+      catalogItems: [...afterTplSave.catalogItems, customCatItem],
+    });
+
+    // 3. Create POS order for Reglue Minor at Rp100.000 (40% = Rp40.000 total => Rp20.000 + Rp20.000)
+    // Wait: test with Rp125.000 too? Even better, Rp110.000 => 40% = Rp44.000 (Rp22.000 + Rp22.000), clearly distinct from Rp20.000 flat!
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Pelanggan Reglue Minor',
+      deadlineDays: 3,
+      shoes: [
+        {
+          brand: 'Nike',
+          model: 'Air Force 1',
+          color: 'White',
+          material: 'Leather',
+          serviceCode: 'REGLUE',
+          templateId: reglueMinorTplId,
+          initialConditionNotes: 'Lem sol depan terbuka sedikit',
+          serviceCatalogCode: 'REGLUE_MINOR_CAT',
+          catalogDisplayName: 'Reglue Minor',
+          financialCategory: 'REPAIR_STRUCTURAL',
+          posPriceRp: 110_000,
+          directMaterialCostRp: 15_000,
+          inventoryUsageQty: 0,
+        },
+      ],
+      billing: makeBilling(110_000),
+    });
+
+    const shoe = created.shoes[0];
+    assert.equal(shoe.templateId, reglueMinorTplId, 'Sepatu harus terikat ke template Reglue Minor, bukan template REGLUE pertama');
+    const shoeAssignments = created.snapshot.assignments
+      .filter((a) => a.shoeId === shoe.id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    assert.equal(shoeAssignments.length, 2, 'Harus menggunakan 2 tahap dari template Reglue Minor (bukan 3 tahap Reglue standar)');
+    assert.equal(shoeAssignments[0].wageSnapshotRp, 22_000);
+    assert.equal(shoeAssignments[1].wageSnapshotRp, 22_000);
+    assert.equal(shoeAssignments[0].wageSourceMode, 'PERCENT_OF_PRICE');
+    assert.equal(shoeAssignments[0].wagePercentSnapshot, 20);
+
+    // 4. Complete stage 0 (auto-QC) and stage 1 (QC Approve) and verify earnings match 40% (Rp44.000 total)
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: shoeAssignments[0].id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: shoeAssignments[0].id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', shoeAssignments[0].id, 'Prep selesai');
+
+    // Stage 1 is now READY
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: shoeAssignments[1].id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: shoeAssignments[1].id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', shoeAssignments[1].id, 'Pressing selesai');
+    const afterQc = engine.qcDecision({
+      actorId: 'acc_admin',
+      assignmentId: shoeAssignments[1].id,
+      approved: true,
+      notes: 'QC OK',
+    });
+
+    const shoeEarnings = afterQc.earnings.filter((e) => e.shoeId === shoe.id);
+    assert.equal(shoeEarnings.length, 2);
+    const totalEarnedRp = shoeEarnings.reduce((sum, e) => sum + e.amountRp, 0);
+    assert.equal(totalEarnedRp, 44_000, 'Total upah teknisi wajib tepat 40% x Rp110.000 = Rp44.000');
+    assert.ok(shoeEarnings.every((e) => e.wageMethod === 'PERCENTAGE_OF_PRICE'));
+
+    // 5. Verify updating template percentage to 50% syncs unapproved active order assignments, leaving approved intact
+    const order2 = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Pelanggan Sync Persen',
+      deadlineDays: 3,
+      shoes: [
+        {
+          brand: 'Vans',
+          model: 'Old Skool',
+          color: 'Black',
+          material: 'Canvas',
+          serviceCode: 'REGLUE',
+          templateId: reglueMinorTplId,
+          initialConditionNotes: 'Sidewall terkelupas',
+          serviceCatalogCode: 'REGLUE_MINOR_CAT',
+          catalogDisplayName: 'Reglue Minor',
+          financialCategory: 'REPAIR_STRUCTURAL',
+          posPriceRp: 100_000,
+          directMaterialCostRp: 15_000,
+          inventoryUsageQty: 0,
+        },
+      ],
+      billing: makeBilling(100_000),
+    });
+
+    const updatedSnap = engine.saveServiceTemplate(
+      'acc_owner',
+      {
+        ...savedTpl,
+        wagePricePct: 50,
+      },
+      true
+    );
+    const order2Assignments = updatedSnap.assignments
+      .filter((a) => a.shoeId === order2.shoes[0].id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    assert.equal(
+      order2Assignments.reduce((s, a) => s + a.wageSnapshotRp, 0),
+      50_000,
+      'Sinkronisasi persentase 50% pada harga Rp100.000 harus menghasilkan total Rp50.000'
+    );
+
+    // 6. Delete custom template cleans up catalog templateId reference cleanly
+    const afterDelSnap = engine.deleteServiceTemplate('acc_owner', reglueMinorTplId);
+    assert.ok(!afterDelSnap.templates.some((t) => t.id === reglueMinorTplId));
+    const catAfterDel = afterDelSnap.catalogItems.find((c) => c.catalogCode === 'REGLUE_MINOR_CAT');
+    assert.equal(catAfterDel?.templateId ?? null, null);
+  } finally {
+    engine.close();
+  }
+});
+
+
 
 

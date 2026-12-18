@@ -10,15 +10,18 @@ import {
   CheckCheck,
   CheckCircle2,
   ClipboardList,
+  Coffee,
   Compass,
   Crown,
   DollarSign,
+  FileSpreadsheet,
   FileText,
   GitBranch,
   Home,
   Layers,
   ListChecks,
   LogOut,
+  MapPin,
   Menu,
   Moon,
   Package,
@@ -103,6 +106,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     }
     return {
       ops: true,
+      hris_kas: true,
       sop_center: true,
       pos_crm: true,
       catalog_team: false,
@@ -153,21 +157,37 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     [state.marketingCampaigns, state.marketingRecommendations]
   );
   const sopDocumentCount = useMemo(() => (state.sopDocuments ?? []).length, [state.sopDocuments]);
+  const pendingHrReviews = useMemo(
+    () =>
+      (state.attendanceLeaves ?? []).filter((l) => l.status === 'PENDING').length +
+      (state.attendanceCorrections ?? []).filter((c) => c.status === 'PENDING').length +
+      (state.attendancePenalties ?? []).filter((p) => p.status === 'DISPUTED' || p.status === 'PENDING_REVIEW').length +
+      (state.attendanceRecords ?? []).filter((r) => r.approvalStatus === 'PENDING').length,
+    [state.attendanceCorrections, state.attendanceLeaves, state.attendancePenalties, state.attendanceRecords]
+  );
+  const pendingKasRequests = useMemo(
+    () => (state.kasDapurExpenseRequests ?? []).filter((r) => r.status === 'PENDING').length,
+    [state.kasDapurExpenseRequests]
+  );
+  const canViewKasDapur =
+    isManager ||
+    Boolean(state.kasDapurSettings?.technicianCanViewSummary) ||
+    Boolean(state.kasDapurSettings?.technicianCanSubmitRequest);
 
   const primaryBottomTabs: NavEntry[] = isManager
     ? [
         { id: 'dashboard', label: 'Beranda', icon: <Home className="h-4 w-4" /> },
         { id: 'production_queue', label: 'Antrean FIFO', icon: <Workflow className="h-4 w-4" />, badge: readyQueueCount },
-        { id: 'production_control_center', label: 'Control', icon: <Sliders className="h-4 w-4" />, badge: pendingHoldCount },
-        { id: 'qc', label: 'QC', icon: <CheckCircle2 className="h-4 w-4" />, badge: pendingQcCount },
+        { id: 'hr_management', label: 'Absensi', icon: <Users className="h-4 w-4" />, badge: pendingHrReviews },
+        { id: 'kas_dapur', label: 'Kas Dapur', icon: <Coffee className="h-4 w-4" />, badge: pendingKasRequests },
         { id: 'finance', label: 'Keuangan', icon: <Wallet className="h-4 w-4" /> },
       ]
     : [
         { id: 'production_queue', label: 'Antrean', icon: <Workflow className="h-4 w-4" />, badge: readyQueueCount },
         { id: 'tasks', label: 'Tugas', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
         { id: 'dashboard', label: 'Beranda', icon: <Home className="h-4 w-4" /> },
+        { id: 'absensi_saya', label: 'Absen GPS', icon: <MapPin className="h-4 w-4" /> },
         { id: 'finance', label: 'Upah', icon: <Wallet className="h-4 w-4" /> },
-        { id: 'audit_profile', label: 'Akun', icon: <ShieldCheck className="h-4 w-4" /> },
       ];
 
   const navGroups: NavGroup[] = useMemo(() => {
@@ -184,6 +204,39 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           { id: 'waiting_list', label: 'Waiting List Tahap', icon: <ListChecks className="h-4 w-4" />, badge: readyQueueCount },
           { id: 'tasks', label: 'Daftar Tugas Kerja', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
           ...(!isManager ? [{ id: 'finance' as AppScreenId, label: 'Upah & Riwayat', icon: <Wallet className="h-4 w-4" /> }] : []),
+        ],
+      },
+      {
+        key: 'hris_kas',
+        label: 'HRIS, Absensi & Kas Dapur',
+        defaultOpen: true,
+        items: [
+          ...(!isOwner
+            ? [{ id: 'absensi_saya' as AppScreenId, label: 'Absensi Saya (GPS)', icon: <MapPin className="h-4 w-4 text-emerald-500" /> }]
+            : []),
+          {
+            id: 'hr_management',
+            label: 'HRIS & GPS Center',
+            icon: <Users className="h-4 w-4 text-sky-500" />,
+            badge: pendingHrReviews,
+            managerOnly: true,
+          },
+          ...(canViewKasDapur
+            ? [
+                {
+                  id: 'kas_dapur' as AppScreenId,
+                  label: 'Kas Dapur & Internal',
+                  icon: <Coffee className="h-4 w-4 text-amber-500" />,
+                  badge: pendingKasRequests,
+                },
+              ]
+            : []),
+          {
+            id: 'report_center',
+            label: 'Pusat Ekspor (PDF/Excel)',
+            icon: <FileSpreadsheet className="h-4 w-4 text-purple-500" />,
+            managerOnly: true,
+          },
         ],
       },
       {
@@ -280,7 +333,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         }),
       }))
       .filter((g) => g.items.length > 0);
-  }, [activeTaskCount, isManager, isOwner, openAnomalyCount, pendingHoldCount, pendingMarketingCount, pendingQcCount, readyQueueCount, reorderCount, sopDocumentCount]);
+  }, [activeTaskCount, canViewKasDapur, isManager, isOwner, openAnomalyCount, pendingHoldCount, pendingHrReviews, pendingKasRequests, pendingMarketingCount, pendingQcCount, readyQueueCount, reorderCount, sopDocumentCount]);
 
   const toggleGroup = (key: string) => {
     setOpenGroups((prev) => {

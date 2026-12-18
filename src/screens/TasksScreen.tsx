@@ -26,6 +26,7 @@ import {
   TransitionFlagDot,
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
+import { SmartMediaImage } from '../components/SmartMediaImage';
 import { useReShoes } from '../store/ReShoesContext';
 import {
   Order,
@@ -40,7 +41,6 @@ import {
 import {
   buildStageWhatsAppMessage,
   buildWaMeUrl,
-  compressImageFileToDataUrl,
   formatLiveCountdown,
   formatRupiah,
   getDeadlineCardTheme,
@@ -54,7 +54,7 @@ export const TasksScreen: React.FC = () => {
     activeTechnician,
     isManager,
     startAssignment,
-    uploadWorkPhoto,
+    stageAndUploadWorkPhoto,
     submitToQc,
     reassignAssignment,
     requestHold,
@@ -67,7 +67,14 @@ export const TasksScreen: React.FC = () => {
   const [scopeFilter, setScopeFilter] = useState<'ACTIVE' | 'REWORK' | 'ALL'>('ACTIVE');
   const [notesDraft, setNotesDraft] = useState<Record<string, string>>({});
   const [qrShoe, setQrShoe] = useState<Shoe | null>(null);
-  const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{
+    url: string;
+    photoId?: string | null;
+    thumbnailUrl?: string | null;
+    mediumUrl?: string | null;
+    originalUrl?: string | null;
+    caption?: string;
+  } | null>(null);
   const [reassignTarget, setReassignTarget] = useState<WorkAssignment | null>(null);
   const [waModalTask, setWaModalTask] = useState<WorkAssignment | null>(null);
   const [waDraftBody, setWaDraftBody] = useState('');
@@ -131,12 +138,15 @@ export const TasksScreen: React.FC = () => {
     if (uploadingPhotoKey) return;
     setUploadingPhotoKey(key);
     try {
-      const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
-      await uploadWorkPhoto({
+      const asg = state.assignments.find((a) => a.id === assignmentId);
+      await stageAndUploadWorkPhoto({
         assignmentId,
+        shoeId: asg?.shoeId ?? null,
+        shoeCode: asg?.shoeCode ?? null,
+        orderId: asg?.orderId ?? '',
+        transactionId: asg?.orderNumber || asg?.orderId || '',
         photoType,
-        imageDataUrl: dataUrl,
-        fileSizeBytes: sizeBytes,
+        file,
         caption: PHOTO_TYPE_LABELS[photoType],
       });
     } catch (err) {
@@ -415,10 +425,29 @@ export const TasksScreen: React.FC = () => {
                         <button
                           key={ph.id}
                           type="button"
-                          onClick={() => setLightbox({ url: ph.imageDataUrl, caption: `${ph.photoType} • ${ph.shoeCode}` })}
+                          onClick={() =>
+                            setLightbox({
+                              url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
+                              photoId: ph.photoId ?? ph.id,
+                              thumbnailUrl: ph.thumbnailUrl,
+                              mediumUrl: ph.mediumUrl,
+                              originalUrl: ph.originalUrl,
+                              caption: `${ph.photoType} • ${ph.shoeCode}`,
+                            })
+                          }
                           className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                         >
-                          <img src={ph.imageDataUrl} alt={ph.photoType} loading="lazy" className="h-full w-full object-cover" />
+                          <SmartMediaImage
+                            photoId={ph.photoId ?? ph.id}
+                            src={ph.imageDataUrl}
+                            thumbnailUrl={ph.thumbnailUrl}
+                            mediumUrl={ph.mediumUrl}
+                            originalUrl={ph.originalUrl}
+                            variant="THUMBNAIL"
+                            uploadStatus={ph.uploadStatus}
+                            alt={ph.photoType}
+                            className="h-full w-full object-cover"
+                          />
                           <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-bold text-white">
                             {ph.photoType}
                           </span>
@@ -492,6 +521,10 @@ export const TasksScreen: React.FC = () => {
       />
       <FullScreenPhotoModal
         imageUrl={lightbox?.url ?? null}
+        photoId={lightbox?.photoId}
+        thumbnailUrl={lightbox?.thumbnailUrl}
+        mediumUrl={lightbox?.mediumUrl}
+        originalUrl={lightbox?.originalUrl}
         caption={lightbox?.caption}
         onClose={() => setLightbox(null)}
       />

@@ -9,6 +9,7 @@ import {
   SectionHeader,
   StatusBadge,
 } from '../components/SharedComponents';
+import { SmartMediaImage } from '../components/SmartMediaImage';
 import { useReShoes } from '../store/ReShoesContext';
 import {
   REWORK_DEFECT_LABELS,
@@ -28,7 +29,14 @@ export const QualityControlScreen: React.FC = () => {
   const [extraMaterialCostRp, setExtraMaterialCostRp] = useState(0);
   const [extraLaborCostRp, setExtraLaborCostRp] = useState(0);
   const [busyQcAction, setBusyQcAction] = useState<'APPROVE' | 'REJECT' | null>(null);
-  const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{
+    url: string;
+    photoId?: string | null;
+    thumbnailUrl?: string | null;
+    mediumUrl?: string | null;
+    originalUrl?: string | null;
+    caption?: string;
+  } | null>(null);
 
   const shoesById = useMemo(() => {
     const map = new Map<string, Shoe>();
@@ -124,10 +132,29 @@ export const QualityControlScreen: React.FC = () => {
                       <button
                         key={ph.id}
                         type="button"
-                        onClick={() => setLightbox({ url: ph.imageDataUrl, caption: `${ph.photoType} • ${ph.shoeCode}` })}
+                        onClick={() =>
+                          setLightbox({
+                            url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
+                            photoId: ph.photoId ?? ph.id,
+                            thumbnailUrl: ph.thumbnailUrl,
+                            mediumUrl: ph.mediumUrl,
+                            originalUrl: ph.originalUrl,
+                            caption: `${ph.photoType} • ${ph.shoeCode}`,
+                          })
+                        }
                         className="relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                       >
-                        <img src={ph.imageDataUrl} alt={ph.photoType} loading="lazy" className="h-full w-full object-cover" />
+                        <SmartMediaImage
+                          photoId={ph.photoId ?? ph.id}
+                          src={ph.imageDataUrl}
+                          thumbnailUrl={ph.thumbnailUrl}
+                          mediumUrl={ph.mediumUrl}
+                          originalUrl={ph.originalUrl}
+                          variant="MEDIUM"
+                          uploadStatus={ph.uploadStatus}
+                          alt={ph.photoType}
+                          className="h-full w-full object-cover"
+                        />
                         <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1 text-[9px] font-bold text-white">
                           {ph.photoType}
                         </span>
@@ -352,6 +379,10 @@ export const QualityControlScreen: React.FC = () => {
 
       <FullScreenPhotoModal
         imageUrl={lightbox?.url ?? null}
+        photoId={lightbox?.photoId}
+        thumbnailUrl={lightbox?.thumbnailUrl}
+        mediumUrl={lightbox?.mediumUrl}
+        originalUrl={lightbox?.originalUrl}
         caption={lightbox?.caption}
         onClose={() => setLightbox(null)}
       />

@@ -1,4 +1,4 @@
-import type { AppRole, SopDocumentCategory, SopDriveFileType } from '../types/models';
+import type { AppRole, SopDocumentCategory, SopDriveFileType } from '../types/models.ts';
 
 export interface ParsedGoogleDriveUrl {
   valid: boolean;

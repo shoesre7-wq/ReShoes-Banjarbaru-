@@ -106,6 +106,15 @@ export async function signOutGoogleWorkspace(): Promise<void> {
   await signOut(auth);
 }
 
+export function getInMemoryGoogleAccessToken(): string | null {
+  return memoryAccessToken;
+}
+
+export function clearInMemoryGoogleAccessToken(): void {
+  memoryAccessToken = null;
+  notifyWorkspaceTokenChanged();
+}
+
 async function ensureAccessToken(interactive = false): Promise<string> {
   if (memoryAccessToken) return memoryAccessToken;
   if (!interactive) {

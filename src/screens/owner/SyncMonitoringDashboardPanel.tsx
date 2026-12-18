@@ -1,0 +1,718 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Cloud,
+  Database,
+  HardDrive,
+  Image as ImageIcon,
+  Layers,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Trash2,
+  UploadCloud,
+  Wifi,
+  XCircle,
+} from 'lucide-react';
+import {
+  EmptyStateCard,
+  KpiMetricCard,
+  ReShoesCard,
+  ResponsiveSvgChart,
+  StatusBadge,
+  type BadgeTone,
+  type SvgChartDatum,
+} from '../../components/SharedComponents';
+import { useReShoes } from '../../store/ReShoesContext';
+import type { MediaUploadStatus, SyncDashboardSummary, SyncHealthColor } from '../../types/models';
+import { formatDateTime } from '../../utils/formatters';
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function getHealthTone(color: SyncHealthColor): BadgeTone {
+  if (color === 'GREEN') return 'success';
+  if (color === 'YELLOW') return 'warning';
+  return 'error';
+}
+
+function getUploadStatusTone(status: MediaUploadStatus): BadgeTone {
+  switch (status) {
+    case 'COMPLETED':
+      return 'success';
+    case 'UPLOADING':
+    case 'WAITING_UPLOAD':
+      return 'info';
+    case 'RETRYING':
+    case 'LOCAL_PENDING':
+      return 'warning';
+    case 'FAILED':
+      return 'error';
+    case 'CANCELLED':
+    default:
+      return 'neutral';
+  }
+}
+
+export const SyncMonitoringDashboardPanel: React.FC = () => {
+  const {
+    fetchSyncDashboard,
+    offlineSyncStatus,
+    driveStagingStatus,
+    connectGoogleDriveForSync,
+    triggerDeltaSync,
+    retryMediaUploads,
+    cancelQueuedMediaUpload,
+    clearLocalMediaCache,
+    showToast,
+  } = useReShoes();
+
+  const [summary, setSummary] = useState<SyncDashboardSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [retryingNow, setRetryingNow] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+
+  const loadDashboard = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const res = await fetchSyncDashboard();
+        if (res.ok && res.summary) {
+          setSummary(res.summary);
+          setErrorMsg(null);
+        } else {
+          setErrorMsg(res.error || 'Gagal memuat metrik sync & media.');
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat metrik sync & media.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fetchSyncDashboard]
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetchSyncDashboard()
+      .then((res) => {
+        if (!active) return;
+        if (res.ok && res.summary) {
+          setSummary(res.summary);
+          setErrorMsg(null);
+        } else {
+          setErrorMsg(res.error || 'Gagal memuat metrik sync & media.');
+        }
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat metrik sync & media.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [fetchSyncDashboard]);
+
+  const handleManualDeltaSync = async () => {
+    setSyncingNow(true);
+    try {
+      const res = await triggerDeltaSync(true, 'MANUAL');
+      if (res.ok) {
+        showToast(
+          `Delta sync selesai: ${res.changesApplied} perubahan diterapkan (cursor #${res.latestCursor}).`,
+          'success'
+        );
+      }
+      await loadDashboard(true);
+    } finally {
+      setSyncingNow(false);
+    }
+  };
+
+  const handleRetryUploads = async () => {
+    setRetryingNow(true);
+    try {
+      await retryMediaUploads();
+      await loadDashboard(true);
+    } finally {
+      setRetryingNow(false);
+    }
+  };
+
+  const handleClearCache = async () => {
+    setClearingCache(true);
+    try {
+      await clearLocalMediaCache();
+      await loadDashboard(true);
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleCancelQueueItem = async (photoId: string) => {
+    setCancellingId(photoId);
+    try {
+      await cancelQueuedMediaUpload(photoId);
+      await loadDashboard(true);
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
+  const hourlyChartData: SvgChartDatum[] = useMemo(() => {
+    if (!summary) return [];
+    return summary.hourlyTransferSeries.map((pt) => ({
+      label: pt.label,
+      value: pt.changes,
+      secondaryValue: Math.round(pt.bytesKb),
+    }));
+  }, [summary]);
+
+  const uploadQueueChartData: SvgChartDatum[] = useMemo(() => {
+    if (!summary) return [];
+    const ms = summary.mediaStats;
+    return [
+      { label: 'COMPLETED', value: ms.completedCount, color: '#22C55E' },
+      { label: 'WAITING / LOCAL', value: ms.waitingUploadCount + ms.localPendingCount, color: '#38BDF8' },
+      { label: 'UPLOADING / RETRY', value: ms.uploadingCount + ms.retryingCount, color: '#F59E0B' },
+      { label: 'FAILED', value: ms.failedCount, color: '#EF4444' },
+      { label: 'CANCELLED', value: ms.cancelledCount, color: '#94A3B8' },
+    ];
+  }, [summary]);
+
+  if (loading && !summary) {
+    return (
+      <ReShoesCard className="flex items-center justify-center py-12 text-xs text-[var(--text-secondary)]">
+        <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
+        Memuat telemetri Delta Sync &amp; Media Storage...
+      </ReShoesCard>
+    );
+  }
+
+  if (!summary && errorMsg) {
+    return (
+      <EmptyStateCard
+        icon={<ShieldAlert className="h-6 w-6" />}
+        title="Telemetri Sync Belum Tersedia"
+        subtitle={errorMsg}
+        action={
+          <button
+            type="button"
+            onClick={() => void loadDashboard()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Coba Muat Ulang
+          </button>
+        }
+      />
+    );
+  }
+
+  if (!summary) return null;
+
+  const activeQueueCount =
+    summary.mediaStats.waitingUploadCount +
+    summary.mediaStats.localPendingCount +
+    summary.mediaStats.uploadingCount +
+    summary.mediaStats.retryingCount;
+
+  const localQueueItems = offlineSyncStatus?.queueItems ?? [];
+  const localOutboxItems = offlineSyncStatus?.outboxItems ?? [];
+
+  return (
+    <div className="space-y-4">
+      {/* 1. Health Banner + Action Controls */}
+      <ReShoesCard className="space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge label={summary.healthStatus} tone={getHealthTone(summary.healthStatus)} />
+              <h3 className="text-sm font-extrabold text-[var(--text-primary)]">{summary.healthLabel}</h3>
+            </div>
+            <p className="text-xs text-[var(--text-secondary)]">{summary.healthReason}</p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1">
+                <Database className="h-3.5 w-3.5" />
+                {summary.databaseStats.engine} ({summary.databaseStats.walMode ? 'WAL aktif' : 'Journal standar'})
+              </span>
+              <span className="font-mono-num tabular-nums">
+                {summary.databaseStats.indexesCount} indeks aktif
+              </span>
+              <span className="font-mono-num tabular-nums">
+                Ukuran DB: {formatBytes(summary.databaseStats.dbSizeBytes)}
+              </span>
+              <span className="font-mono-num tabular-nums">
+                Base64 inline tersisa: {summary.databaseStats.inlineBase64PhotosRemaining}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={syncingNow}
+              onClick={() => void handleManualDeltaSync()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-2 text-xs font-bold text-[var(--text-inverted)] disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingNow ? 'animate-spin' : ''}`} />
+              Jalankan Delta Sync
+            </button>
+            <button
+              type="button"
+              disabled={retryingNow}
+              onClick={() => void handleRetryUploads()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-bold hover:border-[var(--border-strong)] disabled:opacity-60"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-[var(--warning)]" />
+              Retry Upload Gagal
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadDashboard()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-bold hover:border-[var(--border-strong)]"
+            >
+              <Activity className="h-3.5 w-3.5 text-[var(--info)]" />
+              Muat Ulang Metrik
+            </button>
+            <button
+              type="button"
+              disabled={clearingCache}
+              onClick={() => void handleClearCache()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-bold hover:border-[var(--border-strong)] disabled:opacity-60"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-[var(--error)]" />
+              Bersihkan Cache Media (LRU)
+            </button>
+          </div>
+        </div>
+      </ReShoesCard>
+
+      {/* 2. 4 KPI Summary Cards */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <KpiMetricCard
+          title="Cursor Sinkronisasi"
+          value={`#${summary.latestCursor.toLocaleString('id-ID')}`}
+          subtitle={`${summary.last24hChangesCount.toLocaleString('id-ID')} delta (24 jam) · ${summary.totalChangesLogged.toLocaleString('id-ID')} total`}
+          accent="info"
+          icon={<Layers className="h-4 w-4" />}
+        />
+        <KpiMetricCard
+          title="Efisiensi Bandwidth Media"
+          value={`${summary.mediaStats.bandwidthSavedPct.toFixed(1)}%`}
+          subtitle={`Thumb ${formatBytes(summary.mediaStats.totalThumbnailBytes)} + Med ${formatBytes(summary.mediaStats.totalMediumBytes)} vs Orig ${formatBytes(summary.mediaStats.totalOriginalBytes)}`}
+          accent="success"
+          icon={<ImageIcon className="h-4 w-4" />}
+        />
+        <KpiMetricCard
+          title="Latensi Sync (Avg / P95)"
+          value={`${Math.round(summary.avgSyncDurationMs)} ms`}
+          subtitle={`P95: ${Math.round(summary.p95SyncDurationMs)} ms · Transfer 24j: ${formatBytes(summary.totalBytesTransferred24h)}`}
+          accent="gold"
+          icon={<Wifi className="h-4 w-4" />}
+        />
+        <KpiMetricCard
+          title="Antrean Upload & Drive"
+          value={`${summary.mediaStats.completedCount} / ${summary.mediaStats.totalAssets}`}
+          subtitle={`Drive: ${summary.mediaStats.driveSyncedCount} · Aktif: ${activeQueueCount} · Gagal: ${summary.mediaStats.failedCount}`}
+          accent={summary.mediaStats.failedCount > 0 ? 'error' : 'success'}
+          icon={<UploadCloud className="h-4 w-4" />}
+        />
+      </div>
+
+      {/* 3. Visual Charts */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ResponsiveSvgChart
+          title="Volume Perubahan & Transfer 24 Jam"
+          subtitle="Jumlah delta record per jam vs payload transfer (KB)"
+          type="bar"
+          data={hourlyChartData}
+          primaryLabel="Perubahan (records)"
+          secondaryLabel="Payload (KB)"
+          primaryColor="#FACC15"
+          secondaryColor="#38BDF8"
+          isCurrency={false}
+        />
+        <ResponsiveSvgChart
+          title="Distribusi Status Antrean Media"
+          subtitle={`Deduplikasi SHA-256 hemat ${summary.mediaStats.deduplicatedCount} upload identik`}
+          type="horizontal_bar"
+          data={uploadQueueChartData}
+          isCurrency={false}
+        />
+      </div>
+
+      {/* 4. Pipeline Flow Diagram */}
+      <ReShoesCard className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+              Alur Sync &amp; Media Enterprise (6 Pengguna)
+            </h4>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              Transaksi terpisah dari upload foto sehingga kasir &amp; teknisi tidak menunggu file besar selesai diunggah.
+            </p>
+          </div>
+          <span className="font-mono-num text-[11px] font-semibold text-[var(--text-muted)]">
+            Device Lokal: {offlineSyncStatus?.deviceId ?? '-'} (Cursor #{offlineSyncStatus?.lastAppliedCursor ?? 0})
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+          {[
+            {
+              step: '1. Client 3-Tier & Outbox',
+              detail: 'Kompres JPEG (Thumb 20-50 KB, Med 100-300 KB, Orig) + SHA-256 hash',
+            },
+            {
+              step: '2. IndexedDB Queue',
+              detail: `${localQueueItems.length} antrean media · ${offlineSyncStatus?.pendingMutationsCount ?? 0} mutasi offline`,
+            },
+            {
+              step: '3. Delta & OCC Guard',
+              detail: `Cursor #${summary.latestCursor} + optimistic version lock`,
+            },
+            {
+              step: '4. SQLite WAL + Storage',
+              detail: `${summary.databaseStats.ordersCount} order · ${summary.mediaStats.totalAssets} media (${summary.mediaStats.driveSyncedCount} di Drive)`,
+            },
+            {
+              step: '5. Broadcast 6 Perangkat',
+              detail: 'WebSocket push delta cursor real-time ke Owner, Admin & 4 Teknisi',
+            },
+          ].map((node) => (
+            <div
+              key={node.step}
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs"
+            >
+              <div className="font-bold text-[var(--text-primary)]">{node.step}</div>
+              <div className="mt-1 text-[11px] leading-snug text-[var(--text-secondary)]">{node.detail}</div>
+            </div>
+          ))}
+        </div>
+      </ReShoesCard>
+
+      {/* 5. Google Drive Status & Local IndexedDB Queue */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ReShoesCard className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Cloud className="h-4 w-4 text-[var(--info)]" />
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                Google Drive Media Engine
+              </h4>
+            </div>
+            <StatusBadge
+              label={driveStagingStatus.driveConnected ? 'Drive Sesi Terhubung' : 'Mode Server Private Store'}
+              tone={driveStagingStatus.driveConnected ? 'success' : 'warning'}
+            />
+          </div>
+
+          <div className="space-y-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 text-xs">
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--text-secondary)]">Hierarki Folder Drive</span>
+              <span className="font-mono-num text-right font-semibold text-[var(--text-primary)]">
+                {summary.googleDriveStatus.folderHierarchy}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--text-secondary)]">Mekanisme Autentikasi</span>
+              <span className="text-right font-semibold text-[var(--text-primary)]">
+                {summary.googleDriveStatus.authMode}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--text-secondary)]">Aset Tersinkron ke Drive</span>
+              <span className="font-mono-num font-bold text-[var(--success)]">
+                {summary.googleDriveStatus.driveSyncedAssets}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--text-secondary)]">Menunggu Mirror Drive</span>
+              <span className="font-mono-num font-bold text-[var(--warning)]">
+                {summary.googleDriveStatus.pendingDriveMirrorAssets}
+              </span>
+            </div>
+          </div>
+
+          {!driveStagingStatus.driveConnected && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] p-2.5 text-xs">
+              <span className="text-[var(--text-secondary)]">
+                Foto tetap aman tersimpan di storage privat server; hubungkan sesi Google Drive jika ingin mirror folder otomatis.
+              </span>
+              <button
+                type="button"
+                onClick={() => void connectGoogleDriveForSync()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)]"
+              >
+                <HardDrive className="h-3.5 w-3.5" />
+                Hubungkan Google Drive
+              </button>
+            </div>
+          )}
+        </ReShoesCard>
+
+        <ReShoesCard className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+              Antrean Upload Perangkat Ini (IndexedDB)
+            </h4>
+            <span className="font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
+              {localQueueItems.length} item · {localOutboxItems.length} mutasi outbox
+            </span>
+          </div>
+
+          {localQueueItems.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-6 text-center text-xs text-[var(--text-muted)]">
+              Tidak ada antrean upload foto lokal saat ini.
+            </div>
+          ) : (
+            <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
+              {localQueueItems.slice(0, 12).map((item) => {
+                const canCancel =
+                  item.status !== 'COMPLETED' && item.status !== 'CANCELLED';
+                return (
+                  <div
+                    key={item.photoId}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <StatusBadge label={item.status} tone={getUploadStatusTone(item.status)} />
+                        <span className="truncate font-semibold text-[var(--text-primary)]">{item.fileName}</span>
+                      </div>
+                      <div className="font-mono-num mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        {item.stageType} · {formatBytes(item.fileSize)} · retry {item.retryCount}
+                        {item.lastError ? ` · ${item.lastError}` : ''}
+                      </div>
+                    </div>
+                    {canCancel && (
+                      <button
+                        type="button"
+                        disabled={cancellingId === item.photoId}
+                        onClick={() => void handleCancelQueueItem(item.photoId)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 py-1 text-[11px] font-bold text-[var(--error)] hover:bg-[var(--error-bg)] disabled:opacity-50"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                        Batal
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </ReShoesCard>
+      </div>
+
+      {/* 6. Device Cursors Table */}
+      <ReShoesCard className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+            Status Cursor Perangkat &amp; Pengguna ({summary.devices.length} perangkat tercatat)
+          </h4>
+          <span className="font-mono-num text-[11px] text-[var(--text-muted)]">
+            Target Cursor Global: #{summary.latestCursor}
+          </span>
+        </div>
+
+        {summary.devices.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-default)] py-6 text-center text-xs text-[var(--text-muted)]">
+            Belum ada perangkat yang melakukan Delta Sync cursor.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-default)] text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                  <th className="py-2 pr-3 font-bold">Pengguna &amp; Role</th>
+                  <th className="py-2 pr-3 font-bold">Device ID</th>
+                  <th className="py-2 pr-3 font-bold">Cursor / Lag</th>
+                  <th className="py-2 pr-3 font-bold">Durasi &amp; Transfer</th>
+                  <th className="py-2 pr-3 font-bold">Antrean Lokal</th>
+                  <th className="py-2 font-bold">Status &amp; Sync Terakhir</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--divider-subtle)]">
+                {summary.devices.map((dev) => {
+                  const lag = Math.max(0, summary.latestCursor - dev.lastCursor);
+                  const connTone: BadgeTone =
+                    dev.connectionStatus === 'ONLINE'
+                      ? 'success'
+                      : dev.connectionStatus === 'SYNCING'
+                        ? 'info'
+                        : dev.connectionStatus === 'ERROR'
+                          ? 'error'
+                          : 'warning';
+                  return (
+                    <tr key={dev.deviceId}>
+                      <td className="py-2.5 pr-3">
+                        <div className="font-bold text-[var(--text-primary)]">{dev.memberName || 'Sistem'}</div>
+                        <div className="text-[11px] text-[var(--text-muted)]">{dev.role || '-'}</div>
+                      </td>
+                      <td className="font-mono-num py-2.5 pr-3 text-[11px] text-[var(--text-secondary)]">
+                        {dev.deviceId}
+                      </td>
+                      <td className="font-mono-num py-2.5 pr-3 tabular-nums">
+                        <span className="font-bold text-[var(--text-primary)]">#{dev.lastCursor}</span>{' '}
+                        <span className={lag > 0 ? 'text-[var(--warning)]' : 'text-[var(--success)]'}>
+                          ({lag === 0 ? 'Up-to-date' : `-${lag} lag`})
+                        </span>
+                      </td>
+                      <td className="font-mono-num py-2.5 pr-3 tabular-nums text-[var(--text-secondary)]">
+                        {Math.round(dev.lastDurationMs)} ms · {formatBytes(dev.bytesTransferred)}
+                      </td>
+                      <td className="font-mono-num py-2.5 pr-3 tabular-nums text-[var(--text-secondary)]">
+                        {dev.pendingLocalChanges} mutasi · {dev.pendingMediaUploads} foto ({dev.failedMediaUploads} gagal)
+                      </td>
+                      <td className="py-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <StatusBadge label={dev.connectionStatus} tone={connTone} />
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            {dev.lastSyncAt ? formatDateTime(dev.lastSyncAt) : '-'}
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </ReShoesCard>
+
+      {/* 7. Recent Conflicts + Recent Sync Logs + Recent Media Assets */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ReShoesCard className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+              Log Konflik OCC ({summary.recentConflicts.length})
+            </h4>
+            {summary.recentConflicts.length === 0 && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--success)]">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Nol konflik tertolak
+              </span>
+            )}
+          </div>
+          {summary.recentConflicts.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-5 text-center text-xs text-[var(--text-muted)]">
+              Belum ada konflik versi antar-perangkat yang terdeteksi.
+            </div>
+          ) : (
+            <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
+              {summary.recentConflicts.map((c) => (
+                <div
+                  key={c.id}
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="font-bold text-[var(--text-primary)]">
+                      {c.entityType} · {c.recordId}
+                    </span>
+                    <StatusBadge label={c.resolution} tone="warning" />
+                  </div>
+                  <div className="font-mono-num mt-1 text-[11px] text-[var(--text-secondary)]">
+                    Oleh {c.actorName} · v{c.expectedVersion} vs server v{c.serverVersion} · Field:{' '}
+                    {c.conflictFields.join(', ') || '-'}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{formatDateTime(c.createdAt)}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </ReShoesCard>
+
+        <ReShoesCard className="space-y-3">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+            Aset Media Terbaru ({summary.recentMediaAssets.length})
+          </h4>
+          {summary.recentMediaAssets.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-5 text-center text-xs text-[var(--text-muted)]">
+              Belum ada aset media terpisah yang tersimpan di tabel media_assets.
+            </div>
+          ) : (
+            <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
+              {summary.recentMediaAssets.slice(0, 12).map((m) => (
+                <div
+                  key={m.photoId}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusBadge label={m.uploadStatus} tone={getUploadStatusTone(m.uploadStatus)} />
+                      <span className="truncate font-semibold text-[var(--text-primary)]">{m.fileName}</span>
+                    </div>
+                    <div className="font-mono-num mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      {m.stageType} · Thumb {formatBytes(m.thumbnailSize)} · Med {formatBytes(m.mediumSize)} · Orig{' '}
+                      {formatBytes(m.fileSize)}
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-[10px] font-semibold text-[var(--text-secondary)]">
+                    {m.driveWebViewLink ? 'Drive + Server' : 'Server Store'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </ReShoesCard>
+      </div>
+
+      {/* 8. Recent Sync Execution Logs */}
+      <ReShoesCard className="space-y-3">
+        <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+          Riwayat Eksekusi Sinkronisasi Terbaru ({summary.recentSyncLogs.length})
+        </h4>
+        {summary.recentSyncLogs.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-default)] py-5 text-center text-xs text-[var(--text-muted)]">
+            Belum ada log sinkronisasi tercatat.
+          </div>
+        ) : (
+          <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1 text-xs">
+            {summary.recentSyncLogs.slice(0, 15).map((log) => (
+              <div
+                key={log.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--divider-subtle)] px-3 py-1.5"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    label={log.status}
+                    tone={log.status === 'SUCCESS' ? 'success' : log.status === 'FAILED' ? 'error' : 'warning'}
+                  />
+                  <span className="font-bold text-[var(--text-primary)]">{log.syncType}</span>
+                  <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                    {log.deviceId} · #{log.cursorFrom} → #{log.cursorTo} ({log.changesCount} perubahan)
+                  </span>
+                </div>
+                <div className="font-mono-num flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
+                  <span>{Math.round(log.durationMs)} ms</span>
+                  <span>{formatBytes(log.bytesTransferred)}</span>
+                  <span>{formatDateTime(log.createdAt)}</span>
+                </div>
+                {log.errorMessage && (
+                  <div className="flex w-full items-center gap-1 text-[11px] text-[var(--error)]">
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    {log.errorMessage}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </ReShoesCard>
+    </div>
+  );
+};

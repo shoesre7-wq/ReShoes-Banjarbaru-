@@ -54,6 +54,18 @@ const CompanyVisionMissionScreen = lazy(() =>
 const SopLibraryScreen = lazy(() =>
   import('./screens/SopLibraryScreen').then((m) => ({ default: m.SopLibraryScreen }))
 );
+const AttendanceSelfServiceScreen = lazy(() =>
+  import('./screens/AttendanceSelfServiceScreen').then((m) => ({ default: m.AttendanceSelfServiceScreen }))
+);
+const HrManagementScreen = lazy(() =>
+  import('./screens/HrManagementScreen').then((m) => ({ default: m.HrManagementScreen }))
+);
+const KasDapurScreen = lazy(() =>
+  import('./screens/KasDapurScreen').then((m) => ({ default: m.KasDapurScreen }))
+);
+const ReportCenterScreen = lazy(() =>
+  import('./screens/ReportCenterScreen').then((m) => ({ default: m.ReportCenterScreen }))
+);
 
 const ScreenLoader: React.FC = () => (
   <div className="flex min-h-[240px] items-center justify-center p-6">
@@ -114,10 +126,13 @@ const ReShoesRouter: React.FC = () => {
       if (activeMember.role === 'TECHNICIAN') {
         void import('./screens/TasksScreen');
         void import('./screens/WaitingListScreen');
+        void import('./screens/AttendanceSelfServiceScreen');
       } else {
         void import('./screens/OrdersScreen');
         void import('./screens/CustomersScreen');
         void import('./screens/FinanceScreen');
+        void import('./screens/HrManagementScreen');
+        void import('./screens/KasDapurScreen');
         if (activeMember.role === 'OWNER') {
           void import('./screens/owner/OwnerFinancialCenterScreen');
         }
@@ -229,6 +244,14 @@ const ReShoesRouter: React.FC = () => {
         return <CompanyVisionMissionScreen />;
       case 'sop_library':
         return <SopLibraryScreen />;
+      case 'absensi_saya':
+        return <AttendanceSelfServiceScreen />;
+      case 'hr_management':
+        return <HrManagementScreen />;
+      case 'kas_dapur':
+        return <KasDapurScreen />;
+      case 'report_center':
+        return <ReportCenterScreen />;
       default:
         return <DashboardScreen />;
     }

@@ -1,0 +1,811 @@
+import type {
+  MediaUploadQueueItem,
+  MediaUploadStatus,
+  MediaVariant,
+  OfflineMutationRecord,
+} from '../types/models';
+import { blobToDataUrl, optimizeImageIntoThreeTiers } from '../utils/imageOptimizer';
+import { buildDriveMediaFileName, uploadThreeTierMediaToGoogleDrive } from './googleDriveMedia';
+
+const SYNC_DB_NAME = 'reshoes_enterprise_sync_v1';
+const SYNC_DB_VERSION = 1;
+const STORE_META = 'sync_meta';
+const STORE_OUTBOX = 'mutation_outbox';
+const STORE_MEDIA_QUEUE = 'media_upload_queue';
+const STORE_MEDIA_CACHE = 'media_cache';
+
+const MAX_MEDIA_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB bounded local cache
+const MAX_MEDIA_CACHE_ENTRIES = 280;
+const BASE_RETRY_DELAY_MS = 2_000;
+const MAX_RETRY_DELAY_MS = 60_000;
+
+export interface SyncCursorStateMeta {
+  id: 'cursor_state';
+  deviceId: string;
+  lastAppliedCursor: number;
+  lastSyncAt: number | null;
+  lastDurationMs: number;
+  lastBytesTransferred: number;
+}
+
+interface MediaCacheEntry {
+  cacheKey: string; // `${photoId}:${variant}`
+  photoId: string;
+  variant: MediaVariant;
+  blob: Blob;
+  sizeBytes: number;
+  lastAccessedAt: number;
+}
+
+export interface OfflineSyncEngineStatus {
+  deviceId: string;
+  lastAppliedCursor: number;
+  lastSyncAt: number | null;
+  pendingMutationsCount: number;
+  conflictMutationsCount: number;
+  mediaQueueCounts: {
+    localPending: number;
+    waitingUpload: number;
+    uploading: number;
+    retrying: number;
+    failed: number;
+    completed: number;
+    cancelled: number;
+  };
+  queueItems: Array<Omit<MediaUploadQueueItem, 'thumbnailBlob' | 'mediumBlob' | 'originalBlob'>>;
+  outboxItems: OfflineMutationRecord[];
+}
+
+function openSyncDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(SYNC_DB_NAME, SYNC_DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_META)) {
+          db.createObjectStore(STORE_META, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+          db.createObjectStore(STORE_OUTBOX, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_MEDIA_QUEUE)) {
+          db.createObjectStore(STORE_MEDIA_QUEUE, { keyPath: 'photoId' });
+        }
+        if (!db.objectStoreNames.contains(STORE_MEDIA_CACHE)) {
+          db.createObjectStore(STORE_MEDIA_CACHE, { keyPath: 'cacheKey' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function getOrCreateDeviceId(): string {
+  if (typeof window === 'undefined') return 'device_server';
+  const storageKey = 'reshoes_enterprise_device_id_v1';
+  try {
+    const existing = window.localStorage.getItem(storageKey);
+    if (existing && existing.trim().length > 4) return existing.trim();
+    const generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    window.localStorage.setItem(storageKey, generated);
+    return generated;
+  } catch {
+    return `dev_${Date.now().toString(36)}`;
+  }
+}
+
+const listeners = new Set<(status: OfflineSyncEngineStatus) => void>();
+const memoryObjectUrls = new Map<string, string>();
+let uploadWorkerInFlight: Promise<void> | null = null;
+let outboxWorkerInFlight: Promise<void> | null = null;
+
+async function idbGetAll<T>(storeName: string): Promise<T[]> {
+  const db = await openSyncDb();
+  if (!db) return [];
+  try {
+    const items = await new Promise<T[]>((resolve) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve((req.result as T[]) ?? []);
+      req.onerror = () => resolve([]);
+    });
+    db.close();
+    return items;
+  } catch {
+    try {
+      db.close();
+    } catch {
+      // Ignore close error
+    }
+    return [];
+  }
+}
+
+async function idbGetOne<T>(storeName: string, key: string): Promise<T | null> {
+  const db = await openSyncDb();
+  if (!db) return null;
+  try {
+    const item = await new Promise<T | null>((resolve) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    });
+    db.close();
+    return item;
+  } catch {
+    try {
+      db.close();
+    } catch {
+      // Ignore
+    }
+    return null;
+  }
+}
+
+async function idbPut<T>(storeName: string, value: T): Promise<boolean> {
+  const db = await openSyncDb();
+  if (!db) return false;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(value);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    try {
+      db.close();
+    } catch {
+      // Ignore
+    }
+    return false;
+  }
+}
+
+async function idbDelete(storeName: string, key: string): Promise<boolean> {
+  const db = await openSyncDb();
+  if (!db) return false;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    try {
+      db.close();
+    } catch {
+      // Ignore
+    }
+    return false;
+  }
+}
+
+export async function getSyncCursorMeta(): Promise<SyncCursorStateMeta> {
+  const existing = await idbGetOne<SyncCursorStateMeta>(STORE_META, 'cursor_state');
+  if (existing) return existing;
+  const fresh: SyncCursorStateMeta = {
+    id: 'cursor_state',
+    deviceId: getOrCreateDeviceId(),
+    lastAppliedCursor: 0,
+    lastSyncAt: null,
+    lastDurationMs: 0,
+    lastBytesTransferred: 0,
+  };
+  await idbPut(STORE_META, fresh);
+  return fresh;
+}
+
+export async function updateSyncCursorMeta(patch: Partial<SyncCursorStateMeta>): Promise<SyncCursorStateMeta> {
+  const current = await getSyncCursorMeta();
+  const next: SyncCursorStateMeta = {
+    ...current,
+    ...patch,
+    id: 'cursor_state',
+    lastAppliedCursor: Math.max(current.lastAppliedCursor, patch.lastAppliedCursor ?? current.lastAppliedCursor),
+  };
+  await idbPut(STORE_META, next);
+  void notifyEngineSubscribers();
+  return next;
+}
+
+export async function getOfflineSyncEngineStatus(): Promise<OfflineSyncEngineStatus> {
+  const [meta, queue, outbox] = await Promise.all([
+    getSyncCursorMeta(),
+    idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE),
+    idbGetAll<OfflineMutationRecord>(STORE_OUTBOX),
+  ]);
+
+  const counts = {
+    localPending: 0,
+    waitingUpload: 0,
+    uploading: 0,
+    retrying: 0,
+    failed: 0,
+    completed: 0,
+    cancelled: 0,
+  };
+  queue.forEach((item) => {
+    if (item.status === 'LOCAL_PENDING') counts.localPending += 1;
+    else if (item.status === 'WAITING_UPLOAD') counts.waitingUpload += 1;
+    else if (item.status === 'UPLOADING') counts.uploading += 1;
+    else if (item.status === 'RETRYING') counts.retrying += 1;
+    else if (item.status === 'FAILED') counts.failed += 1;
+    else if (item.status === 'COMPLETED') counts.completed += 1;
+    else if (item.status === 'CANCELLED') counts.cancelled += 1;
+  });
+
+  const pendingMutationsCount = outbox.filter(
+    (m) => m.status === 'PENDING' || m.status === 'SYNCING' || m.status === 'FAILED'
+  ).length;
+  const conflictMutationsCount = outbox.filter((m) => m.status === 'CONFLICT').length;
+
+  return {
+    deviceId: meta.deviceId,
+    lastAppliedCursor: meta.lastAppliedCursor,
+    lastSyncAt: meta.lastSyncAt,
+    pendingMutationsCount,
+    conflictMutationsCount,
+    mediaQueueCounts: counts,
+    queueItems: queue
+      .map(({ thumbnailBlob: _t, mediumBlob: _m, originalBlob: _o, ...rest }) => rest)
+      .sort((a, b) => b.createdAt - a.createdAt),
+    outboxItems: outbox.sort((a, b) => b.createdAt - a.createdAt),
+  };
+}
+
+async function notifyEngineSubscribers(): Promise<void> {
+  if (listeners.size === 0) return;
+  const status = await getOfflineSyncEngineStatus();
+  listeners.forEach((fn) => {
+    try {
+      fn(status);
+    } catch {
+      // Ignore subscriber error
+    }
+  });
+}
+
+export function subscribeOfflineSyncEngine(fn: (status: OfflineSyncEngineStatus) => void): () => void {
+  listeners.add(fn);
+  void getOfflineSyncEngineStatus().then(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+
+// ============================================================================
+// MODULE E: ASYNCHRONOUS 3-TIER IMAGE UPLOAD ENGINE
+// ============================================================================
+
+export async function stagePhotoForAsyncUpload(params: {
+  file: File | Blob;
+  entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO';
+  transactionId: string;
+  orderId: string;
+  shoeId?: string | null;
+  assignmentId?: string | null;
+  stageType: string;
+  caption?: string | null;
+  createdBy: string;
+}): Promise<{
+  item: MediaUploadQueueItem;
+  localThumbnailUrl: string;
+  localMediumUrl: string;
+  deduplicatedLocally: boolean;
+}> {
+  const now = Date.now();
+  const photoId = `img_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const optimized = await optimizeImageIntoThreeTiers(params.file);
+
+  // Local duplicate check by SHA-256 on same assignment/order before even queueing
+  const existingQueue = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
+  const dupLocal = existingQueue.find(
+    (q) =>
+      q.checksumSha256 === optimized.checksumSha256 &&
+      q.orderId === params.orderId &&
+      q.stageType === params.stageType &&
+      q.status !== 'CANCELLED'
+  );
+  if (dupLocal) {
+    return {
+      item: dupLocal,
+      localThumbnailUrl: dupLocal.localPreviewUrl || optimized.thumbnailDataUrl,
+      localMediumUrl: optimized.mediumDataUrl,
+      deduplicatedLocally: true,
+    };
+  }
+
+  const fileName = buildDriveMediaFileName({
+    transactionId: params.transactionId,
+    photoId,
+    stageType: params.stageType,
+    timestamp: now,
+  });
+
+  const item: MediaUploadQueueItem = {
+    photoId,
+    idempotencyKey: `idem_${photoId}_${optimized.checksumSha256.slice(0, 16)}`,
+    entityKind: params.entityKind,
+    transactionId: params.transactionId,
+    orderId: params.orderId,
+    shoeId: params.shoeId ?? null,
+    assignmentId: params.assignmentId ?? null,
+    stageType: params.stageType,
+    caption: params.caption ?? null,
+    fileName,
+    mimeType: optimized.mimeType,
+    checksumSha256: optimized.checksumSha256,
+    imageWidth: optimized.imageWidth,
+    imageHeight: optimized.imageHeight,
+    fileSize: optimized.originalSizeBytes,
+    thumbnailSize: optimized.thumbnailSizeBytes,
+    mediumSize: optimized.mediumSizeBytes,
+    thumbnailBlob: optimized.thumbnailBlob,
+    mediumBlob: optimized.mediumBlob,
+    originalBlob: optimized.originalBlob,
+    localPreviewUrl: optimized.thumbnailDataUrl,
+    status: 'WAITING_UPLOAD',
+    progressPct: 15,
+    retryCount: 0,
+    nextRetryAt: now,
+    lastError: null,
+    driveUploaded: false,
+    originalFileId: null,
+    thumbnailFileId: null,
+    mediumFileId: null,
+    driveWebViewLink: null,
+    createdBy: params.createdBy,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await idbPut(STORE_MEDIA_QUEUE, item);
+  // Pre-seed local cache so SmartMediaImage renders thumbnail & medium immediately offline!
+  await Promise.all([
+    putCachedMediaBlob(photoId, 'THUMBNAIL', optimized.thumbnailBlob),
+    putCachedMediaBlob(photoId, 'MEDIUM', optimized.mediumBlob),
+  ]);
+  void notifyEngineSubscribers();
+
+  return {
+    item,
+    localThumbnailUrl: optimized.thumbnailDataUrl,
+    localMediumUrl: optimized.mediumDataUrl,
+    deduplicatedLocally: false,
+  };
+}
+
+export async function processAsyncMediaUploadQueue(params: {
+  getAuthToken: () => string | null;
+  buildApiUrl: (path: string) => string;
+  onAssetCompleted?: (payload: { photoId: string; snapshot?: unknown }) => void;
+}): Promise<void> {
+  if (uploadWorkerInFlight) return uploadWorkerInFlight;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const authToken = params.getAuthToken();
+  if (!authToken) return;
+
+  uploadWorkerInFlight = (async () => {
+    try {
+      const now = Date.now();
+      const allItems = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
+      const candidates = allItems
+        .filter(
+          (i) =>
+            (i.status === 'LOCAL_PENDING' ||
+              i.status === 'WAITING_UPLOAD' ||
+              i.status === 'RETRYING' ||
+              (i.status === 'FAILED' && i.retryCount < 6)) &&
+            (i.nextRetryAt || 0) <= now
+        )
+        .sort((a, b) => a.createdAt - b.createdAt);
+
+      for (const item of candidates) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        const freshToken = params.getAuthToken();
+        if (!freshToken) break;
+
+        try {
+          const uploadingState: MediaUploadQueueItem = {
+            ...item,
+            status: 'UPLOADING',
+            progressPct: 35,
+            updatedAt: Date.now(),
+          };
+          await idbPut(STORE_MEDIA_QUEUE, uploadingState);
+          void notifyEngineSubscribers();
+
+          let driveRes: {
+            uploaded: boolean;
+            originalFileId: string | null;
+            thumbnailFileId: string | null;
+            mediumFileId: string | null;
+            driveWebViewLink: string | null;
+          } = {
+            uploaded: false,
+            originalFileId: item.originalFileId ?? null,
+            thumbnailFileId: item.thumbnailFileId ?? null,
+            mediumFileId: item.mediumFileId ?? null,
+            driveWebViewLink: item.driveWebViewLink ?? null,
+          };
+
+          // Try Google Drive upload first if Google Workspace OAuth token is connected in browser memory
+          if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.driveUploaded) {
+            try {
+              driveRes = await uploadThreeTierMediaToGoogleDrive({
+                photoId: item.photoId,
+                transactionId: item.transactionId,
+                stageType: item.stageType,
+                createdAt: item.createdAt,
+                checksumSha256: item.checksumSha256,
+                thumbnailBlob: item.thumbnailBlob,
+                mediumBlob: item.mediumBlob,
+                originalBlob: item.originalBlob,
+              });
+            } catch {
+              // Non-fatal: still persist compressed tiers to server media store so transaction never loses photos
+            }
+          }
+
+          await idbPut(STORE_MEDIA_QUEUE, {
+            ...uploadingState,
+            progressPct: 75,
+            driveUploaded: driveRes.uploaded,
+            originalFileId: driveRes.originalFileId,
+            thumbnailFileId: driveRes.thumbnailFileId,
+            mediumFileId: driveRes.mediumFileId,
+            driveWebViewLink: driveRes.driveWebViewLink,
+            updatedAt: Date.now(),
+          });
+
+          const [originalDataUrl, thumbnailDataUrl, mediumDataUrl] = await Promise.all([
+            item.originalBlob ? blobToDataUrl(item.originalBlob) : Promise.resolve(item.localPreviewUrl || ''),
+            item.thumbnailBlob ? blobToDataUrl(item.thumbnailBlob) : Promise.resolve(item.localPreviewUrl || ''),
+            item.mediumBlob ? blobToDataUrl(item.mediumBlob) : Promise.resolve(item.localPreviewUrl || ''),
+          ]);
+
+          const res = await fetch(params.buildApiUrl('/api/media/upload'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${freshToken}`,
+            },
+            body: JSON.stringify({
+              photoId: item.photoId,
+              entityKind: item.entityKind,
+              transactionId: item.transactionId,
+              orderId: item.orderId,
+              shoeId: item.shoeId,
+              assignmentId: item.assignmentId,
+              stageType: item.stageType,
+              caption: item.caption,
+              fileName: item.fileName,
+              mimeType: item.mimeType,
+              imageWidth: item.imageWidth,
+              imageHeight: item.imageHeight,
+              originalDataUrl,
+              thumbnailDataUrl,
+              mediumDataUrl,
+              checksumSha256: item.checksumSha256,
+              idempotencyKey: item.idempotencyKey,
+              originalFileId: driveRes.originalFileId,
+              thumbnailFileId: driveRes.thumbnailFileId,
+              mediumFileId: driveRes.mediumFileId,
+              driveWebViewLink: driveRes.driveWebViewLink,
+            }),
+          });
+
+          if (!res.ok) {
+            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errJson.error || `Server upload failed HTTP ${res.status}`);
+          }
+          const data = (await res.json()) as { snapshot?: unknown };
+
+          // Purge heavy raw blobs ONLY after server confirms metadata + file receipt!
+          const completedItem: MediaUploadQueueItem = {
+            ...item,
+            status: 'COMPLETED',
+            progressPct: 100,
+            driveUploaded: driveRes.uploaded,
+            originalFileId: driveRes.originalFileId,
+            thumbnailFileId: driveRes.thumbnailFileId,
+            mediumFileId: driveRes.mediumFileId,
+            driveWebViewLink: driveRes.driveWebViewLink,
+            thumbnailBlob: null,
+            mediumBlob: null,
+            originalBlob: null,
+            lastError: null,
+            updatedAt: Date.now(),
+          };
+          await idbPut(STORE_MEDIA_QUEUE, completedItem);
+          params.onAssetCompleted?.({ photoId: item.photoId, snapshot: data.snapshot });
+          void notifyEngineSubscribers();
+        } catch (err) {
+          const nextRetry = item.retryCount + 1;
+          const backoffMs = Math.min(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS * Math.pow(2, nextRetry - 1));
+          const status: MediaUploadStatus = nextRetry >= 6 ? 'FAILED' : 'RETRYING';
+          await idbPut(STORE_MEDIA_QUEUE, {
+            ...item,
+            status,
+            retryCount: nextRetry,
+            nextRetryAt: Date.now() + backoffMs,
+            lastError: err instanceof Error ? err.message : 'Gagal mengunggah foto.',
+            updatedAt: Date.now(),
+          });
+          void notifyEngineSubscribers();
+        }
+      }
+    } finally {
+      uploadWorkerInFlight = null;
+    }
+  })();
+
+  return uploadWorkerInFlight;
+}
+
+export async function retryFailedMediaUploads(): Promise<number> {
+  const all = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
+  let count = 0;
+  for (const item of all) {
+    if (item.status === 'FAILED' || item.status === 'RETRYING' || item.status === 'LOCAL_PENDING') {
+      await idbPut(STORE_MEDIA_QUEUE, {
+        ...item,
+        status: 'WAITING_UPLOAD',
+        retryCount: 0,
+        nextRetryAt: Date.now(),
+        lastError: null,
+        updatedAt: Date.now(),
+      });
+      count += 1;
+    }
+  }
+  void notifyEngineSubscribers();
+  return count;
+}
+
+export async function cancelPendingMediaUpload(photoId: string): Promise<boolean> {
+  const item = await idbGetOne<MediaUploadQueueItem>(STORE_MEDIA_QUEUE, photoId);
+  if (!item || item.status === 'COMPLETED') return false;
+  await idbPut(STORE_MEDIA_QUEUE, {
+    ...item,
+    status: 'CANCELLED',
+    thumbnailBlob: null,
+    mediumBlob: null,
+    originalBlob: null,
+    updatedAt: Date.now(),
+  });
+  void notifyEngineSubscribers();
+  return true;
+}
+
+export async function clearCompletedMediaQueueHistory(): Promise<number> {
+  const all = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
+  let removed = 0;
+  for (const item of all) {
+    if (item.status === 'COMPLETED' || item.status === 'CANCELLED') {
+      await idbDelete(STORE_MEDIA_QUEUE, item.photoId);
+      removed += 1;
+    }
+  }
+  void notifyEngineSubscribers();
+  return removed;
+}
+
+// ============================================================================
+// MODULE F: OFFLINE MUTATION OUTBOX
+// ============================================================================
+
+export async function enqueueOfflineMutation(params: {
+  mutationType: OfflineMutationRecord['mutationType'];
+  endpoint: string;
+  method?: 'POST' | 'PATCH' | 'PUT';
+  payload: Record<string, unknown>;
+  expectedVersion?: number;
+  recordId?: string;
+  idempotencyKey?: string;
+}): Promise<OfflineMutationRecord> {
+  const now = Date.now();
+  const idemKey =
+    params.idempotencyKey ||
+    `mut_${params.mutationType.toLowerCase()}_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const record: OfflineMutationRecord = {
+    id: idemKey,
+    idempotencyKey: idemKey,
+    mutationType: params.mutationType,
+    endpoint: params.endpoint,
+    method: params.method ?? 'POST',
+    payload: { ...params.payload, idempotencyKey: idemKey },
+    expectedVersion: params.expectedVersion,
+    recordId: params.recordId,
+    status: 'PENDING',
+    retryCount: 0,
+    nextRetryAt: now,
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await idbPut(STORE_OUTBOX, record);
+  void notifyEngineSubscribers();
+  return record;
+}
+
+export async function flushOfflineMutationOutbox(params: {
+  getAuthToken: () => string | null;
+  buildApiUrl: (path: string) => string;
+  onSnapshotApplied?: (snapshot: unknown) => void;
+}): Promise<{ flushed: number; conflicts: number; failed: number }> {
+  if (outboxWorkerInFlight) {
+    await outboxWorkerInFlight;
+    return { flushed: 0, conflicts: 0, failed: 0 };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { flushed: 0, conflicts: 0, failed: 0 };
+  }
+  const token = params.getAuthToken();
+  if (!token) return { flushed: 0, conflicts: 0, failed: 0 };
+
+  let flushed = 0;
+  let conflicts = 0;
+  let failed = 0;
+
+  outboxWorkerInFlight = (async () => {
+    try {
+      const now = Date.now();
+      const all = await idbGetAll<OfflineMutationRecord>(STORE_OUTBOX);
+      const pending = all
+        .filter((m) => (m.status === 'PENDING' || m.status === 'FAILED') && (m.nextRetryAt || 0) <= now)
+        .sort((a, b) => a.createdAt - b.createdAt);
+
+      for (const mut of pending) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        const freshToken = params.getAuthToken();
+        if (!freshToken) break;
+
+        try {
+          await idbPut(STORE_OUTBOX, { ...mut, status: 'SYNCING', updatedAt: Date.now() });
+          const res = await fetch(params.buildApiUrl(mut.endpoint), {
+            method: mut.method,
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${freshToken}`,
+            },
+            body: JSON.stringify(mut.payload),
+          });
+          if (res.status === 409) {
+            const body = (await res.json().catch(() => ({}))) as { error?: string };
+            await idbPut(STORE_OUTBOX, {
+              ...mut,
+              status: 'CONFLICT',
+              lastError: body.error || 'Konflik versi data saat sinkronisasi offline.',
+              updatedAt: Date.now(),
+            });
+            conflicts += 1;
+            continue;
+          }
+          if (!res.ok) {
+            const body = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(body.error || `HTTP ${res.status}`);
+          }
+          const json = (await res.json().catch(() => ({}))) as { snapshot?: unknown };
+          if (json.snapshot) {
+            params.onSnapshotApplied?.(json.snapshot);
+          }
+          await idbDelete(STORE_OUTBOX, mut.id);
+          flushed += 1;
+        } catch (err) {
+          const nextRetry = mut.retryCount + 1;
+          const backoffMs = Math.min(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS * Math.pow(2, nextRetry - 1));
+          await idbPut(STORE_OUTBOX, {
+            ...mut,
+            status: 'FAILED',
+            retryCount: nextRetry,
+            nextRetryAt: Date.now() + backoffMs,
+            lastError: err instanceof Error ? err.message : 'Gagal sinkronisasi.',
+            updatedAt: Date.now(),
+          });
+          failed += 1;
+        }
+      }
+      void notifyEngineSubscribers();
+    } finally {
+      outboxWorkerInFlight = null;
+    }
+  })();
+
+  await outboxWorkerInFlight;
+  return { flushed, conflicts, failed };
+}
+
+// ============================================================================
+// MODULE D: BOUNDED LRU MEDIA CACHE (THUMBNAIL & MEDIUM CACHING + CLEANUP)
+// ============================================================================
+
+export async function putCachedMediaBlob(photoId: string, variant: MediaVariant, blob: Blob): Promise<string> {
+  const cacheKey = `${photoId}:${variant}`;
+  const entry: MediaCacheEntry = {
+    cacheKey,
+    photoId,
+    variant,
+    blob,
+    sizeBytes: blob.size,
+    lastAccessedAt: Date.now(),
+  };
+  await idbPut(STORE_MEDIA_CACHE, entry);
+  void pruneMediaCacheIfNeeded();
+
+  const existingUrl = memoryObjectUrls.get(cacheKey);
+  if (existingUrl) return existingUrl;
+  const objUrl = URL.createObjectURL(blob);
+  memoryObjectUrls.set(cacheKey, objUrl);
+  return objUrl;
+}
+
+export async function getCachedMediaObjectUrl(photoId: string, variant: MediaVariant): Promise<string | null> {
+  const cacheKey = `${photoId}:${variant}`;
+  const mem = memoryObjectUrls.get(cacheKey);
+  if (mem) return mem;
+
+  const entry = await idbGetOne<MediaCacheEntry>(STORE_MEDIA_CACHE, cacheKey);
+  if (!entry || !entry.blob) return null;
+  // Touch LRU timestamp
+  void idbPut(STORE_MEDIA_CACHE, { ...entry, lastAccessedAt: Date.now() });
+  const objUrl = URL.createObjectURL(entry.blob);
+  memoryObjectUrls.set(cacheKey, objUrl);
+  return objUrl;
+}
+
+export async function pruneMediaCacheIfNeeded(): Promise<{ removedEntries: number; remainingBytes: number }> {
+  const entries = await idbGetAll<MediaCacheEntry>(STORE_MEDIA_CACHE);
+  if (entries.length === 0) return { removedEntries: 0, remainingBytes: 0 };
+
+  let totalBytes = entries.reduce((sum, e) => sum + (e.sizeBytes || 0), 0);
+  if (entries.length <= MAX_MEDIA_CACHE_ENTRIES && totalBytes <= MAX_MEDIA_CACHE_BYTES) {
+    return { removedEntries: 0, remainingBytes: totalBytes };
+  }
+
+  // Evict least-recently accessed entries first
+  const sorted = [...entries].sort((a, b) => (a.lastAccessedAt || 0) - (b.lastAccessedAt || 0));
+  let removedEntries = 0;
+  let remainingCount = sorted.length;
+  for (const item of sorted) {
+    if (remainingCount <= MAX_MEDIA_CACHE_ENTRIES && totalBytes <= MAX_MEDIA_CACHE_BYTES) {
+      break;
+    }
+    await idbDelete(STORE_MEDIA_CACHE, item.cacheKey);
+    const oldUrl = memoryObjectUrls.get(item.cacheKey);
+    if (oldUrl) {
+      URL.revokeObjectURL(oldUrl);
+      memoryObjectUrls.delete(item.cacheKey);
+    }
+    totalBytes = Math.max(0, totalBytes - (item.sizeBytes || 0));
+    remainingCount -= 1;
+    removedEntries += 1;
+  }
+  return { removedEntries, remainingBytes: totalBytes };
+}
+
+export async function clearAllLocalMediaCache(): Promise<void> {
+  const entries = await idbGetAll<MediaCacheEntry>(STORE_MEDIA_CACHE);
+  for (const entry of entries) {
+    await idbDelete(STORE_MEDIA_CACHE, entry.cacheKey);
+    const oldUrl = memoryObjectUrls.get(entry.cacheKey);
+    if (oldUrl) {
+      URL.revokeObjectURL(oldUrl);
+      memoryObjectUrls.delete(entry.cacheKey);
+    }
+  }
+}

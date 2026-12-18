@@ -1,0 +1,1405 @@
+# MASTER DEVELOPMENT PROMPT
+# HRIS ATTENDANCE & GPS TRACKING + KAS DAPUR MANAGEMENT
+
+## A. INSTRUKSI UTAMA PENGEMBANGAN
+
+Bertindaklah sebagai Senior Software Architect, Full-Stack Developer, HRIS Specialist, Financial Management System Architect, dan Database Engineer.
+
+Kembangkan dua modul terintegrasi ke dalam aplikasi bisnis yang sudah berjalan:
+
+1. **HRIS & Attendance Management System**
+2. **Kas Dapur & Internal Cash Management System**
+
+Kedua modul harus terintegrasi dengan sistem akun, manajemen role, database, dashboard Owner, notifikasi, dan sistem laporan yang sudah tersedia.
+
+### Konteks aplikasi
+
+Aplikasi menggunakan sistem multi-user dengan enam akun:
+
+| Role | Jumlah | Kewenangan |
+|---|---:|---|
+| Owner | 1 | Kendali penuh seluruh sistem |
+| Admin | 1 | Administrasi dan pengawasan operasional |
+| Teknisi | 4 | Absensi, melihat denda, dan informasi kas |
+
+Ketentuan arsitektur:
+
+- Seluruh data menggunakan Centralized Database.
+- Owner menjadi pusat kendali dan sumber konfigurasi utama.
+- Semua pengguna menggunakan database yang sama.
+- Perubahan data tersinkronisasi secara otomatis.
+- Tidak membuat database terpisah untuk setiap pengguna.
+- Integrasikan dengan database existing, baik MySQL maupun PostgreSQL, sesuai teknologi yang sudah digunakan aplikasi.
+- Pertahankan seluruh fitur lama.
+- Jangan mengubah autentikasi, struktur database, maupun fitur existing tanpa kebutuhan teknis yang jelas.
+- Jangan membuat duplikasi tabel, fungsi, API, atau komponen yang sudah tersedia.
+- Seluruh pengembangan harus modular, scalable, aman, dan backward compatible.
+
+---
+
+# MODUL 1. HRIS & ATTENDANCE MANAGEMENT
+
+## 1.1. Tujuan Modul
+
+Membangun sistem absensi digital untuk seluruh role dengan Owner sebagai pusat pengawasan.
+
+Sistem harus mampu:
+
+1. Mencatat kehadiran harian.
+2. Memverifikasi lokasi GPS ketika melakukan absensi masuk.
+3. Menghitung keterlambatan secara otomatis.
+4. Mendeteksi ketidakhadiran tanpa keterangan.
+5. Mengelola izin, sakit, cuti, dan hari libur.
+6. Menghitung potensi denda berdasarkan konfigurasi.
+7. Menampilkan laporan kehadiran harian dan bulanan.
+8. Menyediakan histori absensi setiap pengguna.
+9. Memberikan notifikasi kepada Owner ketika terjadi pelanggaran.
+10. Menghubungkan hasil perhitungan denda dengan modul Kas Dapur melalui mekanisme pencatatan yang disetujui.
+
+## 1.2. Sistem Absensi Berdasarkan Role
+
+Semua role mempunyai identitas absensi masing-masing.
+
+Namun, kewajiban dan jadwal kerja dapat dikonfigurasikan berdasarkan role.
+
+### Owner
+- Dapat melakukan absensi masuk.
+- Dapat melakukan absensi pulang.
+- Dapat melihat seluruh data absensi.
+- Dapat mengubah jadwal kerja.
+- Dapat mengoreksi data absensi.
+- Dapat menyetujui atau menolak pengajuan izin.
+- Memiliki akses penuh terhadap konfigurasi.
+
+### Admin
+- Dapat melakukan absensi masuk dan pulang.
+- Dapat melihat absensi teknisi.
+- Dapat melakukan verifikasi administrasi.
+- Dapat memproses pengajuan izin.
+- Tidak dapat mengubah konfigurasi denda tanpa izin Owner.
+
+### Teknisi
+- Wajib melakukan absensi masuk setiap hari kerja.
+- GPS wajib aktif ketika absensi masuk.
+- Absensi pulang bersifat opsional.
+- Dapat melihat histori absensi sendiri.
+- Dapat melihat jumlah keterlambatan.
+- Dapat melihat potensi denda dan denda yang sudah disetujui.
+- Dapat mengajukan izin atau sakit.
+- Tidak dapat mengubah data absensi sendiri setelah tercatat.
+
+**PENTING:** Sistem absensi wajib mengikuti jadwal kerja masing-masing pengguna. Hari libur, jadwal libur mingguan, cuti, dan izin yang disetujui tidak boleh dianggap sebagai ketidakhadiran.
+
+---
+
+## 1.3. GPS TRACKING & LOCATION VERIFICATION
+
+GPS menjadi persyaratan wajib untuk absensi masuk.
+
+### Mekanisme GPS
+
+Ketika pengguna menekan tombol ABSEN MASUK:
+
+1. Aplikasi meminta izin lokasi perangkat.
+2. Sistem mengambil koordinat GPS aktual.
+3. Sistem mengambil tingkat akurasi GPS.
+4. Sistem mencatat tanggal dan waktu.
+5. Sistem mengirimkan data ke server.
+6. Server melakukan validasi.
+7. Jika valid, absensi disimpan.
+8. Jika tidak valid, absensi ditolak atau masuk antrean pemeriksaan sesuai alasan kegagalan.
+
+### Data yang harus direkam
+
+| Field | Keterangan |
+|---|---|
+| attendance_id | ID unik absensi |
+| user_id | ID pengguna |
+| user_name | Nama pengguna |
+| role | Role pengguna |
+| attendance_date | Tanggal absensi |
+| check_in_time | Jam masuk |
+| latitude | Koordinat latitude |
+| longitude | Koordinat longitude |
+| gps_accuracy | Akurasi GPS dalam meter |
+| location_address | Alamat hasil reverse geocoding |
+| device_id | Identitas perangkat |
+| verification_status | Status validasi |
+| server_timestamp | Waktu penerimaan server |
+
+### Konfigurasi GPS oleh Owner
+
+Owner dapat mengatur:
+
+- Titik koordinat lokasi workshop.
+- Radius toleransi lokasi.
+- Batas akurasi GPS.
+- Ketentuan GPS wajib.
+- Toleransi keterlambatan.
+- Kebijakan absensi di luar lokasi.
+- Kebijakan absensi ketika GPS mengalami gangguan.
+
+Contoh konfigurasi:
+
+```json
+{
+  "gps_enabled": true,
+  "attendance_gps_required": true,
+  "workshop_latitude": -3.44,
+  "workshop_longitude": 114.83,
+  "geofence_radius_meter": 150,
+  "max_gps_accuracy_meter": 50,
+  "allow_outside_location": false
+}
+```
+
+Koordinat di atas hanya contoh. Owner harus dapat menentukan koordinat sebenarnya.
+
+### GPS Anti-Manipulation
+
+Tambahkan sistem pemeriksaan:
+
+- Mock Location Detection jika didukung perangkat.
+- Deteksi indikasi aplikasi GPS palsu.
+- Pemeriksaan konsistensi koordinat.
+- Pemeriksaan akurasi lokasi.
+- Pemeriksaan waktu server.
+- Deteksi pengiriman absensi berulang.
+- Device binding untuk membatasi penyalahgunaan akun.
+
+Jangan mengklaim GPS sepenuhnya bebas manipulasi. Tandai indikasi manipulasi sebagai NEEDS REVIEW.
+
+**Privasi:** GPS hanya diambil ketika pengguna melakukan absensi masuk. Jangan melakukan pelacakan lokasi terus-menerus di latar belakang. Absensi pulang tidak wajib menggunakan GPS kecuali Owner mengaktifkannya.
+
+---
+
+## 1.4. CHECK-IN & CHECK-OUT SYSTEM
+
+### Check-in
+
+Buat tombol utama:
+
+[ ABSEN MASUK ]
+
+Setelah diklik, tampilkan:
+
+- Nama pengguna.
+- Role.
+- Tanggal.
+- Jam perangkat.
+- Lokasi GPS.
+- Akurasi GPS.
+- Status lokasi.
+- Status kehadiran.
+
+Contoh tampilan:
+
+```text
+ABSENSI MASUK
+
+Nama       : Teknisi 01
+Tanggal    : 17 Desember 2026
+Jam        : 08:12
+Lokasi     : Workshop ReShoes
+GPS        : Valid
+Akurasi    : 12 Meter
+
+Status     : TERLAMBAT 12 MENIT
+
+[ KONFIRMASI ABSEN ]
+```
+
+Waktu final ditentukan server, bukan jam perangkat.
+
+### Check-out
+
+Buat tombol:
+
+[ ABSEN PULANG ]
+
+Ketentuan:
+
+- Bersifat opsional.
+- Dapat diaktifkan atau dinonaktifkan Owner.
+- Jika tidak melakukan check-out, jangan otomatis dianggap tidak hadir.
+- Status pulang kosong ditampilkan sebagai BELUM CHECK-OUT.
+- Jika diperlukan, Owner dapat membuat kebijakan khusus untuk ketidakhadiran check-out.
+
+### Pencegahan duplikasi
+
+- Satu absensi masuk per pengguna per hari kerja.
+- Pengguna tidak bisa mengirim absensi masuk berulang.
+- Koreksi harus melalui mekanisme persetujuan.
+- Setiap perubahan wajib masuk audit log.
+
+---
+
+## 1.5. ATTENDANCE CALENDAR
+
+Buat kalender absensi bulanan untuk setiap pengguna.
+
+Tampilan kalender menggunakan indikator warna:
+
+| Warna | Status |
+|---|---|
+| Hijau | Hadir tepat waktu |
+| Kuning | Terlambat |
+| Merah | Tidak hadir tanpa keterangan |
+| Biru | Izin disetujui |
+| Ungu | Sakit |
+| Abu-abu | Hari libur |
+| Oranye | Menunggu verifikasi |
+
+Fitur:
+
+- Navigasi bulan sebelumnya dan berikutnya.
+- Filter berdasarkan pengguna.
+- Filter berdasarkan role.
+- Rekap otomatis.
+- Klik tanggal untuk melihat detail absensi.
+- Export PDF dan Excel.
+
+### Rekap bulanan teknisi
+
+Contoh:
+
+| Keterangan | Jumlah |
+|---|---:|
+| Total hari kerja | 26 |
+| Hadir tepat waktu | 20 |
+| Terlambat | 4 |
+| Izin | 1 |
+| Sakit | 1 |
+| Tidak hadir | 0 |
+| Total keterlambatan | 65 menit |
+| Total potensi denda | Rp20.000 |
+| Total denda disetujui | Rp15.000 |
+
+Angka merupakan simulasi.
+
+---
+
+## 1.6. LATE DETECTION ENGINE
+
+Buat sistem penghitungan keterlambatan otomatis.
+
+### Parameter konfigurasi
+
+Owner dapat mengatur:
+
+- Jam masuk standar.
+- Hari kerja.
+- Toleransi keterlambatan.
+- Metode pembulatan menit.
+- Tarif denda.
+- Maksimum denda per hari.
+- Maksimum denda per bulan.
+- Apakah denda bertingkat atau flat.
+- Apakah keterlambatan berulang mendapatkan perlakuan berbeda.
+
+Contoh:
+
+```json
+{
+  "standard_check_in": "08:00",
+  "grace_period_minutes": 5,
+  "late_calculation": "actual_minutes",
+  "penalty_mode": "tiered",
+  "max_daily_penalty": 25000,
+  "max_monthly_penalty": 100000
+}
+```
+
+### Contoh tabel denda
+
+| Keterlambatan | Denda |
+|---|---:|
+| 0–5 menit | Rp0 |
+| 6–15 menit | Rp5.000 |
+| 16–30 menit | Rp10.000 |
+| 31–60 menit | Rp15.000 |
+| >60 menit | Rp25.000 |
+
+Tarif dapat diubah Owner tanpa mengubah source code.
+
+### Formula
+
+```text
+KETERLAMBATAN =
+MAX(0, JAM_ABSEN_MASUK - JAM_MASUK_STANDAR - TOLERANSI)
+```
+
+Gunakan satuan menit.
+
+Sistem harus menghitung keterlambatan berdasarkan waktu server dan jadwal yang berlaku pada tanggal absensi.
+
+### Riwayat perubahan tarif
+
+Setiap perubahan konfigurasi wajib menyimpan:
+
+- Nilai lama.
+- Nilai baru.
+- Waktu perubahan.
+- Pengguna yang melakukan perubahan.
+- Alasan perubahan.
+
+Perubahan tarif tidak boleh berlaku surut terhadap absensi yang sudah diselesaikan, kecuali melalui koreksi resmi dengan persetujuan dan audit log.
+
+---
+
+## 1.7. ABSENCE & LEAVE MANAGEMENT
+
+Buat sistem pengelolaan ketidakhadiran.
+
+Kategori:
+
+1. Hadir.
+2. Terlambat.
+3. Izin.
+4. Sakit.
+5. Cuti.
+6. Tidak hadir tanpa keterangan.
+7. Libur.
+8. Hari kerja khusus.
+
+### Pengajuan izin
+
+Teknisi dapat mengajukan:
+
+- Izin pribadi.
+- Sakit.
+- Cuti.
+- Keperluan mendesak.
+- Koreksi absensi.
+
+Data pengajuan:
+
+```text
+Nama:
+Tanggal:
+Jenis Pengajuan:
+Alasan:
+Lampiran:
+Waktu Pengajuan:
+Status:
+```
+
+Status:
+
+- Pending.
+- Approved.
+- Rejected.
+
+Admin dapat melakukan pemeriksaan awal, sedangkan Owner mempunyai hak persetujuan final sesuai konfigurasi.
+
+Jika pengajuan disetujui, sistem memperbarui kalender absensi.
+
+### Tidak hadir tanpa keterangan
+
+Jika sampai batas waktu absensi berakhir pengguna belum melakukan absensi dan tidak memiliki izin yang disetujui:
+
+1. Sistem menandai sebagai POTENTIAL ABSENT.
+2. Sistem memberikan notifikasi kepada Owner.
+3. Owner atau Admin melakukan verifikasi.
+4. Jika terbukti tanpa keterangan, status menjadi ABSENT WITHOUT NOTICE.
+5. Sistem menghitung potensi denda berdasarkan konfigurasi.
+6. Denda menunggu persetujuan.
+
+Jangan otomatis menetapkan ketidakhadiran final ketika pengguna mengalami kendala teknis atau belum dilakukan verifikasi.
+
+---
+
+## 1.8. PENALTY MANAGEMENT
+
+Buat submodul khusus:
+
+**ATTENDANCE PENALTY CENTER**
+
+Owner dapat mengatur jenis pelanggaran dan nominalnya.
+
+Contoh:
+
+| Jenis Pelanggaran | Nominal |
+|---|---:|
+| Terlambat ringan | Rp5.000 |
+| Terlambat sedang | Rp10.000 |
+| Terlambat berat | Rp15.000 |
+| Terlambat ekstrem | Rp25.000 |
+| Tidak hadir tanpa keterangan | Rp50.000 |
+| Tidak melakukan check-out | Rp0 |
+
+Semua nominal merupakan contoh yang bisa diubah.
+
+### Status denda
+
+Gunakan status:
+
+1. DETECTED: Terdeteksi sistem.
+2. PENDING REVIEW: Menunggu verifikasi.
+3. APPROVED: Disetujui.
+4. DISPUTED: Dipermasalahkan pengguna.
+5. WAIVED: Dibatalkan Owner dengan alasan.
+6. COLLECTED: Sudah diterima.
+7. RECONCILED: Sudah direkonsiliasi dengan kas.
+
+### Sistem keberatan
+
+Teknisi dapat mengajukan keberatan jika:
+
+- GPS mengalami gangguan.
+- Ada kesalahan waktu.
+- Terjadi kendala perangkat.
+- Sudah mendapatkan izin.
+- Terjadi keadaan darurat.
+
+Owner dapat menyetujui, menolak, atau mengoreksi hasil pemeriksaan.
+
+### Integrasi dengan kas
+
+Setelah denda disetujui:
+
+- Buat catatan kewajiban denda.
+- Jangan langsung mengubah saldo kas.
+- Ketika dana benar-benar diterima melalui metode yang sah, buat transaksi pemasukan.
+- Hubungkan transaksi dengan attendance_id dan penalty_id.
+- Cegah pencatatan ganda.
+
+**PENTING:** Pisahkan pencatatan denda dari mekanisme pemotongan gaji. Jangan melakukan pemotongan otomatis dari penghasilan teknisi tanpa dasar dan prosedur yang sesuai peraturan ketenagakerjaan.
+
+---
+
+# MODUL 2. KAS DAPUR & INTERNAL CASH MANAGEMENT
+
+## 2.1. Tujuan Modul
+
+Membangun sistem kas internal yang dapat digunakan dan dipantau seluruh role.
+
+Kas Dapur merupakan pencatatan dana operasional atau kesejahteraan internal yang digunakan untuk kebutuhan bersama sesuai kebijakan Owner.
+
+Sumber dana:
+
+1. Setoran Owner.
+2. Pemasukan kas lainnya yang disetujui.
+3. Dana denda yang diterima dan penggunaannya diperbolehkan.
+4. Pengembalian dana pengeluaran.
+5. Penyesuaian saldo yang memiliki bukti dan persetujuan.
+
+Pengeluaran:
+
+1. Konsumsi harian.
+2. Air minum.
+3. Kopi, teh, dan kebutuhan dapur.
+4. Peralatan kebersihan.
+5. Kebutuhan bersama.
+6. Pengeluaran lainnya yang disetujui.
+
+---
+
+## 2.2. ROLE ACCESS MANAGEMENT
+
+### Owner
+
+Memiliki akses penuh:
+
+- Melihat saldo kas.
+- Menambah pemasukan.
+- Mencatat pengeluaran.
+- Mengubah kategori.
+- Mengatur batas pengeluaran.
+- Menyetujui pengeluaran.
+- Melihat transaksi.
+- Mengoreksi transaksi dengan audit log.
+- Melakukan rekonsiliasi.
+- Melihat laporan bulanan.
+- Mengatur sumber dana.
+
+### Admin
+
+- Melihat saldo.
+- Melihat histori transaksi.
+- Mengajukan pengeluaran.
+- Mengunggah bukti transaksi.
+- Melakukan input transaksi jika diberikan izin Owner.
+- Tidak dapat menghapus transaksi final.
+
+### Teknisi
+
+- Melihat saldo kas yang diizinkan Owner.
+- Melihat histori pemasukan dan pengeluaran.
+- Melihat penggunaan kas.
+- Mengajukan kebutuhan dapur.
+- Mengajukan pengeluaran.
+- Mengunggah bukti pembelian jika ditugaskan.
+- Tidak dapat mengubah saldo.
+
+Semua role harus melihat data yang berasal dari sumber database yang sama.
+
+---
+
+## 2.3. DASHBOARD KAS DAPUR
+
+Buat dashboard dengan tampilan sederhana dan informatif.
+
+Informasi utama:
+
+```text
+================================
+          KAS DAPUR
+================================
+
+SALDO SAAT INI
+Rp 350.000
+
+PEMASUKAN BULAN INI
+Rp 500.000
+
+PENGELUARAN BULAN INI
+Rp 150.000
+
+TOTAL DANA DARI OWNER
+Rp 300.000
+
+TOTAL DANA DENDA DITERIMA
+Rp 50.000
+
+================================
+[ TAMBAH PEMASUKAN ]
+[ CATAT PENGELUARAN ]
+[ RIWAYAT TRANSAKSI ]
+[ LAPORAN BULANAN ]
+================================
+```
+
+Angka hanya simulasi.
+
+Tampilkan juga:
+
+- Grafik pemasukan.
+- Grafik pengeluaran.
+- Grafik saldo.
+- Persentase penggunaan dana.
+- Transaksi terakhir.
+- Pengeluaran berdasarkan kategori.
+- Ringkasan sumber dana.
+
+---
+
+## 2.4. INCOME MANAGEMENT
+
+Hanya Owner atau role yang diberikan izin dapat mencatat pemasukan secara langsung.
+
+Form input:
+
+```text
+TAMBAH PEMASUKAN
+
+Tanggal:
+Sumber Dana:
+Kategori:
+Nominal:
+Metode Penerimaan:
+Keterangan:
+Upload Bukti:
+```
+
+Kategori pemasukan:
+
+- Owner Contribution.
+- Attendance Penalty Allocation.
+- Refund.
+- Other Approved Income.
+
+Setiap pemasukan harus memiliki:
+
+- Transaction ID.
+- Tanggal transaksi.
+- Nominal.
+- Sumber dana.
+- Pengguna yang menginput.
+- Keterangan.
+- Bukti transaksi jika tersedia.
+
+### Integrasi denda absensi
+
+Buat sumber pemasukan khusus:
+
+ATTENDANCE PENALTY ALLOCATION.
+
+Alur:
+
+```text
+ABSENSI TEKNISI
+      |
+      v
+SISTEM MENDETEKSI
+KETERLAMBATAN
+      |
+      v
+PERHITUNGAN DENDA
+      |
+      v
+VERIFIKASI OWNER
+      |
+      v
+DENDA DISETUJUI
+      |
+      v
+PENERIMAAN DANA
+      |
+      v
+PEMBUKUAN KAS DAPUR
+      |
+      v
+SALDO DIPERBARUI
+```
+
+Sistem harus memastikan bahwa dana yang dicatat memang sudah diterima.
+
+Jangan menghitung denda yang masih pending sebagai saldo kas.
+
+Tambahkan penanda sumber dana agar dana denda dapat dipisahkan dari kontribusi Owner.
+
+---
+
+## 2.5. EXPENSE MANAGEMENT
+
+Buat sistem pencatatan pengeluaran.
+
+Form:
+
+```text
+CATAT PENGELUARAN
+
+Tanggal:
+Kategori:
+Nama Pengeluaran:
+Nominal:
+Dibayarkan Oleh:
+Keterangan:
+Upload Bukti:
+```
+
+Contoh:
+
+| Tanggal | Keterangan | Kategori | Nominal |
+|---|---|---|---:|
+| 01/12 | Air mineral | Konsumsi | Rp20.000 |
+| 03/12 | Kopi dan gula | Dapur | Rp35.000 |
+| 05/12 | Sabun cuci tangan | Kebersihan | Rp15.000 |
+
+### Mekanisme persetujuan
+
+Jika teknisi atau Admin mengajukan pengeluaran:
+
+1. Pengguna membuat pengajuan.
+2. Sistem menyimpan status PENDING.
+3. Owner menerima notifikasi.
+4. Owner menyetujui atau menolak.
+5. Setelah disetujui dan transaksi benar-benar dilakukan, pengeluaran dicatat.
+6. Saldo diperbarui.
+
+Hindari pengurangan saldo ketika pengajuan masih berstatus pending.
+
+### Batas pengeluaran
+
+Owner dapat mengatur:
+
+- Maksimum pengeluaran per transaksi.
+- Batas pengeluaran harian.
+- Batas pengeluaran bulanan.
+- Kategori yang memerlukan persetujuan.
+- Role yang boleh melakukan input.
+- Pengeluaran yang membutuhkan bukti foto atau nota.
+
+---
+
+## 2.6. CASH FLOW & TRANSACTION LEDGER
+
+Gunakan sistem pencatatan transaksi berbasis ledger.
+
+Jangan hanya menyimpan satu angka saldo yang bisa diubah secara manual.
+
+Setiap transaksi harus menghasilkan catatan debit atau kredit.
+
+Rumus:
+
+```text
+SALDO AKHIR =
+SALDO AWAL
++ TOTAL PEMASUKAN
+- TOTAL PENGELUARAN
+```
+
+Contoh:
+
+| Keterangan | Nominal |
+|---|---:|
+| Saldo awal | Rp100.000 |
+| Setoran Owner | Rp200.000 |
+| Dana denda diterima | Rp50.000 |
+| Pengeluaran dapur | Rp75.000 |
+| Pengeluaran kebersihan | Rp25.000 |
+| Saldo akhir | Rp250.000 |
+
+### Prinsip ledger
+
+- Transaksi final tidak boleh dihapus.
+- Koreksi menggunakan reversal atau adjustment.
+- Setiap perubahan harus memiliki alasan.
+- Saldo harus dapat dihitung ulang dari histori transaksi.
+- Cegah transaksi ganda.
+- Simpan identitas pembuat transaksi.
+- Gunakan database transaction untuk menjaga konsistensi saldo.
+
+---
+
+## 2.7. CASH MANAGEMENT REPORT
+
+Buat laporan:
+
+### Laporan harian
+- Saldo awal.
+- Pemasukan.
+- Pengeluaran.
+- Saldo akhir.
+
+### Laporan mingguan
+- Total pemasukan.
+- Total pengeluaran.
+- Kategori pengeluaran tertinggi.
+- Rata-rata pengeluaran harian.
+
+### Laporan bulanan
+- Saldo awal bulan.
+- Total kontribusi Owner.
+- Total dana denda yang diterima.
+- Pemasukan lainnya.
+- Total pengeluaran.
+- Saldo akhir.
+- Grafik cash flow.
+
+### Filter laporan
+
+- Periode tanggal.
+- Kategori.
+- Sumber dana.
+- Pengguna.
+- Status transaksi.
+
+Export:
+
+- PDF.
+- Excel.
+- CSV.
+
+---
+
+# MODUL 3. OWNER MASTER DASHBOARD
+
+Ini merupakan modul pengawasan utama.
+
+Gabungkan informasi Absensi dan Kas Dapur dalam satu dashboard Owner.
+
+## 3.1. HR PERFORMANCE OVERVIEW
+
+Tampilkan:
+
+| Indikator | Informasi |
+|---|---|
+| Total pengguna aktif | Semua role |
+| Teknisi hadir hari ini | Jumlah |
+| Terlambat hari ini | Jumlah |
+| Tidak hadir | Jumlah |
+| Izin | Jumlah |
+| Total menit keterlambatan | Akumulasi |
+| Potensi denda | Nominal |
+| Denda disetujui | Nominal |
+| Pengajuan izin pending | Jumlah |
+
+## 3.2. ATTENDANCE MONITORING
+
+Buat tabel:
+
+| Nama | Jam Masuk | GPS | Keterlambatan | Status |
+|---|---|---|---|---|
+| Teknisi 01 | 07:55 | Valid | 0 | Hadir |
+| Teknisi 02 | 08:12 | Valid | 12 menit | Terlambat |
+| Teknisi 03 | - | - | - | Belum Absen |
+| Teknisi 04 | 08:00 | Valid | 0 | Hadir |
+
+Tambahkan fitur:
+
+- Klik pengguna untuk melihat detail.
+- Klik GPS untuk membuka peta.
+- Lihat histori bulanan.
+- Koreksi absensi.
+- Persetujuan izin.
+- Persetujuan denda.
+
+## 3.3. CASH OVERVIEW
+
+Tampilkan:
+
+- Saldo kas dapur.
+- Total pemasukan bulan ini.
+- Total pengeluaran bulan ini.
+- Kontribusi Owner.
+- Dana denda yang diterima.
+- Pengeluaran berdasarkan kategori.
+- Pengajuan pengeluaran pending.
+
+## 3.4. COMBINED INSIGHT
+
+Sediakan analisis otomatis:
+
+Contoh:
+
+```text
+HR INSIGHT
+
+Dalam bulan berjalan terdapat 12 kejadian
+keterlambatan dari seluruh teknisi.
+
+Total akumulasi keterlambatan:
+180 menit.
+
+Potensi denda:
+Rp75.000.
+
+Denda yang sudah disetujui:
+Rp55.000.
+
+Dana yang sudah diterima:
+Rp40.000.
+```
+
+```text
+CASH INSIGHT
+
+Pengeluaran kas dapur meningkat 15%
+dibandingkan bulan sebelumnya.
+
+Kategori konsumsi merupakan pengeluaran
+terbesar.
+
+Saldo kas masih mencukupi berdasarkan
+rata-rata pengeluaran saat ini.
+```
+
+Analisis harus berdasarkan data aktual, bukan angka yang dibuat-buat.
+
+---
+
+# MODUL 4. NOTIFICATION & AUTOMATION ENGINE
+
+Buat sistem notifikasi otomatis antar-role.
+
+## 4.1. Notifikasi Absensi
+
+Kirim notifikasi kepada Owner ketika:
+
+- Teknisi berhasil absen.
+- Teknisi terlambat.
+- Teknisi belum absen.
+- Teknisi tidak hadir.
+- GPS gagal diverifikasi.
+- Terdapat indikasi manipulasi GPS.
+- Pengguna mengajukan izin.
+- Pengguna mengajukan koreksi absensi.
+- Terdapat denda yang menunggu persetujuan.
+
+## 4.2. Notifikasi Kas Dapur
+
+Kirim notifikasi ketika:
+
+- Ada pemasukan baru.
+- Ada pengeluaran baru.
+- Ada pengajuan pengeluaran.
+- Ada pengajuan yang disetujui.
+- Saldo mencapai batas minimum.
+- Pengeluaran melebihi batas.
+- Terdapat transaksi yang belum direkonsiliasi.
+
+## 4.3. Automation
+
+Buat proses otomatis:
+
+**Setiap hari:**
+- Memeriksa jadwal kerja.
+- Memeriksa absensi masuk.
+- Mengidentifikasi keterlambatan.
+- Menampilkan pengguna yang belum absen.
+- Mengirimkan notifikasi.
+
+**Setiap akhir hari:**
+- Mengidentifikasi potensi ketidakhadiran.
+- Memproses status yang memerlukan verifikasi.
+- Membuat rekap harian.
+
+**Setiap akhir bulan:**
+- Mengunci periode laporan setelah proses rekonsiliasi.
+- Menghitung rekap absensi.
+- Menghitung total keterlambatan.
+- Membuat laporan denda.
+- Membuat laporan kas dapur.
+- Menghasilkan laporan bulanan Owner.
+
+Jangan mengunci data yang masih memiliki sengketa atau koreksi pending.
+
+---
+
+# MODUL 5. DATABASE ARCHITECTURE & SYSTEM SECURITY
+
+## 5.1. Rekomendasi Struktur Database
+
+Gunakan tabel terpisah dan relasi yang konsisten.
+
+### A. Attendance
+
+```text
+attendance_settings
+work_schedules
+work_schedule_assignments
+attendance_records
+attendance_locations
+attendance_corrections
+attendance_leave_requests
+attendance_penalties
+attendance_penalty_payments
+attendance_monthly_summaries
+```
+
+### B. Kas Dapur
+
+```text
+cash_accounts
+cash_categories
+cash_transactions
+cash_transaction_attachments
+cash_expense_requests
+cash_fund_allocations
+cash_monthly_summaries
+cash_reconciliations
+```
+
+### C. Audit & Notification
+
+```text
+system_notifications
+audit_logs
+approval_histories
+```
+
+Gunakan foreign key sesuai relasi yang dibutuhkan.
+
+Jangan menyimpan seluruh histori absensi dan transaksi keuangan hanya dalam satu kolom JSON.
+
+## 5.2. Relasi Database
+
+```text
+USERS
+  |
+  +---- ATTENDANCE_RECORDS
+  |            |
+  |            +---- ATTENDANCE_LOCATIONS
+  |            |
+  |            +---- ATTENDANCE_PENALTIES
+  |                         |
+  |                         +---- PENALTY_PAYMENTS
+  |                                      |
+  |                                      v
+  |                               CASH_TRANSACTIONS
+  |
+  +---- LEAVE_REQUESTS
+  |
+  +---- CASH_EXPENSE_REQUESTS
+                 |
+                 v
+          CASH_TRANSACTIONS
+```
+
+## 5.3. Security
+
+Implementasikan:
+
+- Role-Based Access Control (RBAC).
+- Server-side authorization.
+- Validasi seluruh request.
+- Enkripsi koneksi.
+- Proteksi data sensitif.
+- Audit log.
+- Pencegahan SQL injection.
+- Rate limiting.
+- Session management.
+- Validasi kepemilikan data.
+- Proteksi manipulasi transaksi.
+- Backup database berkala.
+
+Teknisi hanya boleh mengakses dan mengoreksi pengajuan miliknya sendiri.
+
+Owner memiliki akses keseluruhan.
+
+Admin memiliki akses sesuai permission yang diberikan Owner.
+
+## 5.4. Data Integrity
+
+Wajib menerapkan:
+
+- Unique constraint untuk absensi per pengguna per hari kerja.
+- Unique reference untuk transaksi denda.
+- Idempotency key untuk mencegah transaksi ganda.
+- Atomic database transaction.
+- Server timestamp.
+- Soft delete hanya untuk data yang memang boleh diarsipkan.
+- Ledger immutable untuk transaksi final.
+- Validasi saldo sebelum pengeluaran.
+- Audit trail untuk setiap perubahan penting.
+
+---
+
+# MODUL 6. UI/UX DESIGN
+
+Gunakan desain profesional, minimalis, modern, dan responsif.
+
+Ikuti design system aplikasi existing.
+
+Jangan membuat desain baru yang menyebabkan inkonsistensi tampilan.
+
+### Navigasi Owner
+
+```text
+DASHBOARD
+│
+├── HR MANAGEMENT
+│    ├── Dashboard Absensi
+│    ├── Absensi Harian
+│    ├── Kalender Bulanan
+│    ├── GPS Monitoring
+│    ├── Jadwal Kerja
+│    ├── Izin & Cuti
+│    ├── Denda & Pelanggaran
+│    └── Pengaturan Absensi
+│
+├── KAS DAPUR
+│    ├── Dashboard Kas
+│    ├── Pemasukan
+│    ├── Pengeluaran
+│    ├── Pengajuan Pengeluaran
+│    ├── Kategori Kas
+│    ├── Cash Flow
+│    └── Laporan
+│
+└── REPORT CENTER
+     ├── Laporan Absensi
+     ├── Laporan Keterlambatan
+     ├── Laporan Denda
+     ├── Laporan Kas
+     └── Audit Log
+```
+
+### Navigasi Teknisi
+
+```text
+DASHBOARD
+│
+├── ABSENSI
+│    ├── Absen Masuk
+│    ├── Absen Pulang
+│    ├── Kalender Absensi
+│    ├── Histori Absensi
+│    └── Pengajuan Izin
+│
+├── DENDA
+│    ├── Potensi Denda
+│    ├── Denda Disetujui
+│    └── Riwayat Denda
+│
+└── KAS DAPUR
+     ├── Saldo Kas
+     ├── Riwayat Transaksi
+     └── Pengajuan Pengeluaran
+```
+
+### Navigasi Admin
+
+Mengikuti struktur teknisi dengan tambahan akses administrasi dan monitoring sesuai permission.
+
+---
+
+# MODUL 7. VISUALIZATION & ANALYTICS
+
+Jangan hanya menampilkan angka. Sistem harus menyediakan visualisasi yang membantu Owner mengambil keputusan.
+
+### 7.1. Attendance Analytics
+
+Gunakan:
+
+1. Bar Chart: Jumlah kehadiran per teknisi.
+2. Line Chart: Tren keterlambatan harian.
+3. Pie Chart: Distribusi status kehadiran.
+4. Heatmap: Frekuensi keterlambatan berdasarkan hari.
+5. Ranking Chart: Peringkat ketepatan waktu.
+6. Calendar Heatmap: Kehadiran bulanan.
+
+### 7.2. Penalty Analytics
+
+Gunakan:
+
+1. Bar Chart: Denda setiap teknisi.
+2. Line Chart: Tren denda bulanan.
+3. Donut Chart: Status denda.
+4. Comparison Chart: Potensi denda vs denda diterima.
+
+### 7.3. Cash Analytics
+
+Gunakan:
+
+1. Line Chart: Perkembangan saldo.
+2. Bar Chart: Pemasukan vs pengeluaran.
+3. Donut Chart: Komposisi pengeluaran.
+4. Stacked Bar Chart: Sumber dana kas.
+5. Cash Flow Projection: Proyeksi saldo berdasarkan pola historis.
+
+Semua grafik harus mengambil data aktual dari database dan mengikuti filter periode.
+
+---
+
+# MODUL 8. IMPLEMENTATION & TESTING PROTOCOL
+
+Ini merupakan bagian yang sangat penting.
+
+Jangan langsung membangun seluruh modul sekaligus tanpa memeriksa aplikasi existing.
+
+## PHASE 1: SYSTEM AUDIT
+
+Lakukan pemeriksaan:
+
+- Struktur repository.
+- Framework frontend.
+- Framework backend.
+- Database.
+- Authentication.
+- Role management.
+- Existing dashboard.
+- Existing notification system.
+- Existing API.
+- Existing design system.
+- Struktur deployment.
+
+Hasilkan laporan sebelum melakukan perubahan.
+
+## PHASE 2: DATABASE DESIGN
+
+- Identifikasi tabel existing.
+- Identifikasi relasi pengguna.
+- Identifikasi potensi konflik.
+- Buat migration plan.
+- Pastikan tidak ada duplikasi.
+- Buat backup sebelum migration.
+- Pertahankan data existing.
+
+## PHASE 3: ATTENDANCE DEVELOPMENT
+
+Kembangkan secara bertahap:
+
+1. Attendance Settings.
+2. Work Schedule.
+3. GPS Check-in.
+4. Check-out.
+5. Attendance Calendar.
+6. Leave Management.
+7. Late Detection.
+8. Penalty Management.
+9. Attendance Dashboard.
+10. Monthly Reports.
+
+## PHASE 4: CASH DEVELOPMENT
+
+Kembangkan:
+
+1. Cash Dashboard.
+2. Income Management.
+3. Expense Management.
+4. Expense Approval.
+5. Penalty Fund Integration.
+6. Transaction Ledger.
+7. Cash Flow.
+8. Monthly Reports.
+
+## PHASE 5: INTEGRATION
+
+Hubungkan:
+
+- User Management.
+- Attendance.
+- Penalty.
+- Cash Management.
+- Notification.
+- Owner Dashboard.
+- Reporting Center.
+
+## PHASE 6: TESTING
+
+Lakukan pengujian:
+
+| Skenario | Hasil yang Diharapkan |
+|---|---|
+| Teknisi absen tepat waktu | Berhasil |
+| Teknisi terlambat | Denda dihitung |
+| GPS mati | Absensi masuk ditolak atau ditandai untuk pemeriksaan |
+| GPS di luar radius | Ditolak atau menunggu verifikasi |
+| Izin disetujui | Tidak dihitung mangkir |
+| Tidak hadir tanpa keterangan | Menunggu verifikasi |
+| Absensi ganda | Ditolak |
+| Owner mengubah tarif | Berlaku sesuai tanggal efektif |
+| Denda disetujui | Masuk daftar kewajiban |
+| Denda belum diterima | Tidak menambah saldo |
+| Denda diterima | Tercatat sebagai pemasukan |
+| Owner menambah kas | Saldo bertambah |
+| Teknisi mengajukan pengeluaran | Menunggu persetujuan |
+| Pengeluaran disetujui | Saldo berkurang setelah transaksi dicatat |
+| Transaksi ganda | Ditolak |
+| Teknisi membuka data teknisi lain | Ditolak |
+| Owner melihat seluruh data | Berhasil |
+
+## PHASE 7: FINAL VALIDATION
+
+Pastikan:
+
+- Tidak ada error build.
+- Tidak ada error runtime.
+- Tidak ada error database.
+- Tidak ada duplikasi data.
+- Tidak ada konflik role.
+- Tidak ada transaksi ganda.
+- Seluruh dashboard tersinkronisasi.
+- Seluruh laporan sesuai database.
+- Tampilan mobile responsif.
+- Sistem existing tetap berjalan.
+
+---
+
+# MODUL 9. STRATEGIC INTELLIGENCE & OWNER INSIGHT
+
+Tambahkan kemampuan analisis untuk Owner.
+
+Sistem tidak hanya menjadi alat pencatatan, tetapi juga membantu mengevaluasi kedisiplinan dan efisiensi operasional.
+
+### 9.1. HR Performance Insight
+
+Analisis:
+
+- Teknisi dengan tingkat kehadiran tertinggi.
+- Frekuensi keterlambatan.
+- Tren kedisiplinan.
+- Pola keterlambatan berdasarkan hari.
+- Frekuensi izin.
+- Tingkat kepatuhan absensi.
+- Perubahan performa dari bulan ke bulan.
+
+### 9.2. Financial Insight
+
+Analisis:
+
+- Tren pengeluaran dapur.
+- Rata-rata pengeluaran harian.
+- Sumber pemasukan.
+- Kategori pengeluaran terbesar.
+- Kecukupan saldo.
+- Proyeksi kebutuhan kas.
+
+### 9.3. Prescriptive Recommendation
+
+Berikan rekomendasi tindakan.
+
+Contoh:
+
+```text
+STRATEGIC INSIGHT
+
+Ditemukan peningkatan frekuensi
+keterlambatan pada periode tertentu.
+
+REKOMENDASI:
+
+1. Evaluasi jadwal masuk.
+2. Periksa pola keterlambatan.
+3. Lakukan pengingat otomatis.
+4. Evaluasi efektivitas kebijakan
+   toleransi keterlambatan.
+
+FINANCIAL INSIGHT:
+
+Pengeluaran konsumsi meningkat
+dibandingkan bulan sebelumnya.
+
+REKOMENDASI:
+
+Evaluasi anggaran konsumsi
+dan buat batas pengeluaran
+berdasarkan kebutuhan aktual.
+```
+
+Sistem tidak boleh memberikan kesimpulan negatif terhadap seseorang hanya berdasarkan data GPS atau satu kejadian absensi. Analisis harus mempertimbangkan konteks dan data yang telah diverifikasi.
+
+---
+
+# MODUL 10. FINAL DEVELOPMENT RULES
+
+Ikuti seluruh ketentuan berikut:
+
+1. Jangan membangun aplikasi baru.
+2. Integrasikan kedua modul ke aplikasi existing.
+3. Jangan merusak fitur yang sudah berjalan.
+4. Gunakan Centralized Database.
+5. Owner menjadi Master Controller.
+6. Seluruh role terhubung dengan sistem absensi.
+7. Teknisi wajib melakukan absensi masuk setiap hari kerja.
+8. GPS wajib untuk check-in.
+9. Check-out bersifat opsional.
+10. Nominal dan aturan denda dapat dikonfigurasikan.
+11. Denda harus melalui verifikasi.
+12. Kas Dapur memiliki pencatatan pemasukan dan pengeluaran.
+13. Dana denda harus dapat ditelusuri sumbernya.
+14. Saldo hanya berubah melalui transaksi yang sah.
+15. Semua transaksi memiliki histori.
+16. Seluruh data memiliki relasi yang jelas.
+17. Semua perubahan penting masuk audit log.
+18. Gunakan API dan komponen existing jika memungkinkan.
+19. Jangan membuat fungsi dummy atau data simulasi dalam production.
+20. Semua fitur harus benar-benar berfungsi.
+
+## OUTPUT YANG WAJIB DIHASILKAN
+
+Setelah pengembangan selesai, berikan:
+
+1. Laporan audit aplikasi existing.
+2. Arsitektur modul baru.
+3. ERD database.
+4. Daftar tabel baru dan tabel existing yang digunakan.
+5. Daftar API endpoint.
+6. Role Permission Matrix.
+7. Implementasi Attendance System.
+8. Implementasi GPS Verification.
+9. Implementasi Penalty Engine.
+10. Implementasi Kas Dapur.
+11. Implementasi Cash Ledger.
+12. Dashboard Owner.
+13. Dashboard Admin.
+14. Dashboard Teknisi.
+15. Grafik dan visualisasi.
+16. Laporan PDF dan Excel.
+17. Dokumentasi konfigurasi.
+18. Hasil pengujian.
+19. Daftar file yang ditambahkan atau dimodifikasi.
+20. Dokumentasi deployment dan rollback.
+
+**FINAL INSTRUCTION:**
+
+Prioritaskan keamanan data, konsistensi database, integrasi dengan sistem existing, dan kemudahan penggunaan.
+
+Jangan hanya menghasilkan tampilan UI. Semua tombol, formulir, kalkulasi, persetujuan, GPS, transaksi, notifikasi, grafik, dan laporan harus terhubung dengan backend serta database yang sesungguhnya.
+
+Jika terdapat fitur yang belum dapat diimplementasikan karena keterbatasan teknologi, jelaskan penyebab dan berikan alternatif teknis. Jangan mengklaim fitur telah selesai jika belum diuji.
+
+Lakukan pengembangan secara bertahap, validasi setiap fase, dan pastikan seluruh modul bekerja sebagai satu kesatuan sistem enterprise.
