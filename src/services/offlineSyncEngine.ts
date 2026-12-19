@@ -317,6 +317,8 @@ export async function stagePhotoForAsyncUpload(params: {
     (q) =>
       q.checksumSha256 === optimized.checksumSha256 &&
       q.orderId === params.orderId &&
+      (q.shoeId ?? null) === (params.shoeId ?? null) &&
+      (q.assignmentId ?? null) === (params.assignmentId ?? null) &&
       q.stageType === params.stageType &&
       q.status !== 'CANCELLED'
   );
@@ -429,55 +431,13 @@ export async function processAsyncMediaUploadQueue(params: {
           await idbPut(STORE_MEDIA_QUEUE, uploadingState);
           void notifyEngineSubscribers();
 
-          let driveRes: {
-            uploaded: boolean;
-            originalFileId: string | null;
-            thumbnailFileId: string | null;
-            mediumFileId: string | null;
-            driveWebViewLink: string | null;
-          } = {
-            uploaded: false,
-            originalFileId: item.originalFileId ?? null,
-            thumbnailFileId: item.thumbnailFileId ?? null,
-            mediumFileId: item.mediumFileId ?? null,
-            driveWebViewLink: item.driveWebViewLink ?? null,
-          };
-
-          // Try Google Drive upload first if Google Workspace OAuth token is connected in browser memory
-          if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.driveUploaded) {
-            try {
-              driveRes = await uploadThreeTierMediaToGoogleDrive({
-                photoId: item.photoId,
-                transactionId: item.transactionId,
-                stageType: item.stageType,
-                createdAt: item.createdAt,
-                checksumSha256: item.checksumSha256,
-                thumbnailBlob: item.thumbnailBlob,
-                mediumBlob: item.mediumBlob,
-                originalBlob: item.originalBlob,
-              });
-            } catch {
-              // Non-fatal: still persist compressed tiers to server media store so transaction never loses photos
-            }
-          }
-
-          await idbPut(STORE_MEDIA_QUEUE, {
-            ...uploadingState,
-            progressPct: 75,
-            driveUploaded: driveRes.uploaded,
-            originalFileId: driveRes.originalFileId,
-            thumbnailFileId: driveRes.thumbnailFileId,
-            mediumFileId: driveRes.mediumFileId,
-            driveWebViewLink: driveRes.driveWebViewLink,
-            updatedAt: Date.now(),
-          });
-
           const [originalDataUrl, thumbnailDataUrl, mediumDataUrl] = await Promise.all([
             item.originalBlob ? blobToDataUrl(item.originalBlob) : Promise.resolve(item.localPreviewUrl || ''),
             item.thumbnailBlob ? blobToDataUrl(item.thumbnailBlob) : Promise.resolve(item.localPreviewUrl || ''),
             item.mediumBlob ? blobToDataUrl(item.mediumBlob) : Promise.resolve(item.localPreviewUrl || ''),
           ]);
 
+          // 1. Always upload to shared workshop server FIRST so Owner, Admin, QC, and Technician can view immediately
           const res = await fetch(params.buildApiUrl('/api/media/upload'), {
             method: 'POST',
             headers: {
@@ -502,10 +462,10 @@ export async function processAsyncMediaUploadQueue(params: {
               mediumDataUrl,
               checksumSha256: item.checksumSha256,
               idempotencyKey: item.idempotencyKey,
-              originalFileId: driveRes.originalFileId,
-              thumbnailFileId: driveRes.thumbnailFileId,
-              mediumFileId: driveRes.mediumFileId,
-              driveWebViewLink: driveRes.driveWebViewLink,
+              originalFileId: item.originalFileId ?? null,
+              thumbnailFileId: item.thumbnailFileId ?? null,
+              mediumFileId: item.mediumFileId ?? null,
+              driveWebViewLink: item.driveWebViewLink ?? null,
             }),
           });
 
@@ -514,6 +474,66 @@ export async function processAsyncMediaUploadQueue(params: {
             throw new Error(errJson.error || `Server upload failed HTTP ${res.status}`);
           }
           const data = (await res.json()) as { snapshot?: unknown };
+
+          // 2. Notify UI right away with the shared server snapshot before optional Google Drive mirroring
+          params.onAssetCompleted?.({ photoId: item.photoId, snapshot: data.snapshot });
+
+          let driveRes: {
+            uploaded: boolean;
+            originalFileId: string | null;
+            thumbnailFileId: string | null;
+            mediumFileId: string | null;
+            driveWebViewLink: string | null;
+          } = {
+            uploaded: Boolean(item.driveUploaded),
+            originalFileId: item.originalFileId ?? null,
+            thumbnailFileId: item.thumbnailFileId ?? null,
+            mediumFileId: item.mediumFileId ?? null,
+            driveWebViewLink: item.driveWebViewLink ?? null,
+          };
+
+          // 3. Optionally mirror 3-tier copy to connected Google Drive (Owner's backup) and link IDs back to server
+          if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.driveUploaded) {
+            try {
+              driveRes = await uploadThreeTierMediaToGoogleDrive({
+                photoId: item.photoId,
+                transactionId: item.transactionId,
+                stageType: item.stageType,
+                createdAt: item.createdAt,
+                checksumSha256: item.checksumSha256,
+                thumbnailBlob: item.thumbnailBlob,
+                mediumBlob: item.mediumBlob,
+                originalBlob: item.originalBlob,
+              });
+              if (driveRes.uploaded && (driveRes.originalFileId || driveRes.driveWebViewLink)) {
+                const linkRes = await fetch(
+                  params.buildApiUrl(`/api/media/${encodeURIComponent(item.photoId)}/drive-links`),
+                  {
+                    method: 'PATCH',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${freshToken}`,
+                    },
+                    body: JSON.stringify({
+                      originalFileId: driveRes.originalFileId,
+                      thumbnailFileId: driveRes.thumbnailFileId,
+                      mediumFileId: driveRes.mediumFileId,
+                      driveWebViewLink: driveRes.driveWebViewLink,
+                      uploadStatus: 'COMPLETED',
+                    }),
+                  }
+                );
+                if (linkRes.ok) {
+                  const linkJson = (await linkRes.json().catch(() => ({}))) as { snapshot?: unknown };
+                  if (linkJson.snapshot) {
+                    params.onAssetCompleted?.({ photoId: item.photoId, snapshot: linkJson.snapshot });
+                  }
+                }
+              }
+            } catch {
+              // Non-fatal: shared server already holds all 3 tiers for every workshop role
+            }
+          }
 
           // Purge heavy raw blobs ONLY after server confirms metadata + file receipt!
           const completedItem: MediaUploadQueueItem = {
@@ -532,7 +552,6 @@ export async function processAsyncMediaUploadQueue(params: {
             updatedAt: Date.now(),
           };
           await idbPut(STORE_MEDIA_QUEUE, completedItem);
-          params.onAssetCompleted?.({ photoId: item.photoId, snapshot: data.snapshot });
           void notifyEngineSubscribers();
         } catch (err) {
           const nextRetry = item.retryCount + 1;

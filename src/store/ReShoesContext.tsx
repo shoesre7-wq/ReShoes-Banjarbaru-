@@ -24,6 +24,9 @@ import {
   AppScreenId,
   ArchiveBatch,
   AuditLog,
+  BackupPhotoInventorySummary,
+  BackupPhotoResolutionMode,
+  BackupSettings,
   Customer,
   DryRunResetSummary,
   FinancialAdjustment,
@@ -358,9 +361,10 @@ function setStaySignedInFlag(enabled: boolean): void {
   }
 }
 
-const FALLBACK_SHARED_APP_URL = 'https://ais-pre-m2xegghi5nketrtw2oka5z-149422170415.asia-northeast1.run.app';
+const FALLBACK_SHARED_APP_URL = 'https://reshoesbanjarbaru.ai.studio';
 const RETIRED_APK_SERVER_URLS = new Set([
   'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app',
+  'https://ais-pre-m2xegghi5nketrtw2oka5z-149422170415.asia-northeast1.run.app',
 ]);
 
 function getBridgeDefaultServerUrl(): string {
@@ -643,7 +647,10 @@ export interface DatabasePersistenceInfo {
   persistentFile: boolean;
   needsCloudRestore?: boolean;
   backupsCount: number;
+  mediaBackupsCount?: number;
   lastBackupAt: number | null;
+  backupSettings?: BackupSettings;
+  photoInventory?: BackupPhotoInventorySummary;
   counts: {
     orders: number;
     shoes: number;
@@ -1320,7 +1327,10 @@ interface ReShoesContextValue {
 
   getDatabasePersistenceInfo: () => Promise<{ ok: boolean; info?: DatabasePersistenceInfo; error?: string }>;
   createDatabaseBackupCheckpoint: () => Promise<{ ok: boolean; backupFile?: string | null; info?: DatabasePersistenceInfo; error?: string }>;
-  exportDatabaseBackup: () => Promise<{ ok: boolean; backup?: unknown; error?: string }>;
+  exportDatabaseBackup: (options?: {
+    includePhotos?: boolean;
+    photoResolutionMode?: BackupPhotoResolutionMode;
+  }) => Promise<{ ok: boolean; backup?: unknown; error?: string }>;
   restoreDatabaseBackup: (payload: unknown) => Promise<ActionResult>;
   getSupabaseBackupStatus: () => Promise<{ ok: boolean; status?: SupabaseBackupStatusInfo; error?: string }>;
   pushSupabaseBackup: (label?: string) => Promise<{ ok: boolean; backup?: SupabaseBackupSummary; status?: SupabaseBackupStatusInfo; error?: string; needsTableSetup?: boolean }>;
@@ -1758,7 +1768,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       getAuthToken: () => authTokenRef.current,
       buildApiUrl,
     });
-  }, [buildApiUrl]);
+  }, [buildApiUrl, authToken]);
 
   const buildWsUrl = useCallback(() => {
     const base = normalizeServerBaseUrl(serverUrlRef.current);
@@ -3844,6 +3854,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal menyimpan foto dokumentasi order.', 'error');
         return;
       }
+      firestoreDirtyRef.current = true;
       showToast(`${photos.length} foto dokumentasi order ditambahkan.`, 'success');
     },
     [apiRequest, showToast]
@@ -3988,6 +3999,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(res.error || 'Gagal mengunggah foto bukti kerja.', 'error');
         return { ok: false, error: res.error };
       }
+      firestoreDirtyRef.current = true;
       showToast('Foto bukti kerja berhasil diunggah.', 'success');
       return { ok: true };
     },
@@ -5478,15 +5490,34 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return { ok: true, backupFile: res.data.backupFile, info: res.data.info };
   }, [apiRequest, showToast]);
 
-  const exportDatabaseBackup = useCallback<ReShoesContextValue['exportDatabaseBackup']>(async () => {
-    const res = await apiRequest<unknown>('/api/backup/export', { method: 'GET' });
-    if (!res.ok || !res.data) {
-      showToast(res.error || 'Gagal mengekspor backup database.', 'error');
-      return { ok: false, error: res.error };
-    }
-    showToast('Backup penuh database siap diunduh.', 'success');
-    return { ok: true, backup: res.data };
-  }, [apiRequest, showToast]);
+  const exportDatabaseBackup = useCallback<ReShoesContextValue['exportDatabaseBackup']>(
+    async (options) => {
+      const params = new URLSearchParams();
+      if (typeof options?.includePhotos === 'boolean') {
+        params.set('includePhotos', options.includePhotos ? 'true' : 'false');
+      }
+      if (options?.photoResolutionMode) {
+        params.set('photoMode', options.photoResolutionMode);
+      }
+      const query = params.toString();
+      const res = await apiRequest<unknown>(query ? `/api/backup/export?${query}` : '/api/backup/export', {
+        method: 'GET',
+        timeoutMs: 120_000,
+      });
+      if (!res.ok || !res.data) {
+        showToast(res.error || 'Gagal mengekspor backup database.', 'error');
+        return { ok: false, error: res.error };
+      }
+      showToast(
+        options?.includePhotos === false
+          ? 'Backup data (tanpa foto) siap diunduh.'
+          : 'Backup penuh database beserta seluruh foto siap diunduh.',
+        'success'
+      );
+      return { ok: true, backup: res.data };
+    },
+    [apiRequest, showToast]
+  );
 
   const fetchOwnerPinRecordsIfChanged = useCallback(async (): Promise<PinRecordEntry[] | undefined> => {
     const currentMember = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
@@ -5500,7 +5531,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return cachedPinRecordsRef.current.records;
     }
     try {
-      const res = await fetch(buildApiUrl('/api/backup/export'), {
+      const res = await fetch(buildApiUrl('/api/backup/export?includePhotos=false'), {
         headers: { Authorization: `Bearer ${authTokenRef.current}` },
       });
       if (!res.ok) return cachedPinRecordsRef.current?.records;
@@ -7924,6 +7955,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
           onAssetCompleted: ({ snapshot }) => {
+            firestoreDirtyRef.current = true;
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
           },
         });
@@ -7995,6 +8027,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
           onAssetCompleted: ({ snapshot }) => {
+            firestoreDirtyRef.current = true;
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
           },
         });

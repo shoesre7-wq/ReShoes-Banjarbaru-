@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  createDefaultBackupSettings,
   createDefaultOwnerTarget,
   createDefaultPrinterSettings,
   createDefaultServiceTemplates,
@@ -51,8 +52,13 @@ import type {
   AttendanceSettings,
   AttendanceStatus,
   AuditLog,
+  BackupMediaPayloadEntry,
+  BackupPhotoInventorySummary,
+  BackupPhotoResolutionMode,
+  BackupSettings,
   BiOutboxEvent,
   BomConsumptionPolicy,
+  PortableBackupManifest,
   BudgetPeriodType,
   BudgetRevision,
   BudgetStatus,
@@ -972,6 +978,137 @@ export class ProductionQueueEngine {
     return settings.autoBackupSupabase !== false;
   }
 
+  getResolvedBackupSettings(): BackupSettings {
+    const now = Date.now();
+    const defaults = createDefaultBackupSettings(now);
+    const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+    const raw: Partial<BackupSettings> =
+      settings.backupSettings && typeof settings.backupSettings === 'object' ? settings.backupSettings : {};
+    const validModes: BackupPhotoResolutionMode[] = ['ALL_VARIANTS', 'ORIGINAL_ONLY', 'MEDIUM_COMPACT'];
+    const photoResolutionMode: BackupPhotoResolutionMode = validModes.includes(
+      raw.photoResolutionMode as BackupPhotoResolutionMode
+    )
+      ? (raw.photoResolutionMode as BackupPhotoResolutionMode)
+      : defaults.photoResolutionMode;
+    return {
+      includeAllPhotos: raw.includeAllPhotos !== false,
+      photoResolutionMode,
+      includeOrderAndWorkPhotos: raw.includeOrderAndWorkPhotos !== false,
+      includeFinanceReceipts: raw.includeFinanceReceipts !== false,
+      includeKasDapurAttachments: raw.includeKasDapurAttachments !== false,
+      includeHrisAttendancePhotos: raw.includeHrisAttendancePhotos !== false,
+      includePhotosInCheckpoint: raw.includePhotosInCheckpoint !== false,
+      includePhotosInDrive: raw.includePhotosInDrive !== false,
+      includePhotosInSupabase: raw.includePhotosInSupabase !== false,
+      retentionCheckpointCount: Math.max(
+        2,
+        Math.min(20, Math.round(Number(raw.retentionCheckpointCount ?? defaults.retentionCheckpointCount) || 5))
+      ),
+      autoBackupIntervalMinutes: Math.max(
+        1,
+        Math.min(1440, Math.round(Number(raw.autoBackupIntervalMinutes ?? defaults.autoBackupIntervalMinutes) || 5))
+      ),
+      updatedAt: Number.isFinite(raw.updatedAt) ? Number(raw.updatedAt) : now,
+    };
+  }
+
+  getBackupPhotoInventory(): BackupPhotoInventorySummary {
+    const mediaInv = this.syncMedia.getMediaBackupInventory();
+    const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+    const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+    const payrollPayments = this.getKv<PayrollPayment[]>('payrollPayments', []);
+    const opex = this.getKv<OperatingExpense[]>('operatingExpenses', []);
+    const hrisSlice = this.hrisKas.readSnapshotSlice({ fullBackup: true });
+
+    const isImg = (val: unknown): val is string =>
+      typeof val === 'string' && val.trim().length > 0;
+    const isInlineDataUrl = (val: unknown): val is string =>
+      typeof val === 'string' && val.startsWith('data:image/');
+
+    let inlineLegacyPhotosCount = 0;
+    let inlineBytes = 0;
+    const countInline = (val: unknown) => {
+      if (isInlineDataUrl(val)) {
+        inlineLegacyPhotosCount += 1;
+        inlineBytes += val.length;
+      }
+    };
+
+    for (const p of orderPhotos) countInline(p.imageDataUrl);
+    for (const p of workPhotos) countInline(p.imageDataUrl);
+
+    const payrollReceiptsCount = payrollPayments.filter((p) => {
+      const has = isImg(p.receiptImageDataUrl);
+      if (has) countInline(p.receiptImageDataUrl);
+      return has;
+    }).length;
+
+    const opexReceiptsCount = opex.filter((e) => {
+      const has = isImg(e.receiptImageDataUrl);
+      if (has) countInline(e.receiptImageDataUrl);
+      return has;
+    }).length;
+
+    const kasDapurAttachmentsCount = hrisSlice.kasDapurAttachments.filter((a) => {
+      const has = isImg(a.dataUrl);
+      if (has) countInline(a.dataUrl);
+      return has;
+    }).length;
+
+    const kasDapurRequestAttachmentsCount = hrisSlice.kasDapurExpenseRequests.filter((r) => {
+      const has = isImg(r.attachmentUrl);
+      if (has) countInline(r.attachmentUrl);
+      return has;
+    }).length;
+
+    const hrisSelfiesCount = hrisSlice.attendanceRecords.filter((r) => {
+      const has = isImg(r.checkInPhotoDataUrl);
+      if (has) countInline(r.checkInPhotoDataUrl);
+      return has;
+    }).length;
+
+    const hrisLeaveAttachmentsCount = hrisSlice.attendanceLeaves.filter((l) => {
+      const has = isImg(l.attachmentUrl);
+      if (has) countInline(l.attachmentUrl);
+      return has;
+    }).length;
+
+    const hrisCorrectionEvidencesCount = hrisSlice.attendanceCorrections.filter((c) => {
+      const has = isImg(c.evidenceUrl);
+      if (has) countInline(c.evidenceUrl);
+      return has;
+    }).length;
+
+    const totalPhotosCount =
+      orderPhotos.length +
+      workPhotos.length +
+      payrollReceiptsCount +
+      opexReceiptsCount +
+      kasDapurAttachmentsCount +
+      kasDapurRequestAttachmentsCount +
+      hrisSelfiesCount +
+      hrisLeaveAttachmentsCount +
+      hrisCorrectionEvidencesCount;
+
+    return {
+      totalPhotosCount,
+      mediaAssetsCount: mediaInv.mediaAssetsCount,
+      mediaAssetsBytes: mediaInv.mediaAssetsBytes,
+      orderPhotosCount: orderPhotos.length,
+      workPhotosCount: workPhotos.length,
+      payrollReceiptsCount,
+      opexReceiptsCount,
+      kasDapurAttachmentsCount,
+      kasDapurRequestAttachmentsCount,
+      hrisSelfiesCount,
+      hrisLeaveAttachmentsCount,
+      hrisCorrectionEvidencesCount,
+      inlineLegacyPhotosCount,
+      estimatedTotalBytes: mediaInv.mediaAssetsBytes + inlineBytes,
+      missingBinaryVariantsCount: mediaInv.missingBinaryVariantsCount,
+    };
+  }
+
   private getBackupDir(): string | null {
     if (this.dbFilePath === ':memory:') return null;
     return path.join(path.dirname(this.dbFilePath), 'backups');
@@ -1003,24 +1140,58 @@ export class ProductionQueueEngine {
     } catch {
       // Checkpoint best-effort
     }
+    const backupSettings = this.getResolvedBackupSettings();
+    const retention = backupSettings.retentionCheckpointCount;
     const safeLabel = label.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const backupFile = path.join(backupDir, `reshoes_${safeLabel}_${Date.now()}.db`);
+    const stamp = Date.now();
+    const backupFile = path.join(backupDir, `reshoes_${safeLabel}_${stamp}.db`);
     fs.copyFileSync(this.dbFilePath, backupFile);
 
-    // Keep last 2 backups to avoid unbounded disk growth in production bundles
+    if (backupSettings.includeAllPhotos && backupSettings.includePhotosInCheckpoint) {
+      try {
+        const mediaBackupDir = path.join(backupDir, `reshoes_${safeLabel}_${stamp}_media`);
+        this.syncMedia.snapshotMediaStoreToDirectory(mediaBackupDir);
+      } catch {
+        // Best-effort media store mirror; do not abort .db safety checkpoint
+      }
+    }
+
+    // Keep latest `retention` backups (and matching _media directories)
     try {
       const files = fs
         .readdirSync(backupDir)
         .filter((f) => f.endsWith('.db'))
         .map((f) => ({ name: f, full: path.join(backupDir, f), mtime: fs.statSync(path.join(backupDir, f)).mtimeMs }))
         .sort((a, b) => b.mtime - a.mtime);
-      files.slice(2).forEach((old) => {
+      const keepDbBases = new Set(files.slice(0, retention).map((f) => f.name.replace(/\.db$/, '')));
+      files.slice(retention).forEach((old) => {
         try {
           fs.unlinkSync(old.full);
         } catch {
           // Ignore prune error
         }
+        const mediaDir = path.join(backupDir, `${old.name.replace(/\.db$/, '')}_media`);
+        if (fs.existsSync(mediaDir)) {
+          try {
+            fs.rmSync(mediaDir, { recursive: true, force: true });
+          } catch {
+            // Ignore prune error
+          }
+        }
       });
+      // Clean orphaned *_media dirs
+      for (const entry of fs.readdirSync(backupDir)) {
+        if (entry.endsWith('_media')) {
+          const base = entry.slice(0, -'_media'.length);
+          if (!keepDbBases.has(base)) {
+            try {
+              fs.rmSync(path.join(backupDir, entry), { recursive: true, force: true });
+            } catch {
+              // Ignore prune error
+            }
+          }
+        }
+      }
     } catch {
       // Ignore cleanup error
     }
@@ -3049,6 +3220,94 @@ export class ProductionQueueEngine {
               }
             });
             this.setKv('members', sanitizedList, now);
+          } else if (k === 'settings' && patch.settings && typeof patch.settings === 'object') {
+            const existingSettings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+            const incomingBackup: Partial<BackupSettings> =
+              patch.settings.backupSettings && typeof patch.settings.backupSettings === 'object'
+                ? patch.settings.backupSettings
+                : {};
+            const existingBackup: Partial<BackupSettings> =
+              existingSettings.backupSettings && typeof existingSettings.backupSettings === 'object'
+                ? existingSettings.backupSettings
+                : {};
+            const defaultBackup = createDefaultBackupSettings(now);
+            const validModes: BackupPhotoResolutionMode[] = ['ALL_VARIANTS', 'ORIGINAL_ONLY', 'MEDIUM_COMPACT'];
+            const resolvedMode: BackupPhotoResolutionMode = validModes.includes(
+              (incomingBackup.photoResolutionMode ?? existingBackup.photoResolutionMode) as BackupPhotoResolutionMode
+            )
+              ? ((incomingBackup.photoResolutionMode ?? existingBackup.photoResolutionMode) as BackupPhotoResolutionMode)
+              : defaultBackup.photoResolutionMode;
+            const mergedBackup: BackupSettings = {
+              includeAllPhotos:
+                incomingBackup.includeAllPhotos ?? existingBackup.includeAllPhotos ?? defaultBackup.includeAllPhotos,
+              photoResolutionMode: resolvedMode,
+              includeOrderAndWorkPhotos:
+                incomingBackup.includeOrderAndWorkPhotos ??
+                existingBackup.includeOrderAndWorkPhotos ??
+                defaultBackup.includeOrderAndWorkPhotos,
+              includeFinanceReceipts:
+                incomingBackup.includeFinanceReceipts ??
+                existingBackup.includeFinanceReceipts ??
+                defaultBackup.includeFinanceReceipts,
+              includeKasDapurAttachments:
+                incomingBackup.includeKasDapurAttachments ??
+                existingBackup.includeKasDapurAttachments ??
+                defaultBackup.includeKasDapurAttachments,
+              includeHrisAttendancePhotos:
+                incomingBackup.includeHrisAttendancePhotos ??
+                existingBackup.includeHrisAttendancePhotos ??
+                defaultBackup.includeHrisAttendancePhotos,
+              includePhotosInCheckpoint:
+                incomingBackup.includePhotosInCheckpoint ??
+                existingBackup.includePhotosInCheckpoint ??
+                defaultBackup.includePhotosInCheckpoint,
+              includePhotosInDrive:
+                incomingBackup.includePhotosInDrive ??
+                existingBackup.includePhotosInDrive ??
+                defaultBackup.includePhotosInDrive,
+              includePhotosInSupabase:
+                incomingBackup.includePhotosInSupabase ??
+                existingBackup.includePhotosInSupabase ??
+                defaultBackup.includePhotosInSupabase,
+              retentionCheckpointCount: Math.max(
+                2,
+                Math.min(
+                  20,
+                  Math.round(
+                    Number(
+                      incomingBackup.retentionCheckpointCount ??
+                        existingBackup.retentionCheckpointCount ??
+                        defaultBackup.retentionCheckpointCount
+                    ) || 5
+                  )
+                )
+              ),
+              autoBackupIntervalMinutes: Math.max(
+                1,
+                Math.min(
+                  1440,
+                  Math.round(
+                    Number(
+                      incomingBackup.autoBackupIntervalMinutes ??
+                        existingBackup.autoBackupIntervalMinutes ??
+                        defaultBackup.autoBackupIntervalMinutes
+                    ) || 5
+                  )
+                )
+              ),
+              updatedAt: now,
+            };
+            this.setKv(
+              'settings',
+              {
+                ...createDefaultSystemSettings(now),
+                ...existingSettings,
+                ...patch.settings,
+                backupSettings: mergedBackup,
+                updatedAt: now,
+              },
+              now
+            );
           } else {
             this.setKv(k, patch[k], now);
           }
@@ -3579,6 +3838,7 @@ export class ProductionQueueEngine {
           const targetShoe =
             p.targetShoeIndex !== null && p.targetShoeIndex !== undefined ? createdShoes[p.targetShoeIndex] : createdShoes[0];
           const photoId = generateId('oph');
+          let resolvedPhotoId = photoId;
           let refUrl = p.dataUrl;
           let thumbnailUrl: string | null = null;
           let mediumUrl: string | null = null;
@@ -3599,6 +3859,7 @@ export class ProductionQueueEngine {
                 originalDataUrl: p.dataUrl,
                 idempotencyKey: `${orderId}:${photoId}`,
               });
+              resolvedPhotoId = savedMedia.asset.photoId;
               refUrl = savedMedia.asset.mediumUrl;
               thumbnailUrl = savedMedia.asset.thumbnailUrl;
               mediumUrl = savedMedia.asset.mediumUrl;
@@ -3611,7 +3872,7 @@ export class ProductionQueueEngine {
           }
           createdOrderPhotos.push({
             id: photoId,
-            photoId,
+            photoId: resolvedPhotoId,
             orderId,
             shoeId: targetShoe?.id ?? null,
             docType: p.docType,
@@ -3994,6 +4255,7 @@ export class ProductionQueueEngine {
       const task = JSON.parse(row.data_json) as WorkAssignment;
       const now = Date.now();
       const photoId = generateId('wph');
+      let resolvedPhotoId = photoId;
       let refUrl = params.imageDataUrl;
       let thumbnailUrl: string | null = null;
       let mediumUrl: string | null = null;
@@ -4015,6 +4277,7 @@ export class ProductionQueueEngine {
             originalDataUrl: params.imageDataUrl,
             idempotencyKey: `${task.id}:${params.photoType}:${photoId}`,
           });
+          resolvedPhotoId = savedMedia.asset.photoId;
           refUrl = savedMedia.asset.mediumUrl;
           thumbnailUrl = savedMedia.asset.thumbnailUrl;
           mediumUrl = savedMedia.asset.mediumUrl;
@@ -4028,7 +4291,7 @@ export class ProductionQueueEngine {
 
       const photo: WorkPhoto = {
         id: photoId,
-        photoId,
+        photoId: resolvedPhotoId,
         assignmentId: task.id,
         shoeId: task.shoeId,
         shoeCode: task.shoeCode,
@@ -6811,6 +7074,7 @@ export class ProductionQueueEngine {
       const existing = this.getKv<OrderPhoto[]>('orderPhotos', []);
       const items: OrderPhoto[] = photos.map((p, i) => {
         const photoId = generateId('oph');
+        let resolvedPhotoId = photoId;
         let refUrl = p.dataUrl;
         let thumbnailUrl: string | null = null;
         let mediumUrl: string | null = null;
@@ -6831,6 +7095,7 @@ export class ProductionQueueEngine {
               originalDataUrl: p.dataUrl,
               idempotencyKey: `${orderId}:${photoId}`,
             });
+            resolvedPhotoId = savedMedia.asset.photoId;
             refUrl = savedMedia.asset.mediumUrl;
             thumbnailUrl = savedMedia.asset.thumbnailUrl;
             mediumUrl = savedMedia.asset.mediumUrl;
@@ -6843,7 +7108,7 @@ export class ProductionQueueEngine {
         }
         return {
           id: photoId,
-          photoId,
+          photoId: resolvedPhotoId,
           orderId,
           shoeId: p.shoeId ?? null,
           docType: p.docType,
@@ -7650,7 +7915,10 @@ export class ProductionQueueEngine {
     needsCloudRestore: boolean;
     cloudRestoreMode: CloudRestoreMode;
     backupsCount: number;
+    mediaBackupsCount: number;
     lastBackupAt: number | null;
+    backupSettings: BackupSettings;
+    photoInventory: BackupPhotoInventorySummary;
     counts: {
       orders: number;
       shoes: number;
@@ -7662,14 +7930,16 @@ export class ProductionQueueEngine {
     this.requireActor(actorId);
     const backupDir = this.getBackupDir();
     let backupsCount = 0;
+    let mediaBackupsCount = 0;
     let lastBackupAt: number | null = null;
     if (backupDir && fs.existsSync(backupDir)) {
-      const files = fs
-        .readdirSync(backupDir)
+      const entries = fs.readdirSync(backupDir);
+      const files = entries
         .filter((f) => f.endsWith('.db'))
         .map((f) => fs.statSync(path.join(backupDir, f)).mtimeMs)
         .sort((a, b) => b - a);
       backupsCount = files.length;
+      mediaBackupsCount = entries.filter((f) => f.endsWith('_media')).length;
       lastBackupAt = files[0] ?? null;
     }
     const countOf = (table: string) =>
@@ -7681,7 +7951,10 @@ export class ProductionQueueEngine {
       needsCloudRestore: this.needsCloudRestore,
       cloudRestoreMode: this.cloudRestoreMode,
       backupsCount,
+      mediaBackupsCount,
       lastBackupAt,
+      backupSettings: this.getResolvedBackupSettings(),
+      photoInventory: this.getBackupPhotoInventory(),
       counts: {
         orders: countOf('orders'),
         shoes: countOf('shoes'),
@@ -7698,12 +7971,15 @@ export class ProductionQueueEngine {
   } {
     const actor = this.requireActor(actorId);
     const backupFile = this.createSafetyBackup('manual_checkpoint');
+    const bs = this.getResolvedBackupSettings();
     this.insertAuditLog(
       actor,
       'MANUAL_DB_BACKUP',
       'System',
       'backup',
-      `${APP_ROLE_LABELS[actor.role]} (${actor.displayName}) membuat backup pengaman database (.db)`
+      `${APP_ROLE_LABELS[actor.role]} (${actor.displayName}) membuat backup pengaman database (.db)${
+        bs.includeAllPhotos && bs.includePhotosInCheckpoint ? ' beserta seluruh folder foto media_store' : ''
+      }`
     );
     return {
       backupFile: backupFile ? path.basename(backupFile) : null,
@@ -7711,12 +7987,64 @@ export class ProductionQueueEngine {
     };
   }
 
-  exportSystemBackupPayload(): {
+  exportSystemBackupPayload(options?: {
+    includePhotos?: boolean;
+    photoResolutionMode?: BackupPhotoResolutionMode;
+  }): {
     exportedAt: number;
     schemaVersion: number;
     snapshot: ServerStateSnapshot;
     pinRecords: Array<{ memberId: string; pinHash: string; updatedAt: number }>;
+    mediaPayloads?: BackupMediaPayloadEntry[];
+    backupManifest: PortableBackupManifest;
   } {
+    const backupSettings = this.getResolvedBackupSettings();
+    const includePhotos = options?.includePhotos ?? backupSettings.includeAllPhotos;
+    const mode: BackupPhotoResolutionMode = options?.photoResolutionMode ?? backupSettings.photoResolutionMode;
+
+    // Migrate any inline order/work base64 photos to media_store only when exporting photos cleanly
+    if (includePhotos && backupSettings.includeOrderAndWorkPhotos) {
+      this.migrateInlineBase64PhotosToMediaStore();
+    }
+
+    const baseSnapshot = this.getFullSnapshot();
+    const hrisFull = this.hrisKas.readSnapshotSlice({ fullBackup: true });
+
+    const snapshot: ServerStateSnapshot = {
+      ...baseSnapshot,
+      ...hrisFull,
+      orderPhotos:
+        includePhotos && backupSettings.includeOrderAndWorkPhotos ? baseSnapshot.orderPhotos : [],
+      workPhotos:
+        includePhotos && backupSettings.includeOrderAndWorkPhotos ? baseSnapshot.workPhotos : [],
+      payrollPayments:
+        includePhotos && backupSettings.includeFinanceReceipts
+          ? baseSnapshot.payrollPayments
+          : baseSnapshot.payrollPayments.map((p) => ({ ...p, receiptImageDataUrl: null })),
+      operatingExpenses:
+        includePhotos && backupSettings.includeFinanceReceipts
+          ? baseSnapshot.operatingExpenses
+          : baseSnapshot.operatingExpenses.map((e) => ({ ...e, receiptImageDataUrl: null })),
+      kasDapurAttachments:
+        includePhotos && backupSettings.includeKasDapurAttachments ? hrisFull.kasDapurAttachments : [],
+      kasDapurExpenseRequests:
+        includePhotos && backupSettings.includeKasDapurAttachments
+          ? hrisFull.kasDapurExpenseRequests
+          : hrisFull.kasDapurExpenseRequests.map((r) => ({ ...r, attachmentUrl: null })),
+      attendanceRecords:
+        includePhotos && backupSettings.includeHrisAttendancePhotos
+          ? hrisFull.attendanceRecords
+          : hrisFull.attendanceRecords.map((r) => ({ ...r, checkInPhotoDataUrl: null })),
+      attendanceLeaves:
+        includePhotos && backupSettings.includeHrisAttendancePhotos
+          ? hrisFull.attendanceLeaves
+          : hrisFull.attendanceLeaves.map((l) => ({ ...l, attachmentUrl: null })),
+      attendanceCorrections:
+        includePhotos && backupSettings.includeHrisAttendancePhotos
+          ? hrisFull.attendanceCorrections
+          : hrisFull.attendanceCorrections.map((c) => ({ ...c, evidenceUrl: null })),
+    };
+
     const pinRecords = (
       this.db.prepare('SELECT member_id, pin_hash, updated_at FROM member_pins').all() as Array<{
         member_id: string;
@@ -7724,28 +8052,64 @@ export class ProductionQueueEngine {
         updated_at: number;
       }>
     ).map((r) => ({ memberId: r.member_id, pinHash: r.pin_hash, updatedAt: r.updated_at }));
+
+    const photoInventory = this.getBackupPhotoInventory();
+    let mediaPayloads: BackupMediaPayloadEntry[] | undefined;
+    let mediaPayloadsBytes = 0;
+    if (includePhotos && backupSettings.includeOrderAndWorkPhotos) {
+      const exportedMedia = this.syncMedia.exportMediaPayloads(mode);
+      mediaPayloads = exportedMedia.entries;
+      mediaPayloadsBytes = exportedMedia.totalBytes;
+    }
+
+    const backupManifest: PortableBackupManifest = {
+      includePhotos,
+      photoResolutionMode: includePhotos ? mode : 'NONE',
+      mediaPayloadsCount: mediaPayloads?.length ?? 0,
+      mediaPayloadsBytes,
+      photoInventory,
+      categoriesIncluded: {
+        orderAndWorkPhotos: includePhotos && backupSettings.includeOrderAndWorkPhotos,
+        financeReceipts: includePhotos && backupSettings.includeFinanceReceipts,
+        kasDapurAttachments: includePhotos && backupSettings.includeKasDapurAttachments,
+        hrisAttendancePhotos: includePhotos && backupSettings.includeHrisAttendancePhotos,
+      },
+    };
+
     return {
       exportedAt: Date.now(),
       schemaVersion: CURRENT_APP_SCHEMA_VERSION,
-      snapshot: this.getFullSnapshot(),
+      snapshot,
       pinRecords,
+      ...(mediaPayloads ? { mediaPayloads } : {}),
+      backupManifest,
     };
   }
 
-  exportPortableBackup(actorId: string | undefined): {
+  exportPortableBackup(
+    actorId: string | undefined,
+    options?: {
+      includePhotos?: boolean;
+      photoResolutionMode?: BackupPhotoResolutionMode;
+    }
+  ): {
     exportedAt: number;
     schemaVersion: number;
     snapshot: ServerStateSnapshot;
     pinRecords: Array<{ memberId: string; pinHash: string; updatedAt: number }>;
+    mediaPayloads?: BackupMediaPayloadEntry[];
+    backupManifest: PortableBackupManifest;
   } {
     this.requireActor(actorId);
     this.createSafetyBackup('portable_export');
-    return this.exportSystemBackupPayload();
+    return this.exportSystemBackupPayload(options);
   }
 
   normalizePortablePayload(rawPayload: unknown): {
     snapshot: Partial<ServerStateSnapshot>;
     pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+    mediaPayloads?: BackupMediaPayloadEntry[];
+    backupManifest?: PortableBackupManifest;
   } {
     return this.normalizeBackupPayload(rawPayload);
   }
@@ -7753,6 +8117,8 @@ export class ProductionQueueEngine {
   private normalizeBackupPayload(rawPayload: unknown): {
     snapshot: Partial<ServerStateSnapshot>;
     pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+    mediaPayloads?: BackupMediaPayloadEntry[];
+    backupManifest?: PortableBackupManifest;
   } {
     let candidate: unknown = rawPayload;
     if (Array.isArray(candidate) && candidate.length > 0) {
@@ -7766,21 +8132,41 @@ export class ProductionQueueEngine {
           const { scrubbed } = scrubDummySimulationFromSnapshot(
             snap as unknown as Record<string, unknown>
           );
+          const rawMediaPayloads = Array.isArray(obj.mediaPayloads)
+            ? (obj.mediaPayloads as BackupMediaPayloadEntry[])
+            : Array.isArray((snap as Record<string, unknown>).mediaPayloads)
+              ? ((snap as Record<string, unknown>).mediaPayloads as BackupMediaPayloadEntry[])
+              : undefined;
+          const rawManifest =
+            obj.backupManifest && typeof obj.backupManifest === 'object'
+              ? (obj.backupManifest as PortableBackupManifest)
+              : undefined;
           return {
             snapshot: scrubbed as Partial<ServerStateSnapshot>,
             pinRecords: Array.isArray(obj.pinRecords)
               ? (obj.pinRecords as Array<{ memberId: string; pinHash: string; updatedAt?: number }>)
               : undefined,
+            ...(rawMediaPayloads ? { mediaPayloads: rawMediaPayloads } : {}),
+            ...(rawManifest ? { backupManifest: rawManifest } : {}),
           };
         }
       }
       if (Array.isArray(obj.orders)) {
         const { scrubbed } = scrubDummySimulationFromSnapshot(obj);
+        const rawMediaPayloads = Array.isArray(obj.mediaPayloads)
+          ? (obj.mediaPayloads as BackupMediaPayloadEntry[])
+          : undefined;
+        const rawManifest =
+          obj.backupManifest && typeof obj.backupManifest === 'object'
+            ? (obj.backupManifest as PortableBackupManifest)
+            : undefined;
         return {
           snapshot: scrubbed as Partial<ServerStateSnapshot>,
           pinRecords: Array.isArray(obj.pinRecords)
             ? (obj.pinRecords as Array<{ memberId: string; pinHash: string; updatedAt?: number }>)
             : undefined,
+          ...(rawMediaPayloads ? { mediaPayloads: rawMediaPayloads } : {}),
+          ...(rawManifest ? { backupManifest: rawManifest } : {}),
         };
       }
       if (obj.payload_json && typeof obj.payload_json === 'object') {
@@ -7808,6 +8194,8 @@ export class ProductionQueueEngine {
     payload: {
       snapshot: Partial<ServerStateSnapshot>;
       pinRecords?: Array<{ memberId: string; pinHash: string; updatedAt?: number }>;
+      mediaPayloads?: BackupMediaPayloadEntry[];
+      backupManifest?: PortableBackupManifest;
     },
     sourceLabel = 'Supabase Auto-Restore'
   ): ServerStateSnapshot {
@@ -8655,6 +9043,13 @@ export class ProductionQueueEngine {
       // Restore or preserve HRIS & Kas Dapur records atomically
       this.hrisKas.restoreSnapshotSlice(s, now);
 
+      // Restore full media_store binaries + media_assets table if provided in backup payload
+      if (Array.isArray(payload.mediaPayloads)) {
+        this.syncMedia.restoreMediaPayloads(payload.mediaPayloads, {
+          replaceExisting: !mergeWithPartialTech,
+        });
+      }
+
       this.setKv('schema_version', CURRENT_APP_SCHEMA_VERSION, now);
       this.setKv('app_build_tag', CURRENT_APP_BUILD_TAG, now);
       if (restoredOrdersCount > 0) {
@@ -8712,8 +9107,13 @@ export class ProductionQueueEngine {
         ? rootObj.snapshot
         : rootObj
     ) as Partial<ServerStateSnapshot>;
+    const incomingMediaPayloads = Array.isArray(rootObj.mediaPayloads)
+      ? (rootObj.mediaPayloads as BackupMediaPayloadEntry[])
+      : Array.isArray((s as Record<string, unknown>).mediaPayloads)
+        ? ((s as Record<string, unknown>).mediaPayloads as BackupMediaPayloadEntry[])
+        : undefined;
 
-    return this.runTx(() => {
+    const snapshot = this.runTx(() => {
       const now = Date.now();
 
       const arrayKvKeys: Array<keyof ServerStateSnapshot> = [
@@ -9002,8 +9402,15 @@ export class ProductionQueueEngine {
           .run(cleanPal.id, cleanPal.actorId, cleanPal.action, cleanPal.entityId, cleanPal.createdAt, JSON.stringify(cleanPal));
       });
 
+      this.hrisKas.appendSnapshotSlice(s, now);
+
+      if (incomingMediaPayloads && incomingMediaPayloads.length > 0) {
+        this.syncMedia.restoreMediaPayloads(incomingMediaPayloads, { replaceExisting: false });
+      }
+
       return this.getFullSnapshot();
     });
+    return snapshot;
   }
 
   getHealthProbe(): { ok: boolean; queryMs: number; ordersCount: number; stateVersion: number } {
@@ -11655,6 +12062,16 @@ export class ProductionQueueEngine {
             createdAt: now,
           };
           this.setKv('workPhotos', [addedWorkPhoto, ...workPhotos], now);
+          this.syncMedia.recordSyncChange({
+            entityType: 'WORK_PHOTO',
+            recordId: addedWorkPhoto.id,
+            operation: 'INSERT',
+            version: 1,
+            updatedBy: actor.id,
+            actorName: actor.displayName,
+            payload: addedWorkPhoto as unknown as Record<string, unknown>,
+            createdAt: now,
+          });
           const asgRow = this.db
             .prepare('SELECT data_json FROM work_assignments WHERE id = ?')
             .get(params.assignmentId) as { data_json: string } | undefined;
@@ -11698,6 +12115,16 @@ export class ProductionQueueEngine {
           createdAt: now,
         };
         this.setKv('orderPhotos', [orderPhoto, ...orderPhotos], now);
+        this.syncMedia.recordSyncChange({
+          entityType: 'ORDER_PHOTO',
+          recordId: orderPhoto.id,
+          operation: 'INSERT',
+          version: 1,
+          updatedBy: actor.id,
+          actorName: actor.displayName,
+          payload: orderPhoto as unknown as Record<string, unknown>,
+          createdAt: now,
+        });
         addedOrderPhotos = [orderPhoto];
       }
       return {

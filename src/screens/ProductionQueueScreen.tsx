@@ -38,8 +38,10 @@ import { useReShoes } from '../store/ReShoesContext';
 import {
   ASSIGNMENT_STATUS_LABELS,
   AssignmentStatus,
+  ORDER_PHOTO_DOC_TYPE_LABELS,
   Order,
   OrderPhoto,
+  OrderPhotoDocType,
   PAIR_INVENTORY_USAGE_LABELS,
   PHOTO_TYPE_LABELS,
   PairInventoryUsage,
@@ -163,6 +165,7 @@ export const ProductionQueueScreen: React.FC = () => {
     startAssignment,
     submitToQc,
     stageAndUploadWorkPhoto,
+    stageAndUploadOrderPhotos,
     requestHold,
     ownerUnlockQueueTask,
     addPairInventoryUsage,
@@ -199,6 +202,9 @@ export const ProductionQueueScreen: React.FC = () => {
   const [usageNotes, setUsageNotes] = useState('');
 
   // Quick photo / QR / lightbox / expanded card details state
+  const [photoTargetShoe, setPhotoTargetShoe] = useState<Shoe | null>(null);
+  const [shoePhotoDocType, setShoePhotoDocType] = useState<OrderPhotoDocType>('PROCESS');
+  const [shoePhotoUploading, setShoePhotoUploading] = useState(false);
   const [qrShoe, setQrShoe] = useState<Shoe | null>(null);
   const [lightbox, setLightbox] = useState<{
     url: string;
@@ -211,7 +217,7 @@ export const ProductionQueueScreen: React.FC = () => {
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
 
   const hasOpenModal = Boolean(
-    completeModalTask || holdTargetShoe || ownerUnlockTarget || usageTargetShoe || qrShoe || lightbox
+    completeModalTask || holdTargetShoe || ownerUnlockTarget || usageTargetShoe || photoTargetShoe || qrShoe || lightbox
   );
   useEffect(() => {
     if (hasOpenModal) return;
@@ -273,6 +279,17 @@ export const ProductionQueueScreen: React.FC = () => {
     }
     return map;
   }, [state.orderPhotos]);
+
+  const workPhotosByShoeId = useMemo(() => {
+    const map = new Map<string, WorkPhoto[]>();
+    for (const p of state.workPhotos) {
+      if (!p.shoeId) continue;
+      const list = map.get(p.shoeId);
+      if (list) list.push(p);
+      else map.set(p.shoeId, [p]);
+    }
+    return map;
+  }, [state.workPhotos]);
 
   const workPhotoByShoeId = useMemo(() => {
     const map = new Map<string, WorkPhoto>();
@@ -406,26 +423,50 @@ export const ProductionQueueScreen: React.FC = () => {
     }
   };
 
-  const handleModalPhotoUpload = async (assignmentId: string, photoType: PhotoType, file: File) => {
+  const handleModalPhotoUpload = async (assignmentId: string, photoType: PhotoType, files: File[]) => {
+    if (files.length === 0) return;
     setCompleteUploading(true);
     try {
       const asg = completeModalTask?.id === assignmentId
         ? completeModalTask
         : state.assignments.find((a) => a.id === assignmentId);
-      await stageAndUploadWorkPhoto({
-        assignmentId,
-        shoeId: asg?.shoeId ?? null,
-        shoeCode: asg?.shoeCode ?? null,
-        orderId: asg?.orderId ?? '',
-        transactionId: asg?.orderNumber || asg?.orderId || '',
-        photoType,
-        file,
-        caption: PHOTO_TYPE_LABELS[photoType],
-      });
+      for (const file of files) {
+        await stageAndUploadWorkPhoto({
+          assignmentId,
+          shoeId: asg?.shoeId ?? null,
+          shoeCode: asg?.shoeCode ?? null,
+          orderId: asg?.orderId ?? '',
+          transactionId: asg?.orderNumber || asg?.orderId || '',
+          photoType,
+          file,
+          caption: PHOTO_TYPE_LABELS[photoType],
+        });
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses foto.', 'error');
     } finally {
       setCompleteUploading(false);
+    }
+  };
+
+  const handleShoeQuickPhotoUpload = async (shoe: Shoe, docType: OrderPhotoDocType, files: File[]) => {
+    if (files.length === 0) return;
+    setShoePhotoUploading(true);
+    try {
+      await stageAndUploadOrderPhotos({
+        orderId: shoe.orderId,
+        transactionId: shoe.orderNumber || shoe.orderId,
+        files: files.map((file) => ({
+          file,
+          docType,
+          shoeId: shoe.id,
+          caption: `${shoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[docType]}`,
+        })),
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengunggah foto sepatu.', 'error');
+    } finally {
+      setShoePhotoUploading(false);
     }
   };
 
@@ -624,7 +665,13 @@ export const ProductionQueueScreen: React.FC = () => {
               (p) => p.shoeId === shoe.id || !p.shoeId
             );
             const thumbPhotoObj = shoePhotos[0] ?? workPhotoByShoeId.get(shoe.id) ?? null;
-            const thumbPhoto = thumbPhotoObj?.imageDataUrl ?? null;
+            const thumbPhoto = thumbPhotoObj
+              ? thumbPhotoObj.imageDataUrl ||
+                thumbPhotoObj.thumbnailUrl ||
+                thumbPhotoObj.mediumUrl ||
+                thumbPhotoObj.originalUrl ||
+                null
+              : null;
 
             const queueStat = shoe.queueStatus ?? 'ACTIVE';
             const isHeld = queueStat === 'HOLD' || queueStat === 'BLOCKED';
@@ -686,7 +733,11 @@ export const ProductionQueueScreen: React.FC = () => {
                         type="button"
                         onClick={() =>
                           setLightbox({
-                            url: thumbPhotoObj.originalUrl || thumbPhotoObj.mediumUrl || thumbPhoto,
+                            url:
+                              thumbPhotoObj.originalUrl ||
+                              thumbPhotoObj.mediumUrl ||
+                              thumbPhotoObj.thumbnailUrl ||
+                              thumbPhoto,
                             photoId: thumbPhotoObj.photoId ?? thumbPhotoObj.id,
                             thumbnailUrl: thumbPhotoObj.thumbnailUrl,
                             mediumUrl: thumbPhotoObj.mediumUrl,
@@ -694,7 +745,8 @@ export const ProductionQueueScreen: React.FC = () => {
                             caption: `${shoe.shoeCode} · ${shoe.brand}`,
                           })
                         }
-                        className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] sm:h-14 sm:w-14"
+                        aria-label={`Lihat foto ${shoe.shoeCode} layar penuh`}
+                        className="h-12 w-12 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] transition-transform hover:scale-105 sm:h-14 sm:w-14"
                       >
                         <SmartMediaImage
                           photoId={thumbPhotoObj.photoId ?? thumbPhotoObj.id}
@@ -782,6 +834,18 @@ export const ProductionQueueScreen: React.FC = () => {
                         <PauseCircle className="h-3.5 w-3.5" />
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPhotoTargetShoe(shoe);
+                        setShoePhotoDocType('PROCESS');
+                      }}
+                      className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-1.5 text-[var(--text-secondary)] hover:border-[var(--primary)] hover:text-[var(--primary)]"
+                      title="Lihat & Tambah Foto Sepatu"
+                      aria-label={`Lihat dan tambah foto ${shoe.shoeCode}`}
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => setQrShoe(shoe)}
@@ -1037,6 +1101,92 @@ export const ProductionQueueScreen: React.FC = () => {
                         );
                       })}
                     </div>
+                    {(() => {
+                      const shoeWp = workPhotosByShoeId.get(shoe.id) ?? [];
+                      const totalCount = shoePhotos.length + shoeWp.length;
+                      return (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                              Galeri Foto Sepatu ({totalCount})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPhotoTargetShoe(shoe);
+                                setShoePhotoDocType('PROCESS');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1 text-[10px] font-bold text-[var(--primary)] hover:border-[var(--primary)]"
+                            >
+                              <Camera className="h-3 w-3" />
+                              Tambah Foto
+                            </button>
+                          </div>
+                          {totalCount > 0 && (
+                            <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-6">
+                              {shoePhotos.map((ph) => (
+                                <button
+                                  key={`sop_${ph.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setLightbox({
+                                      url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                                      photoId: ph.photoId ?? ph.id,
+                                      thumbnailUrl: ph.thumbnailUrl,
+                                      mediumUrl: ph.mediumUrl,
+                                      originalUrl: ph.originalUrl,
+                                      caption: `${shoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                                    })
+                                  }
+                                  className="relative aspect-square cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)]"
+                                >
+                                  <SmartMediaImage
+                                    photoId={ph.photoId ?? ph.id}
+                                    src={ph.imageDataUrl}
+                                    thumbnailUrl={ph.thumbnailUrl}
+                                    mediumUrl={ph.mediumUrl}
+                                    originalUrl={ph.originalUrl}
+                                    variant="THUMBNAIL"
+                                    uploadStatus={ph.uploadStatus}
+                                    alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                              {shoeWp.map((wp) => (
+                                <button
+                                  key={`swp_${wp.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setLightbox({
+                                      url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
+                                      photoId: wp.photoId ?? wp.id,
+                                      thumbnailUrl: wp.thumbnailUrl,
+                                      mediumUrl: wp.mediumUrl,
+                                      originalUrl: wp.originalUrl,
+                                      caption: `${shoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
+                                    })
+                                  }
+                                  className="relative aspect-square cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)]"
+                                >
+                                  <SmartMediaImage
+                                    photoId={wp.photoId ?? wp.id}
+                                    src={wp.imageDataUrl}
+                                    thumbnailUrl={wp.thumbnailUrl}
+                                    mediumUrl={wp.mediumUrl}
+                                    originalUrl={wp.originalUrl}
+                                    variant="THUMBNAIL"
+                                    uploadStatus={wp.uploadStatus}
+                                    alt={wp.photoType}
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </ReShoesCard>
@@ -1094,11 +1244,12 @@ export const ProductionQueueScreen: React.FC = () => {
                     <input
                       type="file"
                       accept="image/*"
+                      multiple
                       disabled={completeUploading}
                       className="hidden"
                       onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) void handleModalPhotoUpload(completeModalTask.id, pt, file);
+                        const files = Array.from(e.target.files ?? []);
+                        if (files.length > 0) void handleModalPhotoUpload(completeModalTask.id, pt, files);
                         e.target.value = '';
                       }}
                     />
@@ -1109,9 +1260,21 @@ export const ProductionQueueScreen: React.FC = () => {
               {modalPhotos.length > 0 && (
                 <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {modalPhotos.map((ph) => (
-                    <div
+                    <button
                       key={ph.id}
-                      className="relative aspect-square overflow-hidden rounded-lg border border-[var(--border-default)]"
+                      type="button"
+                      onClick={() =>
+                        setLightbox({
+                          url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                          photoId: ph.photoId ?? ph.id,
+                          thumbnailUrl: ph.thumbnailUrl,
+                          mediumUrl: ph.mediumUrl,
+                          originalUrl: ph.originalUrl,
+                          caption: `${completeModalTask.shoeCode} · ${PHOTO_TYPE_LABELS[ph.photoType] ?? ph.photoType}`,
+                        })
+                      }
+                      aria-label={`Lihat foto ${PHOTO_TYPE_LABELS[ph.photoType] ?? ph.photoType} layar penuh`}
+                      className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)]"
                     >
                       <SmartMediaImage
                         photoId={ph.photoId ?? ph.id}
@@ -1122,12 +1285,12 @@ export const ProductionQueueScreen: React.FC = () => {
                         variant="MEDIUM"
                         uploadStatus={ph.uploadStatus}
                         alt={ph.photoType}
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
                       />
                       <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1 text-[9px] font-bold text-white">
                         {ph.photoType}
                       </span>
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
@@ -1358,6 +1521,138 @@ export const ProductionQueueScreen: React.FC = () => {
             </div>
           </div>
         )}
+      </ModalDialog>
+
+      <ModalDialog
+        open={Boolean(photoTargetShoe)}
+        onClose={() => setPhotoTargetShoe(null)}
+        title={`Foto Sepatu · ${photoTargetShoe?.shoeCode ?? ''}`}
+        subtitle={
+          photoTargetShoe
+            ? `${photoTargetShoe.brand} ${photoTargetShoe.model ?? ''} · Semua peran workshop dapat melihat & menambah foto`
+            : ''
+        }
+        maxWidthClass="max-w-lg"
+      >
+        {photoTargetShoe && (() => {
+          const ordPhotos = (orderPhotosByOrderId.get(photoTargetShoe.orderId) ?? []).filter(
+            (p) => p.shoeId === photoTargetShoe.id || !p.shoeId
+          );
+          const wrkPhotos = workPhotosByShoeId.get(photoTargetShoe.id) ?? [];
+          const total = ordPhotos.length + wrkPhotos.length;
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
+                <select
+                  value={shoePhotoDocType}
+                  onChange={(e) => setShoePhotoDocType(e.target.value as OrderPhotoDocType)}
+                  aria-label="Kategori Foto Sepatu"
+                  className="min-h-[38px] flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 text-xs font-semibold outline-none"
+                >
+                  <option value="INITIAL_CONDITION">Foto Awal</option>
+                  <option value="DAMAGE_DETAIL">Foto Kerusakan</option>
+                  <option value="PROCESS">Foto Proses</option>
+                  <option value="FINAL_RESULT">Foto Hasil</option>
+                </select>
+                <label
+                  className={`inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] ${
+                    shoePhotoUploading ? 'pointer-events-none opacity-60' : ''
+                  }`}
+                >
+                  <Camera className="h-4 w-4" />
+                  <span>{shoePhotoUploading ? 'Mengunggah...' : 'Tambah Foto'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    disabled={shoePhotoUploading}
+                    className="hidden"
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? []);
+                      if (files.length > 0) {
+                        void handleShoeQuickPhotoUpload(photoTargetShoe, shoePhotoDocType, files);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              {total === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--border-default)] py-8 text-center text-[11px] text-[var(--text-muted)]">
+                  Belum ada foto untuk sepatu ini. Pilih kategori lalu tekan &ldquo;Tambah Foto&rdquo;.
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                  {ordPhotos.map((ph) => (
+                    <button
+                      key={`mop_${ph.id}`}
+                      type="button"
+                      onClick={() =>
+                        setLightbox({
+                          url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                          photoId: ph.photoId ?? ph.id,
+                          thumbnailUrl: ph.thumbnailUrl,
+                          mediumUrl: ph.mediumUrl,
+                          originalUrl: ph.originalUrl,
+                          caption: `${photoTargetShoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                        })
+                      }
+                      className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
+                    >
+                      <SmartMediaImage
+                        photoId={ph.photoId ?? ph.id}
+                        src={ph.imageDataUrl}
+                        thumbnailUrl={ph.thumbnailUrl}
+                        mediumUrl={ph.mediumUrl}
+                        originalUrl={ph.originalUrl}
+                        variant="MEDIUM"
+                        uploadStatus={ph.uploadStatus}
+                        alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
+                        className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                      />
+                      <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                        {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
+                      </span>
+                    </button>
+                  ))}
+                  {wrkPhotos.map((wp) => (
+                    <button
+                      key={`mwp_${wp.id}`}
+                      type="button"
+                      onClick={() =>
+                        setLightbox({
+                          url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
+                          photoId: wp.photoId ?? wp.id,
+                          thumbnailUrl: wp.thumbnailUrl,
+                          mediumUrl: wp.mediumUrl,
+                          originalUrl: wp.originalUrl,
+                          caption: `${photoTargetShoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
+                        })
+                      }
+                      className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
+                    >
+                      <SmartMediaImage
+                        photoId={wp.photoId ?? wp.id}
+                        src={wp.imageDataUrl}
+                        thumbnailUrl={wp.thumbnailUrl}
+                        mediumUrl={wp.mediumUrl}
+                        originalUrl={wp.originalUrl}
+                        variant="MEDIUM"
+                        uploadStatus={wp.uploadStatus}
+                        alt={wp.photoType}
+                        className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                      />
+                      <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                        {wp.photoType}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </ModalDialog>
 
       <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} printerSettings={state.printerSettings} />

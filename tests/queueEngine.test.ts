@@ -14,6 +14,7 @@ import {
 } from '../server/ssotLiveStorage.ts';
 import { pushSupabaseBackup } from '../server/supabaseBackup.ts';
 import { DEFAULT_TECHNICIAN_LEVEL_RATES_RP } from '../src/data/masterData.ts';
+import { splitBackupPayloadIntoHttpChunks } from '../src/services/firestoreSync.ts';
 import {
   buildNextDriveStagingRecord,
   buildPushedDriveStagingRecord,
@@ -2109,6 +2110,235 @@ test('TEST 17: Custom workflow template category, templateId binding, and percen
     engine.close();
   }
 });
+
+test('TEST 40: Settingan Backup & Semua Foto Tanpa Terkecuali: photo inventory, checkpoint media_store mirror, full-photo export & chunked restore', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reshoes-full-photo-backup-'));
+  const dbPath = path.join(tmpDir, 'workshop.db');
+  const engine = new ProductionQueueEngine(dbPath);
+  const PNG_A = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const PNG_B = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  try {
+    // 1. Update backupSettings via syncNonQueueCollections and verify normalization/clamping
+    const initSnap = engine.getFullSnapshot();
+    const afterSettings = engine.syncNonQueueCollections('acc_owner', {
+      settings: {
+        ...initSnap.settings,
+        backupSettings: {
+          includeAllPhotos: true,
+          photoResolutionMode: 'ALL_VARIANTS',
+          includeOrderAndWorkPhotos: true,
+          includeFinanceReceipts: true,
+          includeKasDapurAttachments: true,
+          includeHrisAttendancePhotos: true,
+          includePhotosInCheckpoint: true,
+          includePhotosInDrive: true,
+          includePhotosInSupabase: true,
+          retentionCheckpointCount: 4,
+          autoBackupIntervalMinutes: 10,
+          updatedAt: Date.now(),
+        },
+      },
+    });
+    assert.equal(afterSettings.settings.backupSettings?.retentionCheckpointCount, 4);
+    assert.equal(afterSettings.settings.backupSettings?.photoResolutionMode, 'ALL_VARIANTS');
+
+    // 2. Seed all 4 photo categories without exception:
+    // (a) OrderPhoto + WorkPhoto (distinct images so SHA256 dedup keeps 2 media assets)
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Pelanggan Backup Foto',
+      deadlineDays: 3,
+      shoes: [makeShoe('Nike', 'Dunk Low', 'DEEP_CLEAN', 120_000)],
+      billing: makeBilling(120_000),
+      initialPhotos: [
+        {
+          dataUrl: PNG_A,
+          sizeBytes: 120,
+          docType: 'ORDER_ENTRY',
+          caption: 'Foto Order Masuk',
+          targetShoeIndex: 0,
+          isPrimary: true,
+        },
+      ],
+    });
+    const orderPhotoId = created.snapshot.orderPhotos[0].photoId!;
+    const firstTask = created.snapshot.assignments.find((a) => a.shoeId === created.shoes[0].id)!;
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: firstTask.id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: firstTask.id });
+    const afterWorkPhoto = engine.uploadWorkPhoto({
+      actorId: 'acc_tek_01',
+      assignmentId: firstTask.id,
+      photoType: 'BEFORE',
+      imageDataUrl: PNG_B,
+      caption: 'Foto Before Teknisi',
+    });
+    const workPhotoId = afterWorkPhoto.workPhotos[0].photoId!;
+
+    // (b) Finance receipts (PayrollPayment + OPEX)
+    // (c) Kas Dapur attachment + (d) HRIS attendance selfie via syncNonQueueCollections / SQLite tables
+    const now = Date.now();
+    engine.syncNonQueueCollections('acc_owner', {
+      payrollPayments: [
+        {
+          id: 'pp_bkp_1',
+          payrollId: 'pr_bkp_1',
+          technicianId: 'acc_tek_01',
+          technicianName: 'Teknisi 1',
+          periodMonth: '2026-12',
+          amountRp: 50_000,
+          paidAt: now,
+          paymentMethod: 'TRANSFER',
+          receiptImageDataUrl: PNG_A,
+          paidById: 'acc_owner',
+          paidByName: 'Owner',
+          createdAt: now,
+        },
+      ],
+      operatingExpenses: [
+        {
+          id: 'opex_bkp_1',
+          expenseDateMillis: now,
+          categoryCode: 'OTHER',
+          categoryName: 'Lainnya',
+          title: 'Beli Sabun Uji',
+          amountRp: 25_000,
+          paymentMethod: 'CASH',
+          receiptImageDataUrl: PNG_B,
+          status: 'RECORDED',
+          createdById: 'acc_owner',
+          createdByName: 'Owner',
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const hrisSeed = {
+      attendanceRecords: [
+        {
+          id: 'att_bkp_1',
+          memberId: 'acc_tek_01',
+          memberName: 'Teknisi 1',
+          memberRole: 'TECHNICIAN' as const,
+          attendanceDate: '2026-12-18',
+          scheduleId: 'sched_default',
+          scheduleName: 'Reguler',
+          scheduledStartTime: '09:00',
+          scheduledEndTime: '17:00',
+          checkInTime: now,
+          checkOutTime: null,
+          checkInServerOffsetSec: 0,
+          attendanceStatus: 'PRESENT' as const,
+          approvalStatus: 'APPROVED' as const,
+          lateMinutes: 0,
+          graceMinutesApplied: 15,
+          penaltyRateVersion: 1,
+          checkInLat: null,
+          checkInLng: null,
+          checkInAccuracyM: null,
+          checkInDistanceM: null,
+          checkInGpsStatus: 'VALID' as const,
+          checkInSuspicionLevel: 'LOW' as const,
+          checkInSuspicionReasons: [],
+          checkInMockFlag: false,
+          checkInPhotoDataUrl: PNG_A,
+          missingCheckOutFlag: false,
+          isPeriodLocked: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      kasDapurAttachments: [
+        {
+          id: 'kda_bkp_1',
+          transactionId: null,
+          expenseRequestId: 'kdr_bkp_1',
+          fileName: 'nota-kas.png',
+          mimeType: 'image/png',
+          sizeBytes: 120,
+          dataUrl: PNG_B,
+          uploadedById: 'acc_admin',
+          uploadedByName: 'Admin',
+          createdAt: now,
+        },
+      ],
+    };
+    engine.restoreSystemBackupPayload(
+      {
+        snapshot: {
+          ...engine.getFullSnapshot(),
+          ...hrisSeed,
+        },
+      },
+      'Test Seed HRIS & Kas Attachments'
+    );
+
+    // 3. Verify photo inventory counts all categories
+    const dbInfo = engine.getDatabasePersistenceInfo('acc_owner');
+    assert.equal(dbInfo.photoInventory.orderPhotosCount, 1);
+    assert.equal(dbInfo.photoInventory.workPhotosCount, 1);
+    assert.equal(dbInfo.photoInventory.payrollReceiptsCount, 1);
+    assert.equal(dbInfo.photoInventory.opexReceiptsCount, 1);
+    assert.equal(dbInfo.photoInventory.kasDapurAttachmentsCount, 1);
+    assert.equal(dbInfo.photoInventory.hrisSelfiesCount, 1);
+    assert.equal(dbInfo.photoInventory.totalPhotosCount, 6);
+    assert.ok(dbInfo.photoInventory.mediaAssetsCount >= 2);
+
+    // 4. Create checkpoint and verify media_store mirror directory exists
+    const cp = engine.createManualBackupCheckpoint('acc_owner');
+    assert.ok(cp.backupFile, 'Checkpoint file harus dibuat');
+    assert.ok((cp.info.mediaBackupsCount ?? 0) >= 1, 'Folder *_media harus ikut tersimpan');
+
+    // 5. Export full-photo backup and verify mediaPayloads + manifest
+    const exported = engine.exportPortableBackup('acc_owner');
+    assert.equal(exported.backupManifest.includePhotos, true);
+    assert.equal(exported.backupManifest.photoResolutionMode, 'ALL_VARIANTS');
+    assert.ok(exported.mediaPayloads && exported.mediaPayloads.length >= 2);
+    assert.equal(exported.snapshot.payrollPayments[0].receiptImageDataUrl, PNG_A);
+    assert.equal(exported.snapshot.operatingExpenses[0].receiptImageDataUrl, PNG_B);
+    assert.equal(exported.snapshot.kasDapurAttachments[0].dataUrl, PNG_B);
+    assert.equal(exported.snapshot.attendanceRecords[0].checkInPhotoDataUrl, PNG_A);
+
+    // 6. Full restore into a brand new SQLite engine + media_store
+    const restoreDir = path.join(tmpDir, 'restored');
+    const restoredDbPath = path.join(restoreDir, 'workshop.db');
+    const restoredEngine = new ProductionQueueEngine(restoredDbPath);
+    try {
+      restoredEngine.restoreSystemBackupPayload(exported, 'Test Full Photo Restore');
+      const rInfo = restoredEngine.getDatabasePersistenceInfo('acc_owner');
+      assert.equal(rInfo.photoInventory.totalPhotosCount, 6);
+      assert.ok(restoredEngine.getMediaBinaryForMember('acc_owner', orderPhotoId, 'ORIGINAL'));
+      assert.ok(restoredEngine.getMediaBinaryForMember('acc_owner', workPhotoId, 'MEDIUM'));
+
+      // 7. Chunked restore via splitBackupPayloadIntoHttpChunks + appendBackupPayloadSlice
+      const chunkedDir = path.join(tmpDir, 'chunked');
+      const chunkedEngine = new ProductionQueueEngine(path.join(chunkedDir, 'workshop.db'));
+      try {
+        const plan = splitBackupPayloadIntoHttpChunks(exported, 600);
+        assert.ok(plan.appendSlices.length >= 1, 'Payload harus terpecah menjadi beberapa slice');
+        chunkedEngine.restoreSystemBackupPayload(
+          chunkedEngine.normalizePortablePayload(plan.basePayload),
+          'Test Chunked Base Restore'
+        );
+        for (const slice of plan.appendSlices) {
+          chunkedEngine.appendBackupPayloadSlice('acc_owner', slice);
+        }
+        const cInfo = chunkedEngine.getDatabasePersistenceInfo('acc_owner');
+        assert.equal(cInfo.photoInventory.totalPhotosCount, 6);
+        assert.ok(chunkedEngine.getMediaBinaryForMember('acc_owner', orderPhotoId, 'ORIGINAL'));
+        assert.ok(chunkedEngine.getMediaBinaryForMember('acc_owner', workPhotoId, 'MEDIUM'));
+      } finally {
+        chunkedEngine.close();
+      }
+    } finally {
+      restoredEngine.close();
+    }
+  } finally {
+    engine.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Loader2, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
+import { Camera, CheckCircle2, Loader2, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
 import {
   EmptyStateCard,
   FullScreenPhotoModal,
@@ -12,6 +12,8 @@ import {
 import { SmartMediaImage } from '../components/SmartMediaImage';
 import { useReShoes } from '../store/ReShoesContext';
 import {
+  PHOTO_TYPE_LABELS,
+  PhotoType,
   REWORK_DEFECT_LABELS,
   ReworkDefectCategory,
   Shoe,
@@ -21,7 +23,7 @@ import {
 import { formatDateTime, formatRupiah } from '../utils/formatters';
 
 export const QualityControlScreen: React.FC = () => {
-  const { state, isManager, processQcInspection } = useReShoes();
+  const { state, isManager, processQcInspection, stageAndUploadWorkPhoto, showToast } = useReShoes();
   const [inspectTarget, setInspectTarget] = useState<WorkAssignment | null>(null);
   const [qcNotes, setQcNotes] = useState('');
   const [rejectReason, setRejectReason] = useState('');
@@ -29,6 +31,7 @@ export const QualityControlScreen: React.FC = () => {
   const [extraMaterialCostRp, setExtraMaterialCostRp] = useState(0);
   const [extraLaborCostRp, setExtraLaborCostRp] = useState(0);
   const [busyQcAction, setBusyQcAction] = useState<'APPROVE' | 'REJECT' | null>(null);
+  const [uploadingQcPhotoId, setUploadingQcPhotoId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{
     url: string;
     photoId?: string | null;
@@ -134,7 +137,7 @@ export const QualityControlScreen: React.FC = () => {
                         type="button"
                         onClick={() =>
                           setLightbox({
-                            url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
+                            url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
                             photoId: ph.photoId ?? ph.id,
                             thumbnailUrl: ph.thumbnailUrl,
                             mediumUrl: ph.mediumUrl,
@@ -142,7 +145,8 @@ export const QualityControlScreen: React.FC = () => {
                             caption: `${ph.photoType} • ${ph.shoeCode}`,
                           })
                         }
-                        className="relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
+                        aria-label={`Lihat foto ${ph.photoType} layar penuh`}
+                        className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
                       >
                         <SmartMediaImage
                           photoId={ph.photoId ?? ph.id}
@@ -163,7 +167,51 @@ export const QualityControlScreen: React.FC = () => {
                   </div>
                 )}
 
-                <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-3">
+                  <label
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs font-semibold hover:border-[var(--primary)] ${
+                      uploadingQcPhotoId === asg.id ? 'pointer-events-none opacity-60' : ''
+                    }`}
+                  >
+                    {uploadingQcPhotoId === asg.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Camera className="h-3.5 w-3.5 text-[var(--primary)]" />
+                    )}
+                    <span>{uploadingQcPhotoId === asg.id ? 'Mengunggah...' : 'Tambah Foto QC'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      disabled={uploadingQcPhotoId === asg.id}
+                      className="hidden"
+                      onChange={async (e) => {
+                        const files = Array.from(e.target.files ?? []);
+                        e.target.value = '';
+                        if (files.length === 0) return;
+                        setUploadingQcPhotoId(asg.id);
+                        try {
+                          const pt: PhotoType = 'AFTER';
+                          for (const file of files) {
+                            await stageAndUploadWorkPhoto({
+                              assignmentId: asg.id,
+                              shoeId: asg.shoeId,
+                              shoeCode: asg.shoeCode,
+                              orderId: asg.orderId,
+                              transactionId: asg.orderNumber || asg.orderId,
+                              photoType: pt,
+                              file,
+                              caption: `QC ${PHOTO_TYPE_LABELS[pt]}`,
+                            });
+                          }
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : 'Gagal mengunggah foto QC.', 'error');
+                        } finally {
+                          setUploadingQcPhotoId(null);
+                        }
+                      }}
+                    />
+                  </label>
                   <button
                     type="button"
                     onClick={() => {

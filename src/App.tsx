@@ -1,69 +1,107 @@
 import React, { Suspense, lazy } from 'react';
 import { AppShell } from './components/AppShell';
+import { OfflineIndicator } from './components/PWAInstall';
 import { ReShoesProvider, useReShoes } from './store/ReShoesContext';
 
-const ArchiveScreen = lazy(() => import('./screens/ArchiveScreen').then((m) => ({ default: m.ArchiveScreen })));
-const AuditAndProfileScreen = lazy(() =>
+function isDynamicImportFetchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /failed to fetch dynamically imported module|importing a module script failed|loading chunk .* failed|networkerror|fetch failed/i.test(
+    msg
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>,
+  retries = 2
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await loader();
+      } catch (err) {
+        lastError = err;
+        if (!isDynamicImportFetchError(err) || attempt === retries) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  });
+}
+
+const ArchiveScreen = lazyWithRetry(() => import('./screens/ArchiveScreen').then((m) => ({ default: m.ArchiveScreen })));
+const AuditAndProfileScreen = lazyWithRetry(() =>
   import('./screens/AuditAndProfileScreen').then((m) => ({ default: m.AuditAndProfileScreen }))
 );
-const AuthScreen = lazy(() => import('./screens/AuthScreen').then((m) => ({ default: m.AuthScreen })));
-const CustomersScreen = lazy(() => import('./screens/CustomersScreen').then((m) => ({ default: m.CustomersScreen })));
-const DashboardScreen = lazy(() => import('./screens/DashboardScreen').then((m) => ({ default: m.DashboardScreen })));
-const FinanceScreen = lazy(() => import('./screens/FinanceScreen').then((m) => ({ default: m.FinanceScreen })));
-const InventoryScreen = lazy(() => import('./screens/InventoryScreen').then((m) => ({ default: m.InventoryScreen })));
-const OrdersScreen = lazy(() => import('./screens/OrdersScreen').then((m) => ({ default: m.OrdersScreen })));
-const OwnerFinancialCenterScreen = lazy(() =>
+const AuthScreen = lazyWithRetry(() => import('./screens/AuthScreen').then((m) => ({ default: m.AuthScreen })));
+const CustomersScreen = lazyWithRetry(() =>
+  import('./screens/CustomersScreen').then((m) => ({ default: m.CustomersScreen }))
+);
+const DashboardScreen = lazyWithRetry(() =>
+  import('./screens/DashboardScreen').then((m) => ({ default: m.DashboardScreen }))
+);
+const FinanceScreen = lazyWithRetry(() => import('./screens/FinanceScreen').then((m) => ({ default: m.FinanceScreen })));
+const InventoryScreen = lazyWithRetry(() =>
+  import('./screens/InventoryScreen').then((m) => ({ default: m.InventoryScreen }))
+);
+const OrdersScreen = lazyWithRetry(() => import('./screens/OrdersScreen').then((m) => ({ default: m.OrdersScreen })));
+const OwnerFinancialCenterScreen = lazyWithRetry(() =>
   import('./screens/owner/OwnerFinancialCenterScreen').then((m) => ({ default: m.OwnerFinancialCenterScreen }))
 );
-const PartnersScreen = lazy(() => import('./screens/PartnersScreen').then((m) => ({ default: m.PartnersScreen })));
-const PayrollSummaryScreen = lazy(() =>
+const PartnersScreen = lazyWithRetry(() =>
+  import('./screens/PartnersScreen').then((m) => ({ default: m.PartnersScreen }))
+);
+const PayrollSummaryScreen = lazyWithRetry(() =>
   import('./screens/PayrollSummaryScreen').then((m) => ({ default: m.PayrollSummaryScreen }))
 );
-const PosPrinterWhatsAppScreen = lazy(() =>
+const PosPrinterWhatsAppScreen = lazyWithRetry(() =>
   import('./screens/PosPrinterWhatsAppScreen').then((m) => ({ default: m.PosPrinterWhatsAppScreen }))
 );
-const ProductionControlCenterScreen = lazy(() =>
+const ProductionControlCenterScreen = lazyWithRetry(() =>
   import('./screens/ProductionControlCenterScreen').then((m) => ({ default: m.ProductionControlCenterScreen }))
 );
-const ProductionQueueScreen = lazy(() =>
+const ProductionQueueScreen = lazyWithRetry(() =>
   import('./screens/ProductionQueueScreen').then((m) => ({ default: m.ProductionQueueScreen }))
 );
-const QualityControlScreen = lazy(() =>
+const QualityControlScreen = lazyWithRetry(() =>
   import('./screens/QualityControlScreen').then((m) => ({ default: m.QualityControlScreen }))
 );
-const ReportsScreen = lazy(() => import('./screens/ReportsScreen').then((m) => ({ default: m.ReportsScreen })));
-const ServicesAndCatalogScreen = lazy(() =>
+const ReportsScreen = lazyWithRetry(() => import('./screens/ReportsScreen').then((m) => ({ default: m.ReportsScreen })));
+const ServicesAndCatalogScreen = lazyWithRetry(() =>
   import('./screens/ServicesAndCatalogScreen').then((m) => ({ default: m.ServicesAndCatalogScreen }))
 );
-const TasksScreen = lazy(() => import('./screens/TasksScreen').then((m) => ({ default: m.TasksScreen })));
-const TechniciansScreen = lazy(() =>
+const TasksScreen = lazyWithRetry(() => import('./screens/TasksScreen').then((m) => ({ default: m.TasksScreen })));
+const TechniciansScreen = lazyWithRetry(() =>
   import('./screens/TechniciansScreen').then((m) => ({ default: m.TechniciansScreen }))
 );
-const WaitingListScreen = lazy(() =>
+const WaitingListScreen = lazyWithRetry(() =>
   import('./screens/WaitingListScreen').then((m) => ({ default: m.WaitingListScreen }))
 );
-const SystemAuditEngineScreen = lazy(() =>
+const SystemAuditEngineScreen = lazyWithRetry(() =>
   import('./screens/SystemAuditEngineScreen').then((m) => ({ default: m.SystemAuditEngineScreen }))
 );
-const SystemArchitectureScreen = lazy(() =>
+const SystemArchitectureScreen = lazyWithRetry(() =>
   import('./screens/SystemArchitectureScreen').then((m) => ({ default: m.SystemArchitectureScreen }))
 );
-const CompanyVisionMissionScreen = lazy(() =>
+const CompanyVisionMissionScreen = lazyWithRetry(() =>
   import('./screens/CompanyVisionMissionScreen').then((m) => ({ default: m.CompanyVisionMissionScreen }))
 );
-const SopLibraryScreen = lazy(() =>
+const SopLibraryScreen = lazyWithRetry(() =>
   import('./screens/SopLibraryScreen').then((m) => ({ default: m.SopLibraryScreen }))
 );
-const AttendanceSelfServiceScreen = lazy(() =>
+const AttendanceSelfServiceScreen = lazyWithRetry(() =>
   import('./screens/AttendanceSelfServiceScreen').then((m) => ({ default: m.AttendanceSelfServiceScreen }))
 );
-const HrManagementScreen = lazy(() =>
+const HrManagementScreen = lazyWithRetry(() =>
   import('./screens/HrManagementScreen').then((m) => ({ default: m.HrManagementScreen }))
 );
-const KasDapurScreen = lazy(() =>
+const KasDapurScreen = lazyWithRetry(() =>
   import('./screens/KasDapurScreen').then((m) => ({ default: m.KasDapurScreen }))
 );
-const ReportCenterScreen = lazy(() =>
+const ReportCenterScreen = lazyWithRetry(() =>
   import('./screens/ReportCenterScreen').then((m) => ({ default: m.ReportCenterScreen }))
 );
 
@@ -117,27 +155,48 @@ const ReShoesRouter: React.FC = () => {
 
   React.useEffect(() => {
     if (!activeMember) return;
-    const prefetch = () => {
-      void import('./screens/DashboardScreen');
-      void import('./screens/ProductionQueueScreen');
-      void import('./screens/QualityControlScreen');
-      void import('./screens/SystemArchitectureScreen');
-      void import('./screens/SopLibraryScreen');
-      if (activeMember.role === 'TECHNICIAN') {
-        void import('./screens/TasksScreen');
-        void import('./screens/WaitingListScreen');
-        void import('./screens/AttendanceSelfServiceScreen');
-      } else {
-        void import('./screens/OrdersScreen');
-        void import('./screens/CustomersScreen');
-        void import('./screens/FinanceScreen');
-        void import('./screens/HrManagementScreen');
-        void import('./screens/KasDapurScreen');
-        if (activeMember.role === 'OWNER') {
-          void import('./screens/owner/OwnerFinancialCenterScreen');
-        }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    let cancelled = false;
+    const loaders: Array<() => Promise<unknown>> = [
+      () => import('./screens/DashboardScreen'),
+      () => import('./screens/ProductionQueueScreen'),
+      () => import('./screens/QualityControlScreen'),
+      () => import('./screens/SystemArchitectureScreen'),
+      () => import('./screens/SopLibraryScreen'),
+    ];
+    if (activeMember.role === 'TECHNICIAN') {
+      loaders.push(
+        () => import('./screens/TasksScreen'),
+        () => import('./screens/WaitingListScreen'),
+        () => import('./screens/AttendanceSelfServiceScreen')
+      );
+    } else {
+      loaders.push(
+        () => import('./screens/OrdersScreen'),
+        () => import('./screens/CustomersScreen'),
+        () => import('./screens/FinanceScreen'),
+        () => import('./screens/HrManagementScreen'),
+        () => import('./screens/KasDapurScreen')
+      );
+      if (activeMember.role === 'OWNER') {
+        loaders.push(() => import('./screens/owner/OwnerFinancialCenterScreen'));
       }
+    }
+
+    const prefetch = () => {
+      void (async () => {
+        for (const load of loaders) {
+          if (cancelled || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+          try {
+            await load();
+          } catch {
+            // Silently ignore transient prefetch failures (e.g. server restart or offline blip)
+            return;
+          }
+        }
+      })();
     };
+
     if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
       const id = (
         window as unknown as {
@@ -146,6 +205,7 @@ const ReShoesRouter: React.FC = () => {
         }
       ).requestIdleCallback(prefetch, { timeout: 1500 });
       return () => {
+        cancelled = true;
         (
           window as unknown as {
             cancelIdleCallback?: (id: number) => void;
@@ -153,8 +213,11 @@ const ReShoesRouter: React.FC = () => {
         ).cancelIdleCallback?.(id);
       };
     }
-    const timer = setTimeout(prefetch, 400);
-    return () => clearTimeout(timer);
+    const timer = setTimeout(prefetch, 600);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [activeMember]);
 
   if (!activeMember) {
@@ -323,6 +386,7 @@ export default function App() {
     <AppErrorBoundary>
       <ReShoesProvider>
         <ReShoesRouter />
+        <OfflineIndicator />
       </ReShoesProvider>
     </AppErrorBoundary>
   );

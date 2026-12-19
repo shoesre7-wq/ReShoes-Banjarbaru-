@@ -1,4 +1,5 @@
 import type {
+  BackupSettings,
   InventoryItem,
   MasterServiceItem,
   OwnerFinancialTarget,
@@ -945,6 +946,23 @@ export function createDefaultOwnerTarget(now = Date.now()): OwnerFinancialTarget
   };
 }
 
+export function createDefaultBackupSettings(now = Date.now()): BackupSettings {
+  return {
+    includeAllPhotos: true,
+    photoResolutionMode: 'ALL_VARIANTS',
+    includeOrderAndWorkPhotos: true,
+    includeFinanceReceipts: true,
+    includeKasDapurAttachments: true,
+    includeHrisAttendancePhotos: true,
+    includePhotosInCheckpoint: true,
+    includePhotosInDrive: true,
+    includePhotosInSupabase: true,
+    retentionCheckpointCount: 5,
+    autoBackupIntervalMinutes: 5,
+    updatedAt: now,
+  };
+}
+
 export function createDefaultSystemSettings(now = Date.now()): SystemSettings {
   return {
     id: 'settings_default',
@@ -968,6 +986,7 @@ export function createDefaultSystemSettings(now = Date.now()): SystemSettings {
     slaIncludeHoldTime: false,
     autoBackupSupabase: true,
     autoSyncFirestore: true,
+    backupSettings: createDefaultBackupSettings(now),
     updatedAt: now,
   };
 }

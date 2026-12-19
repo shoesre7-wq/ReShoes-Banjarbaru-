@@ -374,37 +374,42 @@ export class HrisAndKasDapurEngine {
     return (this.db.prepare(sql).all(...params) as Array<{ data_json: string }>).map((r) => JSON.parse(r.data_json) as T);
   }
 
-  readSnapshotSlice(): HrisKasSnapshotSlice {
+  readSnapshotSlice(opts?: { fullBackup?: boolean }): HrisKasSnapshotSlice {
+    const full = Boolean(opts?.fullBackup);
+    const lim = (n: number) => (full ? '' : ` LIMIT ${n}`);
     return {
       attendanceSettings: this.getAttendanceSettings(),
       attendanceRateHistory: this.getAll<AttendanceRateChangeLog>('SELECT data_json FROM attendance_rate_history ORDER BY rate_version DESC'),
       workSchedules: this.getAll<WorkSchedule>('SELECT data_json FROM work_schedules ORDER BY is_default DESC, updated_at DESC'),
       workScheduleAssignments: this.getAll<WorkScheduleAssignment>('SELECT data_json FROM work_schedule_assignments ORDER BY effective_from DESC'),
       holidayCalendar: this.getAll<HolidayCalendarItem>('SELECT data_json FROM holiday_calendar ORDER BY holiday_date ASC'),
-      attendanceRecords: this.getAll<AttendanceRecord>('SELECT data_json FROM attendance_records ORDER BY attendance_date DESC, created_at DESC LIMIT 1500'),
-      attendanceLocationLogs: this.getAll<AttendanceLocationLog>('SELECT data_json FROM attendance_location_logs ORDER BY captured_at DESC LIMIT 1500'),
-      attendanceLeaves: this.getAll<AttendanceLeaveRequest>('SELECT data_json FROM attendance_leave_requests ORDER BY created_at DESC LIMIT 600'),
-      attendanceCorrections: this.getAll<AttendanceCorrectionRequest>('SELECT data_json FROM attendance_correction_requests ORDER BY created_at DESC LIMIT 600'),
-      attendancePenalties: this.getAll<AttendancePenalty>('SELECT data_json FROM attendance_penalties ORDER BY attendance_date DESC, created_at DESC LIMIT 1200'),
-      attendancePenaltyPayments: this.getAll<AttendancePenaltyPayment>('SELECT data_json FROM attendance_penalty_payments ORDER BY paid_at DESC LIMIT 1200'),
+      attendanceRecords: this.getAll<AttendanceRecord>(`SELECT data_json FROM attendance_records ORDER BY attendance_date DESC, created_at DESC${lim(1500)}`),
+      attendanceLocationLogs: this.getAll<AttendanceLocationLog>(`SELECT data_json FROM attendance_location_logs ORDER BY captured_at DESC${lim(1500)}`),
+      attendanceLeaves: this.getAll<AttendanceLeaveRequest>(`SELECT data_json FROM attendance_leave_requests ORDER BY created_at DESC${lim(600)}`),
+      attendanceCorrections: this.getAll<AttendanceCorrectionRequest>(`SELECT data_json FROM attendance_correction_requests ORDER BY created_at DESC${lim(600)}`),
+      attendancePenalties: this.getAll<AttendancePenalty>(`SELECT data_json FROM attendance_penalties ORDER BY attendance_date DESC, created_at DESC${lim(1200)}`),
+      attendancePenaltyPayments: this.getAll<AttendancePenaltyPayment>(`SELECT data_json FROM attendance_penalty_payments ORDER BY paid_at DESC${lim(1200)}`),
       attendanceMonthlyLocks: this.getAll<AttendanceMonthlySummary>('SELECT data_json FROM attendance_monthly_summaries ORDER BY month_key DESC'),
       kasDapurSettings: this.getKasDapurSettings(),
       kasDapurCategories: this.getAll<KasDapurCategory>('SELECT data_json FROM kas_dapur_categories ORDER BY sort_order ASC, code ASC'),
-      kasDapurTransactions: this.getAll<KasDapurTransaction>('SELECT data_json FROM kas_dapur_transactions ORDER BY transaction_time DESC, created_at DESC LIMIT 2000'),
-      kasDapurAttachments: this.getAll<KasDapurAttachment>('SELECT data_json FROM kas_dapur_attachments ORDER BY created_at DESC LIMIT 500'),
-      kasDapurExpenseRequests: this.getAll<KasDapurExpenseRequest>('SELECT data_json FROM kas_dapur_expense_requests ORDER BY created_at DESC LIMIT 600'),
+      kasDapurTransactions: this.getAll<KasDapurTransaction>(`SELECT data_json FROM kas_dapur_transactions ORDER BY transaction_time DESC, created_at DESC${lim(2000)}`),
+      kasDapurAttachments: this.getAll<KasDapurAttachment>(`SELECT data_json FROM kas_dapur_attachments ORDER BY created_at DESC${lim(500)}`),
+      kasDapurExpenseRequests: this.getAll<KasDapurExpenseRequest>(`SELECT data_json FROM kas_dapur_expense_requests ORDER BY created_at DESC${lim(600)}`),
       kasDapurReconciliations: this.getAll<KasDapurReconciliation>('SELECT data_json FROM kas_dapur_reconciliations ORDER BY month_key DESC'),
     };
   }
 
   restoreSnapshotSlice(incoming: Partial<HrisKasSnapshotSlice>, now = Date.now()): void {
-    const existing = this.readSnapshotSlice();
+    const existing = this.readSnapshotSlice({ fullBackup: true });
     const shouldReplaceAttendance =
       Array.isArray(incoming.attendanceRecords) ||
       Array.isArray(incoming.attendancePenalties) ||
-      Array.isArray(incoming.attendanceLeaves);
+      Array.isArray(incoming.attendanceLeaves) ||
+      Array.isArray(incoming.attendanceCorrections);
     const shouldReplaceKas =
-      Array.isArray(incoming.kasDapurTransactions) || Array.isArray(incoming.kasDapurExpenseRequests);
+      Array.isArray(incoming.kasDapurTransactions) ||
+      Array.isArray(incoming.kasDapurExpenseRequests) ||
+      Array.isArray(incoming.kasDapurAttachments);
 
     if (incoming.attendanceSettings && typeof incoming.attendanceSettings === 'object') {
       const merged = { ...createDefaultAttendanceSettings(now), ...incoming.attendanceSettings };
@@ -571,6 +576,125 @@ export class HrisAndKasDapurEngine {
     }
 
     this.seedDefaultsIfEmpty(now);
+  }
+
+  appendSnapshotSlice(incoming: Partial<HrisKasSnapshotSlice>, now = Date.now()): void {
+    if (Array.isArray(incoming.attendanceRecords)) {
+      for (const r of incoming.attendanceRecords) {
+        if (!r?.id) continue;
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO attendance_records (id, member_id, attendance_date, attendance_status, approval_status, is_period_locked, created_at, updated_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(
+            r.id,
+            r.memberId,
+            r.attendanceDate,
+            r.attendanceStatus,
+            r.approvalStatus,
+            r.isPeriodLocked ? 1 : 0,
+            r.createdAt || now,
+            r.updatedAt || now,
+            JSON.stringify(r)
+          );
+      }
+    }
+    if (Array.isArray(incoming.attendanceLocationLogs)) {
+      for (const l of incoming.attendanceLocationLogs) {
+        if (!l?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO attendance_location_logs (id, member_id, attendance_id, captured_at, data_json) VALUES (?, ?, ?, ?, ?)')
+          .run(l.id, l.memberId, l.attendanceId || null, l.capturedAt || now, JSON.stringify(l));
+      }
+    }
+    if (Array.isArray(incoming.attendanceLeaves)) {
+      for (const lv of incoming.attendanceLeaves) {
+        if (!lv?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO attendance_leave_requests (id, member_id, status, start_date, end_date, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(lv.id, lv.memberId, lv.status, lv.startDate, lv.endDate, lv.createdAt || now, JSON.stringify(lv));
+      }
+    }
+    if (Array.isArray(incoming.attendanceCorrections)) {
+      for (const c of incoming.attendanceCorrections) {
+        if (!c?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO attendance_correction_requests (id, member_id, target_date, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(c.id, c.memberId, c.targetDate, c.status, c.createdAt || now, JSON.stringify(c));
+      }
+    }
+    if (Array.isArray(incoming.attendancePenalties)) {
+      for (const p of incoming.attendancePenalties) {
+        if (!p?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO attendance_penalties (id, member_id, attendance_id, attendance_date, status, final_amount_rp, created_at, updated_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(p.id, p.memberId, p.attendanceId || null, p.attendanceDate, p.status, p.finalAmountRp, p.createdAt || now, p.updatedAt || now, JSON.stringify(p));
+      }
+    }
+    if (Array.isArray(incoming.attendancePenaltyPayments)) {
+      for (const pay of incoming.attendancePenaltyPayments) {
+        if (!pay?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO attendance_penalty_payments (id, penalty_id, member_id, kas_dapur_transaction_id, paid_at, data_json) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(pay.id, pay.penaltyId, pay.memberId, pay.kasDapurTransactionId || null, pay.paidAt || now, JSON.stringify(pay));
+      }
+    }
+    if (Array.isArray(incoming.kasDapurTransactions)) {
+      for (const t of incoming.kasDapurTransactions) {
+        if (!t?.id) continue;
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO kas_dapur_transactions (
+              id, transaction_code, transaction_date, transaction_time, direction, transaction_type,
+              category_id, amount_rp, balance_before_rp, balance_after_rp, linked_penalty_payment_id,
+              reversed_transaction_id, status, is_period_locked, idempotency_key, created_at, data_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            t.id,
+            t.transactionCode,
+            t.transactionDate,
+            t.transactionTime,
+            t.direction,
+            t.transactionType,
+            t.categoryId,
+            t.amountRp,
+            t.balanceBeforeRp,
+            t.balanceAfterRp,
+            t.linkedPenaltyPaymentId || null,
+            t.reversedTransactionId || null,
+            t.status,
+            t.isPeriodLocked ? 1 : 0,
+            t.idempotencyKey || null,
+            t.createdAt || now,
+            JSON.stringify(t)
+          );
+      }
+    }
+    if (Array.isArray(incoming.kasDapurAttachments)) {
+      for (const a of incoming.kasDapurAttachments) {
+        if (!a?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO kas_dapur_attachments (id, transaction_id, expense_request_id, created_at, data_json) VALUES (?, ?, ?, ?, ?)')
+          .run(a.id, a.transactionId || null, a.expenseRequestId || null, a.createdAt || now, JSON.stringify(a));
+      }
+    }
+    if (Array.isArray(incoming.kasDapurExpenseRequests)) {
+      for (const req of incoming.kasDapurExpenseRequests) {
+        if (!req?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO kas_dapur_expense_requests (id, request_code, request_date, requested_by_id, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(req.id, req.requestCode, req.requestDate, req.requestedById, req.status, req.createdAt || now, JSON.stringify(req));
+      }
+    }
+    if (Array.isArray(incoming.kasDapurReconciliations)) {
+      for (const rec of incoming.kasDapurReconciliations) {
+        if (!rec?.id) continue;
+        this.db
+          .prepare('INSERT OR REPLACE INTO kas_dapur_reconciliations (id, month_key, status, updated_at, data_json) VALUES (?, ?, ?, ?, ?)')
+          .run(rec.id, rec.monthKey, rec.status, rec.updatedAt || now, JSON.stringify(rec));
+      }
+    }
   }
 
   private assertMonthNotLockedForAttendance(dateYmd: string): void {

@@ -12,6 +12,7 @@ import {
   Sun,
   UserCheck,
 } from 'lucide-react';
+import { PWAInstallButton } from '../components/PWAInstall';
 import { ReShoesCard, StatusBadge } from '../components/SharedComponents';
 import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
 import { isAndroidGoogleBridgeAvailable } from '../services/gmailAuth';
@@ -132,28 +133,31 @@ export const AuthScreen: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-1 self-start rounded-xl border border-white/15 bg-black/30 p-1 sm:self-center">
-              {(
-                [
-                  { mode: 'light', icon: <Sun className="h-3.5 w-3.5" />, label: 'Terang' },
-                  { mode: 'dark', icon: <Moon className="h-3.5 w-3.5" />, label: 'Gelap' },
-                  { mode: 'system', icon: <Monitor className="h-3.5 w-3.5" />, label: 'Sistem' },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.mode}
-                  type="button"
-                  onClick={() => setAppearanceMode(item.mode)}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
-                    state.appearanceMode === item.mode
-                      ? 'bg-[#E5B339] text-[#101C28]'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+              <PWAInstallButton variant="hero" />
+              <div className="flex items-center gap-1 rounded-xl border border-white/15 bg-black/30 p-1">
+                {(
+                  [
+                    { mode: 'light', icon: <Sun className="h-3.5 w-3.5" />, label: 'Terang' },
+                    { mode: 'dark', icon: <Moon className="h-3.5 w-3.5" />, label: 'Gelap' },
+                    { mode: 'system', icon: <Monitor className="h-3.5 w-3.5" />, label: 'Sistem' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.mode}
+                    type="button"
+                    onClick={() => setAppearanceMode(item.mode)}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
+                      state.appearanceMode === item.mode
+                        ? 'bg-[#E5B339] text-[#101C28]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>

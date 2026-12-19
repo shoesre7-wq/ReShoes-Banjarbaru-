@@ -4,6 +4,8 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   AppRole,
+  BackupMediaPayloadEntry,
+  BackupPhotoResolutionMode,
   MediaAsset,
   MediaUploadStatus,
   MediaVariant,
@@ -1446,5 +1448,271 @@ export class EnterpriseSyncMediaEngine {
       recentMediaAssets: mediaRows.slice(0, 24).map((r) => this.rowToMediaAsset(r)),
       hourlyTransferSeries,
     };
+  }
+
+  getMediaBackupInventory(): {
+    mediaAssetsCount: number;
+    mediaAssetsBytes: number;
+    missingBinaryVariantsCount: number;
+  } {
+    const rows = this.db
+      .prepare('SELECT * FROM media_assets WHERE deleted_at IS NULL')
+      .all() as Array<Record<string, unknown>>;
+    let mediaAssetsBytes = 0;
+    let missingBinaryVariantsCount = 0;
+    for (const r of rows) {
+      const origBuf = this.readMediaBuffer((r.local_original_path as string | null) ?? null);
+      const medBuf = this.readMediaBuffer((r.local_medium_path as string | null) ?? null);
+      const thumbBuf = this.readMediaBuffer((r.local_thumbnail_path as string | null) ?? null);
+      if (origBuf) mediaAssetsBytes += origBuf.length;
+      else missingBinaryVariantsCount += 1;
+      if (medBuf) mediaAssetsBytes += medBuf.length;
+      else if (r.local_medium_path) missingBinaryVariantsCount += 1;
+      if (thumbBuf) mediaAssetsBytes += thumbBuf.length;
+      else if (r.local_thumbnail_path) missingBinaryVariantsCount += 1;
+    }
+    return {
+      mediaAssetsCount: rows.length,
+      mediaAssetsBytes,
+      missingBinaryVariantsCount,
+    };
+  }
+
+  exportMediaPayloads(mode: BackupPhotoResolutionMode = 'ALL_VARIANTS'): {
+    entries: BackupMediaPayloadEntry[];
+    totalBytes: number;
+  } {
+    const rows = this.db
+      .prepare('SELECT * FROM media_assets WHERE deleted_at IS NULL ORDER BY created_at ASC')
+      .all() as Array<Record<string, unknown>>;
+    const entries: BackupMediaPayloadEntry[] = [];
+    let totalBytes = 0;
+    const toDataUrl = (buf: Buffer | null, mime: string): string | null => {
+      if (!buf || buf.length === 0) return null;
+      const b64 = buf.toString('base64');
+      const url = `data:${mime};base64,${b64}`;
+      totalBytes += url.length;
+      return url;
+    };
+
+    for (const r of rows) {
+      const asset = this.rowToMediaAsset(r);
+      const mime = asset.mimeType || 'image/jpeg';
+      const origPath = (r.local_original_path as string | null) ?? null;
+      const medPath = (r.local_medium_path as string | null) ?? null;
+      const thumbPath = (r.local_thumbnail_path as string | null) ?? null;
+
+      const origBuf = mode === 'ALL_VARIANTS' || mode === 'ORIGINAL_ONLY' ? this.readMediaBuffer(origPath) : null;
+      const medBuf =
+        mode === 'ALL_VARIANTS' || mode === 'MEDIUM_COMPACT'
+          ? this.readMediaBuffer(medPath) ?? (mode === 'MEDIUM_COMPACT' ? this.readMediaBuffer(origPath) : null)
+          : null;
+      const thumbBuf = mode === 'ALL_VARIANTS' ? this.readMediaBuffer(thumbPath) : null;
+
+      entries.push({
+        photoId: asset.photoId,
+        asset,
+        localOriginalPath: origPath,
+        localMediumPath: medPath,
+        localThumbnailPath: thumbPath,
+        originalDataUrl: toDataUrl(origBuf, mime),
+        mediumDataUrl: toDataUrl(medBuf, mime),
+        thumbnailDataUrl: toDataUrl(thumbBuf, mime),
+      });
+    }
+    return { entries, totalBytes };
+  }
+
+  restoreMediaPayloads(
+    entries: BackupMediaPayloadEntry[] | undefined,
+    options?: { replaceExisting?: boolean }
+  ): { restoredCount: number; restoredBytes: number } {
+    if (!Array.isArray(entries)) {
+      return { restoredCount: 0, restoredBytes: 0 };
+    }
+    if (options?.replaceExisting) {
+      this.db.exec('DELETE FROM media_assets;');
+      this.inMemoryBuffers.clear();
+      if (this.mediaStoreDir && fs.existsSync(this.mediaStoreDir)) {
+        for (const sub of ['THUMBNAILS', 'MEDIUM', 'ORIGINAL']) {
+          const dir = path.join(this.mediaStoreDir, sub);
+          if (fs.existsSync(dir)) {
+            for (const f of fs.readdirSync(dir)) {
+              try {
+                fs.rmSync(path.join(dir, f), { recursive: true, force: true });
+              } catch {
+                // Ignore best-effort cleanup error
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let restoredCount = 0;
+    let restoredBytes = 0;
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO media_assets (
+        photo_id, transaction_id, order_id, shoe_id, assignment_id, entity_kind, stage_type,
+        owner_id, owner_name, file_name, checksum_sha256,
+        original_file_id, thumbnail_file_id, medium_file_id,
+        local_original_path, local_thumbnail_path, local_medium_path,
+        mime_type, file_size, thumbnail_size, medium_size, image_width, image_height,
+        upload_status, idempotency_key, retry_count, last_error, drive_web_view_link,
+        created_by, created_at, updated_at, deleted_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?
+      )
+    `);
+
+    const safeRelKey = (folder: 'ORIGINAL' | 'MEDIUM' | 'THUMBNAILS', rawRel: string | null | undefined, fileName: string, photoId: string): string => {
+      if (rawRel && !rawRel.includes('..') && !path.isAbsolute(rawRel)) {
+        return rawRel.replace(/\\/g, '/');
+      }
+      const ext = path.extname(fileName) || '.jpg';
+      const safeName = `${sanitizePathToken(photoId, 'img')}${ext}`;
+      return path.posix.join(folder, safeName);
+    };
+
+    for (const entry of entries) {
+      if (!entry || !entry.asset || !entry.photoId) continue;
+      const a = entry.asset;
+      const fileName = a.fileName || `${entry.photoId}.jpg`;
+      let origPath = entry.localOriginalPath ?? null;
+      let medPath = entry.localMediumPath ?? null;
+      let thumbPath = entry.localThumbnailPath ?? null;
+      let origSize = Number(a.fileSize ?? 0);
+      let medSize = Number(a.mediumSize ?? 0);
+      let thumbSize = Number(a.thumbnailSize ?? 0);
+
+      let fallbackBuf: Buffer | null = null;
+      let mimeType = a.mimeType || 'image/jpeg';
+
+      if (entry.originalDataUrl) {
+        try {
+          const decoded = decodeImagePayloadToBuffer(entry.originalDataUrl);
+          origPath = this.writeMediaBuffer(safeRelKey('ORIGINAL', origPath, fileName, entry.photoId), decoded.buffer);
+          origSize = decoded.buffer.length;
+          restoredBytes += decoded.buffer.length;
+          fallbackBuf = decoded.buffer;
+          mimeType = decoded.mimeType;
+        } catch {
+          // Skip corrupt binary payload without blocking remaining assets
+        }
+      }
+      if (entry.mediumDataUrl) {
+        try {
+          const decoded = decodeImagePayloadToBuffer(entry.mediumDataUrl);
+          medPath = this.writeMediaBuffer(safeRelKey('MEDIUM', medPath, fileName, entry.photoId), decoded.buffer);
+          medSize = decoded.buffer.length;
+          restoredBytes += decoded.buffer.length;
+          if (!fallbackBuf) fallbackBuf = decoded.buffer;
+          mimeType = decoded.mimeType;
+        } catch {
+          // Ignore corrupt variant
+        }
+      }
+      if (entry.thumbnailDataUrl) {
+        try {
+          const decoded = decodeImagePayloadToBuffer(entry.thumbnailDataUrl);
+          thumbPath = this.writeMediaBuffer(safeRelKey('THUMBNAILS', thumbPath, fileName, entry.photoId), decoded.buffer);
+          thumbSize = decoded.buffer.length;
+          restoredBytes += decoded.buffer.length;
+          if (!fallbackBuf) fallbackBuf = decoded.buffer;
+          mimeType = decoded.mimeType;
+        } catch {
+          // Ignore corrupt variant
+        }
+      }
+
+      if (!origPath && fallbackBuf) {
+        origPath = this.writeMediaBuffer(safeRelKey('ORIGINAL', origPath, fileName, entry.photoId), fallbackBuf);
+        origSize = fallbackBuf.length;
+      }
+      if (!medPath && fallbackBuf) {
+        medPath = this.writeMediaBuffer(safeRelKey('MEDIUM', medPath, fileName, entry.photoId), fallbackBuf);
+        medSize = fallbackBuf.length;
+      }
+      if (!thumbPath && fallbackBuf) {
+        thumbPath = this.writeMediaBuffer(safeRelKey('THUMBNAILS', thumbPath, fileName, entry.photoId), fallbackBuf);
+        thumbSize = fallbackBuf.length;
+      }
+
+      stmt.run(
+        entry.photoId,
+        a.transactionId || a.orderId || 'TRX',
+        a.orderId || a.transactionId || 'order',
+        a.shoeId ?? null,
+        a.assignmentId ?? null,
+        a.entityKind || 'WORK_PHOTO',
+        a.stageType || 'BEFORE',
+        a.ownerId || a.createdBy || 'system',
+        a.ownerName || 'Workshop',
+        fileName,
+        a.checksumSha256 || createHash('sha256').update(entry.photoId).digest('hex'),
+        a.originalFileId ?? null,
+        a.thumbnailFileId ?? null,
+        a.mediumFileId ?? null,
+        origPath,
+        thumbPath,
+        medPath,
+        mimeType,
+        origSize,
+        thumbSize,
+        medSize,
+        Number(a.imageWidth ?? 0),
+        Number(a.imageHeight ?? 0),
+        a.uploadStatus || 'COMPLETED',
+        a.idempotencyKey ?? null,
+        Number(a.retryCount ?? 0),
+        a.lastError ?? null,
+        a.driveWebViewLink ?? null,
+        a.createdBy || a.ownerId || 'system',
+        Number(a.createdAt ?? now),
+        Number(a.updatedAt ?? now),
+        a.deletedAt ?? null
+      );
+      restoredCount += 1;
+    }
+
+    return { restoredCount, restoredBytes };
+  }
+
+  snapshotMediaStoreToDirectory(targetDir: string): { filesCopied: number; bytesCopied: number } {
+    if (!this.mediaStoreDir || !fs.existsSync(this.mediaStoreDir)) {
+      return { filesCopied: 0, bytesCopied: 0 };
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    let filesCopied = 0;
+    let bytesCopied = 0;
+
+    const copyRecursive = (src: string, dest: string) => {
+      fs.mkdirSync(dest, { recursive: true });
+      for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+        const srcPath = path.join(src, entry.name);
+        const destPath = path.join(dest, entry.name);
+        if (entry.isDirectory()) {
+          copyRecursive(srcPath, destPath);
+        } else if (entry.isFile()) {
+          fs.copyFileSync(srcPath, destPath);
+          filesCopied += 1;
+          try {
+            bytesCopied += fs.statSync(destPath).size;
+          } catch {
+            // Ignore stat error
+          }
+        }
+      }
+    };
+
+    copyRecursive(this.mediaStoreDir, targetDir);
+    return { filesCopied, bytesCopied };
   }
 }

@@ -133,22 +133,25 @@ export const TasksScreen: React.FC = () => {
     });
   }, [state.assignments, isManager, activeTechnician, scopeFilter]);
 
-  const handlePhotoUpload = async (assignmentId: string, photoType: PhotoType, file: File) => {
+  const handlePhotoUpload = async (assignmentId: string, photoType: PhotoType, files: File[]) => {
+    if (files.length === 0) return;
     const key = `${assignmentId}:${photoType}`;
     if (uploadingPhotoKey) return;
     setUploadingPhotoKey(key);
     try {
       const asg = state.assignments.find((a) => a.id === assignmentId);
-      await stageAndUploadWorkPhoto({
-        assignmentId,
-        shoeId: asg?.shoeId ?? null,
-        shoeCode: asg?.shoeCode ?? null,
-        orderId: asg?.orderId ?? '',
-        transactionId: asg?.orderNumber || asg?.orderId || '',
-        photoType,
-        file,
-        caption: PHOTO_TYPE_LABELS[photoType],
-      });
+      for (const file of files) {
+        await stageAndUploadWorkPhoto({
+          assignmentId,
+          shoeId: asg?.shoeId ?? null,
+          shoeCode: asg?.shoeCode ?? null,
+          orderId: asg?.orderId ?? '',
+          transactionId: asg?.orderNumber || asg?.orderId || '',
+          photoType,
+          file,
+          caption: PHOTO_TYPE_LABELS[photoType],
+        });
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses gambar.', 'error');
     } finally {
@@ -381,7 +384,7 @@ export const TasksScreen: React.FC = () => {
                     </div>
                   </div>
 
-                  {(asg.status === 'CLAIMED' || asg.status === 'IN_PROGRESS' || asg.status === 'REWORK') && (
+                  {!asg.archived && (
                     <div className="flex flex-wrap gap-2 pt-1">
                       {(['BEFORE', 'PROCESS', 'AFTER'] as PhotoType[]).map((pt) => {
                         const uploadKey = `${asg.id}:${pt}`;
@@ -401,15 +404,16 @@ export const TasksScreen: React.FC = () => {
                             ) : (
                               <Camera className="h-3.5 w-3.5 text-[var(--primary)]" />
                             )}
-                            <span>{isUploadingThis ? 'Mengunggah...' : `Unggah ${PHOTO_TYPE_LABELS[pt]}`}</span>
+                            <span>{isUploadingThis ? 'Mengunggah...' : `Tambah ${PHOTO_TYPE_LABELS[pt]}`}</span>
                             <input
                               type="file"
                               accept="image/*"
+                              multiple
                               disabled={isUploadLocked}
                               className="hidden"
                               onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                if (file) void handlePhotoUpload(asg.id, pt, file);
+                                const files = Array.from(e.target.files ?? []);
+                                if (files.length > 0) void handlePhotoUpload(asg.id, pt, files);
                                 e.target.value = '';
                               }}
                             />
@@ -427,7 +431,7 @@ export const TasksScreen: React.FC = () => {
                           type="button"
                           onClick={() =>
                             setLightbox({
-                              url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
+                              url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
                               photoId: ph.photoId ?? ph.id,
                               thumbnailUrl: ph.thumbnailUrl,
                               mediumUrl: ph.mediumUrl,
@@ -435,7 +439,8 @@ export const TasksScreen: React.FC = () => {
                               caption: `${ph.photoType} • ${ph.shoeCode}`,
                             })
                           }
-                          className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
+                          aria-label={`Lihat foto ${ph.photoType} layar penuh`}
+                          className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
                         >
                           <SmartMediaImage
                             photoId={ph.photoId ?? ph.id}

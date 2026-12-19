@@ -11,7 +11,7 @@ const ASSETS_DIR = path.join(ANDROID_DIR, 'app', 'src', 'main', 'assets');
 const RES_DIR = path.join(ANDROID_DIR, 'app', 'src', 'main', 'res');
 const STRINGS_XML_PATH = path.join(RES_DIR, 'values', 'strings.xml');
 const LOGO_PATH = path.join(ROOT_DIR, 'public', 'images', 'reshoes-logo.png');
-const DEFAULT_SERVER_URL = 'https://ais-pre-m2xegghi5nketrtw2oka5z-149422170415.asia-northeast1.run.app';
+const DEFAULT_SERVER_URL = 'https://reshoesbanjarbaru.ai.studio';
 
 const args = process.argv.slice(2);
 
@@ -121,14 +121,34 @@ fs.rmSync(ASSETS_DIR, { recursive: true, force: true });
 fs.mkdirSync(ASSETS_DIR, { recursive: true });
 fs.cpSync(distDir, ASSETS_DIR, { recursive: true });
 
+// Android APK loads bundled local assets via WebViewAssetLoader; keep PWA service worker in dist/ for Web only.
+for (const entry of fs.readdirSync(ASSETS_DIR)) {
+  if (
+    entry === 'sw.js' ||
+    entry === 'dev-sw.js' ||
+    entry === 'registerSW.js' ||
+    entry === 'manifest.webmanifest' ||
+    /^workbox-.*\.js$/.test(entry)
+  ) {
+    fs.rmSync(path.join(ASSETS_DIR, entry), { force: true });
+  }
+}
+
 if (fs.existsSync(LOGO_PATH)) {
   const densities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi'];
   for (const density of densities) {
     const mipmapDir = path.join(RES_DIR, `mipmap-${density}`);
     fs.mkdirSync(mipmapDir, { recursive: true });
-    fs.copyFileSync(LOGO_PATH, path.join(mipmapDir, 'ic_launcher.png'));
+    const squareIcon = path.join(mipmapDir, 'ic_launcher.png');
+    const roundIcon = path.join(mipmapDir, 'ic_launcher_round.png');
+    if (!fs.existsSync(squareIcon)) {
+      fs.copyFileSync(LOGO_PATH, squareIcon);
+    }
+    if (!fs.existsSync(roundIcon)) {
+      fs.copyFileSync(LOGO_PATH, roundIcon);
+    }
   }
-  console.log('Synced launcher icons from public/images/reshoes-logo.png.');
+  console.log('Verified Android launcher icons across all mipmap densities.');
 } else {
   console.warn('Warning: public/images/reshoes-logo.png not found; skipping mipmap icon sync.');
 }

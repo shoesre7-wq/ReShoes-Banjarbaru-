@@ -1,4 +1,5 @@
 import type { ServerStateSnapshot } from './queueEngine.ts';
+import type { BackupMediaPayloadEntry, PortableBackupManifest } from '../src/types/models.ts';
 import {
   hasDurableSnapshotData,
   selectFreshestNonEmptyBackupCandidate,
@@ -9,6 +10,8 @@ export interface PortableBackupPayload {
   schemaVersion: number;
   snapshot: ServerStateSnapshot;
   pinRecords: Array<{ memberId: string; pinHash: string; updatedAt: number }>;
+  mediaPayloads?: BackupMediaPayloadEntry[];
+  backupManifest?: PortableBackupManifest;
 }
 
 export function hasPortablePayloadDurableData(payload: PortableBackupPayload | null | undefined): boolean {

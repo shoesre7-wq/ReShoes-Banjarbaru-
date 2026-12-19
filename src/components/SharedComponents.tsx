@@ -1,6 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { QRCodeSVG } from 'qrcode.react';
-import { Printer, X, LayoutGrid, Table as TableIcon, Clock, AlertTriangle, PauseCircle, CheckCircle2, Bluetooth, Loader2 } from 'lucide-react';
+import {
+  Printer,
+  X,
+  LayoutGrid,
+  Table as TableIcon,
+  Clock,
+  AlertTriangle,
+  PauseCircle,
+  CheckCircle2,
+  Bluetooth,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+} from 'lucide-react';
 import {
   ARCHIVE_STATUS_LABELS,
   ASSIGNMENT_STATUS_LABELS,
@@ -565,6 +582,202 @@ export const ShoeQrCodeModal: React.FC<{
   );
 };
 
+const FullScreenPhotoViewer: React.FC<{
+  imageUrl: string | null;
+  photoId?: string | null;
+  thumbnailUrl?: string | null;
+  mediumUrl?: string | null;
+  originalUrl?: string | null;
+  caption?: string;
+  onClose: () => void;
+}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, caption, onClose }) => {
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        } else {
+          onClose();
+        }
+      } else if (e.key === '+' || e.key === '=') {
+        setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))));
+      } else if (e.key === '-') {
+        setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))));
+      } else if (e.key === '0') {
+        setZoom(1);
+      }
+    };
+
+    const handleFullscreenChange = () => {
+      setIsNativeFullscreen(Boolean(document.fullscreenElement));
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+    };
+  }, [onClose]);
+
+  const handleToggleFullscreen = async () => {
+    const el = overlayRef.current;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (typeof el.requestFullscreen === 'function') {
+        await el.requestFullscreen();
+      }
+    } catch {
+      // Browser/iframe may block native fullscreen; modal already fills viewport
+    }
+  };
+
+  const canUseFullscreenApi =
+    typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
+
+  const fallbackSrc = imageUrl || originalUrl || mediumUrl || thumbnailUrl || '';
+
+  return (
+    <div
+      ref={overlayRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label={caption || 'Tampilan foto layar penuh'}
+      className="no-print fixed inset-0 z-[100] flex h-dvh w-screen flex-col bg-black/95 text-white"
+      onClick={onClose}
+    >
+      {/* Top Action Bar */}
+      <div
+        className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-black/60 px-3 py-2.5 backdrop-blur-sm sm:px-5"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <p className="min-w-0 flex-1 truncate text-xs font-semibold text-white/90 sm:text-sm">
+          {caption || 'Dokumentasi Foto'}
+        </p>
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
+            disabled={zoom <= 1}
+            className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 disabled:opacity-40"
+            aria-label="Perkecil foto"
+          >
+            <ZoomOut className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoom(1)}
+            className="font-mono-num min-w-[3.25rem] rounded-xl bg-white/10 px-2 py-2 text-[11px] font-bold text-white hover:bg-white/20"
+            aria-label="Reset zoom"
+            title="Reset zoom (0)"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))))}
+            disabled={zoom >= 4}
+            className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 disabled:opacity-40"
+            aria-label="Perbesar foto"
+          >
+            <ZoomIn className="h-4 w-4" />
+          </button>
+          {zoom > 1 && (
+            <button
+              type="button"
+              onClick={() => setZoom(1)}
+              className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20"
+              aria-label="Kembalikan ukuran normal"
+            >
+              <RotateCcw className="h-4 w-4" />
+            </button>
+          )}
+          {canUseFullscreenApi && (
+            <button
+              type="button"
+              onClick={() => void handleToggleFullscreen()}
+              className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20"
+              aria-label={isNativeFullscreen ? 'Keluar layar penuh' : 'Layar penuh'}
+              title={isNativeFullscreen ? 'Keluar layar penuh' : 'Layar penuh'}
+            >
+              {isNativeFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (document.fullscreenElement) {
+                void document.exitFullscreen?.().catch(() => {});
+              }
+              onClose();
+            }}
+            className="ml-1 flex h-9 w-9 items-center justify-center rounded-xl bg-white/15 text-white hover:bg-white/30"
+            aria-label="Tutup foto"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Fullscreen Image Stage */}
+      <div
+        className={`flex min-h-0 flex-1 overflow-auto p-2 sm:p-4 ${
+          zoom > 1 ? 'items-start justify-start' : 'items-center justify-center'
+        }`}
+        onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            setZoom((z) => Math.max(1, Math.min(4, Number((z + (e.deltaY < 0 ? 0.25 : -0.25)).toFixed(2)))));
+          }
+        }}
+      >
+        <div
+          className={`flex items-center justify-center transition-transform duration-150 ${
+            zoom > 1 ? 'cursor-zoom-out' : 'max-h-full max-w-full cursor-zoom-in'
+          }`}
+          style={
+            zoom > 1
+              ? {
+                  width: `${zoom * 100}%`,
+                  minWidth: `${zoom * 100}%`,
+                  minHeight: `${zoom * 100}%`,
+                }
+              : undefined
+          }
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={() => setZoom((z) => (z > 1 ? 1 : 2))}
+        >
+          <SmartMediaImage
+            photoId={photoId}
+            src={fallbackSrc}
+            thumbnailUrl={thumbnailUrl}
+            mediumUrl={mediumUrl}
+            originalUrl={originalUrl}
+            variant="ORIGINAL"
+            transparentBackground
+            alt={caption || 'Dokumentasi'}
+            className={
+              zoom > 1
+                ? 'h-auto w-full rounded-lg object-contain'
+                : 'max-h-[calc(100dvh-5.5rem)] max-w-[calc(100vw-1rem)] rounded-lg object-contain sm:max-w-[calc(100vw-2rem)]'
+            }
+          />
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const FullScreenPhotoModal: React.FC<{
   imageUrl: string | null;
   photoId?: string | null;
@@ -574,37 +787,24 @@ export const FullScreenPhotoModal: React.FC<{
   caption?: string;
   onClose: () => void;
 }> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, caption, onClose }) => {
-  if (!imageUrl) return null;
-  return (
-    <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4"
-      onClick={onClose}
-    >
-      <div className="relative max-h-[85vh] max-w-3xl" onClick={(e) => e.stopPropagation()}>
-        <button
-          type="button"
-          onClick={onClose}
-          className="absolute -right-2 -top-10 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
-          aria-label="Tutup foto"
-        >
-          <X className="h-5 w-5" />
-        </button>
-        <div className="overflow-hidden rounded-2xl">
-          <SmartMediaImage
-            photoId={photoId}
-            src={imageUrl}
-            thumbnailUrl={thumbnailUrl}
-            mediumUrl={mediumUrl}
-            originalUrl={originalUrl}
-            variant="ORIGINAL"
-            alt={caption || 'Dokumentasi'}
-            className="max-h-[78vh] max-w-full rounded-2xl object-contain"
-          />
-        </div>
-        {caption && <p className="mt-2 text-center text-xs text-white/85">{caption}</p>}
-      </div>
-    </div>
+  const hasMedia = Boolean(imageUrl || photoId || originalUrl || mediumUrl || thumbnailUrl);
+  if (!hasMedia) return null;
+
+  const viewerKey = `${photoId ?? ''}|${originalUrl ?? ''}|${mediumUrl ?? ''}|${thumbnailUrl ?? ''}|${imageUrl ?? ''}`;
+  const content = (
+    <FullScreenPhotoViewer
+      key={viewerKey}
+      imageUrl={imageUrl}
+      photoId={photoId}
+      thumbnailUrl={thumbnailUrl}
+      mediumUrl={mediumUrl}
+      originalUrl={originalUrl}
+      caption={caption}
+      onClose={onClose}
+    />
   );
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 };
 
 export const PrintableDocumentModal: React.FC<{

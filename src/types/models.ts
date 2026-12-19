@@ -881,6 +881,66 @@ export interface AuditLog {
   createdAt: number;
 }
 
+export type BackupPhotoResolutionMode = 'ALL_VARIANTS' | 'ORIGINAL_ONLY' | 'MEDIUM_COMPACT';
+
+export interface BackupSettings {
+  includeAllPhotos: boolean;
+  photoResolutionMode: BackupPhotoResolutionMode;
+  includeOrderAndWorkPhotos: boolean;
+  includeFinanceReceipts: boolean;
+  includeKasDapurAttachments: boolean;
+  includeHrisAttendancePhotos: boolean;
+  includePhotosInCheckpoint: boolean;
+  includePhotosInDrive: boolean;
+  includePhotosInSupabase: boolean;
+  retentionCheckpointCount: number;
+  autoBackupIntervalMinutes: number;
+  updatedAt: number;
+}
+
+export interface BackupMediaPayloadEntry {
+  photoId: string;
+  asset: MediaAsset;
+  localOriginalPath?: string | null;
+  localMediumPath?: string | null;
+  localThumbnailPath?: string | null;
+  originalDataUrl?: string | null;
+  mediumDataUrl?: string | null;
+  thumbnailDataUrl?: string | null;
+}
+
+export interface BackupPhotoInventorySummary {
+  totalPhotosCount: number;
+  mediaAssetsCount: number;
+  mediaAssetsBytes: number;
+  orderPhotosCount: number;
+  workPhotosCount: number;
+  payrollReceiptsCount: number;
+  opexReceiptsCount: number;
+  kasDapurAttachmentsCount: number;
+  kasDapurRequestAttachmentsCount: number;
+  hrisSelfiesCount: number;
+  hrisLeaveAttachmentsCount: number;
+  hrisCorrectionEvidencesCount: number;
+  inlineLegacyPhotosCount: number;
+  estimatedTotalBytes: number;
+  missingBinaryVariantsCount: number;
+}
+
+export interface PortableBackupManifest {
+  includePhotos: boolean;
+  photoResolutionMode: BackupPhotoResolutionMode | 'NONE';
+  mediaPayloadsCount: number;
+  mediaPayloadsBytes: number;
+  photoInventory: BackupPhotoInventorySummary;
+  categoriesIncluded: {
+    orderAndWorkPhotos: boolean;
+    financeReceipts: boolean;
+    kasDapurAttachments: boolean;
+    hrisAttendancePhotos: boolean;
+  };
+}
+
 export interface SystemSettings {
   id: string;
   shopName: string;
@@ -904,6 +964,7 @@ export interface SystemSettings {
   slaIncludeHoldTime?: boolean;
   autoBackupSupabase?: boolean;
   autoSyncFirestore?: boolean;
+  backupSettings?: BackupSettings;
   updatedAt: number;
 }
 

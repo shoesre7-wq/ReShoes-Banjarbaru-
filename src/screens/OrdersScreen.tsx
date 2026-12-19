@@ -235,6 +235,7 @@ export const OrdersScreen: React.FC = () => {
   const [draftPhotoDocType, setDraftPhotoDocType] = useState<OrderPhotoDocType>('INITIAL_CONDITION');
   const [uploadingDraftShoeIdx, setUploadingDraftShoeIdx] = useState<number | null>(null);
   const [orderPhotoDocType, setOrderPhotoDocType] = useState<OrderPhotoDocType>('INITIAL_CONDITION');
+  const [detailPhotoShoeId, setDetailPhotoShoeId] = useState<string>('');
   const [uploadingOrderPhotoId, setUploadingOrderPhotoId] = useState<string | null>(null);
 
   // Create order form state
@@ -636,16 +637,17 @@ export const OrdersScreen: React.FC = () => {
   };
 
   const handleDraftPhotoUpload = async (
-    file: File,
+    files: File[],
     shoeIndex: number,
     docType: OrderPhotoDocType = draftPhotoDocType
   ) => {
+    if (files.length === 0) return;
     setUploadingDraftShoeIdx(shoeIndex);
     try {
-      const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
-      setDraftPhotos((prev) => [
-        ...prev,
-        {
+      const additions: DraftPhoto[] = [];
+      for (const file of files) {
+        const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
+        additions.push({
           id: `${Date.now()}_${Math.random()}`,
           file,
           dataUrl,
@@ -653,9 +655,13 @@ export const OrdersScreen: React.FC = () => {
           docType,
           caption: `${ORDER_PHOTO_DOC_TYPE_LABELS[docType]} Sepatu #${shoeIndex + 1}`,
           targetShoeIndex: shoeIndex,
-        },
-      ]);
-      showToast(`${ORDER_PHOTO_DOC_TYPE_LABELS[docType]} siap diunggah otomatis saat order disimpan.`, 'success');
+        });
+      }
+      setDraftPhotos((prev) => [...prev, ...additions]);
+      showToast(
+        `${additions.length} ${ORDER_PHOTO_DOC_TYPE_LABELS[docType]} siap diunggah otomatis saat order disimpan.`,
+        'success'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal membaca foto.', 'error');
     } finally {
@@ -664,7 +670,8 @@ export const OrdersScreen: React.FC = () => {
   };
 
   const handleExistingOrderPhotoUpload = useCallback(
-    async (orderId: string, file: File, docType: OrderPhotoDocType) => {
+    async (orderId: string, files: File[], docType: OrderPhotoDocType, shoeId?: string | null) => {
+      if (files.length === 0) return;
       setUploadingOrderPhotoId(orderId);
       try {
         const order = state.orders.find((o) => o.id === orderId);
@@ -672,19 +679,26 @@ export const OrdersScreen: React.FC = () => {
           await stageAndUploadOrderPhotos({
             orderId,
             transactionId: order.orderNumber || orderId,
-            files: [
-              {
-                file,
-                docType,
-                caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType],
-              },
-            ],
+            files: files.map((file) => ({
+              file,
+              docType,
+              shoeId: shoeId ?? null,
+              caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType],
+            })),
           });
         } else {
-          const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
-          await addPhotosToOrder(orderId, [
-            { dataUrl, sizeBytes, docType, caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType] },
-          ]);
+          const payload = [];
+          for (const file of files) {
+            const { dataUrl, sizeBytes } = await compressImageFileToDataUrl(file);
+            payload.push({
+              dataUrl,
+              sizeBytes,
+              docType,
+              shoeId: shoeId ?? null,
+              caption: ORDER_PHOTO_DOC_TYPE_LABELS[docType],
+            });
+          }
+          await addPhotosToOrder(orderId, payload);
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Gagal mengunggah foto dokumentasi.', 'error');
@@ -1565,7 +1579,7 @@ export const OrdersScreen: React.FC = () => {
                       type="button"
                       onClick={() =>
                         setLightbox({
-                          url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
+                          url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
                           photoId: ph.photoId ?? ph.id,
                           thumbnailUrl: ph.thumbnailUrl,
                           mediumUrl: ph.mediumUrl,
@@ -1573,7 +1587,8 @@ export const OrdersScreen: React.FC = () => {
                           caption: `${order.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.caption ? ` — ${ph.caption}` : ''}`,
                         })
                       }
-                      className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
+                      aria-label={`Lihat foto ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Order'} layar penuh`}
+                      className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
                     >
                       <SmartMediaImage
                         photoId={ph.photoId ?? ph.id}
@@ -1622,12 +1637,13 @@ export const OrdersScreen: React.FC = () => {
                     <input
                       type="file"
                       accept="image/*"
+                      multiple
                       disabled={uploadingOrderPhotoId === order.id}
                       className="hidden"
                       onChange={async (e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          await handleExistingOrderPhotoUpload(order.id, file, orderPhotoDocType);
+                        const files = Array.from(e.target.files ?? []);
+                        if (files.length > 0) {
+                          await handleExistingOrderPhotoUpload(order.id, files, orderPhotoDocType);
                         }
                         e.target.value = '';
                       }}
@@ -2374,11 +2390,12 @@ export const OrdersScreen: React.FC = () => {
                         <input
                           type="file"
                           accept="image/*"
+                          multiple
                           disabled={uploadingDraftShoeIdx === idx}
                           className="hidden"
                           onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (file) void handleDraftPhotoUpload(file, idx, draftPhotoDocType);
+                            const files = Array.from(e.target.files ?? []);
+                            if (files.length > 0) void handleDraftPhotoUpload(files, idx, draftPhotoDocType);
                             e.target.value = '';
                           }}
                         />
@@ -2394,12 +2411,19 @@ export const OrdersScreen: React.FC = () => {
                             key={p.id}
                             className="relative h-12 w-12 overflow-hidden rounded-lg border border-[var(--border-default)]"
                           >
-                            <img
-                              src={p.dataUrl}
-                              alt={p.caption}
-                              loading="lazy"
-                              className="h-full w-full object-cover"
-                            />
+                            <button
+                              type="button"
+                              onClick={() => setLightbox({ url: p.dataUrl, caption: p.caption })}
+                              aria-label="Lihat foto draft layar penuh"
+                              className="block h-full w-full cursor-zoom-in"
+                            >
+                              <img
+                                src={p.dataUrl}
+                                alt={p.caption}
+                                loading="lazy"
+                                className="h-full w-full object-cover"
+                              />
+                            </button>
                             <button
                               type="button"
                               onClick={() => setDraftPhotos((prev) => prev.filter((item) => item.id !== p.id))}
@@ -4074,47 +4098,159 @@ export const OrdersScreen: React.FC = () => {
                 })}
               </div>
 
-              {photos.length > 0 && (
-                <div>
-                  <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                    Dokumentasi Foto ({photos.length})
+              {(() => {
+                const shoeIdSet = new Set(shoes.map((s) => s.id));
+                const orderWorkPhotos = state.workPhotos.filter(
+                  (wp) => wp.shoeId && shoeIdSet.has(wp.shoeId)
+                );
+                const totalPhotos = photos.length + orderWorkPhotos.length;
+                const validShoeId = shoeIdSet.has(detailPhotoShoeId) ? detailPhotoShoeId : '';
+                return (
+                  <div className="space-y-2.5 border-t border-[var(--divider-subtle)] pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                        Dokumentasi Foto ({totalPhotos})
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {shoes.length > 1 && (
+                          <select
+                            value={validShoeId}
+                            onChange={(e) => setDetailPhotoShoeId(e.target.value)}
+                            aria-label="Pilih Sepatu untuk Foto"
+                            className="min-h-[34px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 text-[11px] font-semibold outline-none"
+                          >
+                            <option value="">Semua Sepatu</option>
+                            {shoes.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.shoeCode} · {s.brand}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <select
+                          value={orderPhotoDocType}
+                          onChange={(e) => setOrderPhotoDocType(e.target.value as OrderPhotoDocType)}
+                          aria-label="Kategori Foto Order Detail"
+                          className="min-h-[34px] rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 text-[11px] font-semibold outline-none"
+                        >
+                          <option value="INITIAL_CONDITION">Foto Awal</option>
+                          <option value="DAMAGE_DETAIL">Foto Kerusakan</option>
+                          <option value="PROCESS">Foto Proses</option>
+                          <option value="FINAL_RESULT">Foto Hasil</option>
+                        </select>
+                        <label
+                          className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] ${
+                            uploadingOrderPhotoId === liveOrder.id ? 'pointer-events-none opacity-60' : ''
+                          }`}
+                        >
+                          {uploadingOrderPhotoId === liveOrder.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Camera className="h-3.5 w-3.5" />
+                          )}
+                          <span>{uploadingOrderPhotoId === liveOrder.id ? 'Mengunggah...' : 'Tambah Foto'}</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            multiple
+                            disabled={uploadingOrderPhotoId === liveOrder.id}
+                            className="hidden"
+                            onChange={async (e) => {
+                              const files = Array.from(e.target.files ?? []);
+                              if (files.length > 0) {
+                                await handleExistingOrderPhotoUpload(
+                                  liveOrder.id,
+                                  files,
+                                  orderPhotoDocType,
+                                  validShoeId || null
+                                );
+                              }
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    {totalPhotos === 0 ? (
+                      <div className="rounded-xl border border-dashed border-[var(--border-default)] py-5 text-center text-[11px] text-[var(--text-muted)]">
+                        Belum ada foto pada order ini. Tekan &ldquo;Tambah Foto&rdquo; untuk mengunggah (bisa pilih banyak sekaligus).
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                        {photos.map((ph) => (
+                          <button
+                            key={`op_${ph.id}`}
+                            type="button"
+                            onClick={() =>
+                              setLightbox({
+                                url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                                photoId: ph.photoId ?? ph.id,
+                                thumbnailUrl: ph.thumbnailUrl,
+                                mediumUrl: ph.mediumUrl,
+                                originalUrl: ph.originalUrl,
+                                caption: `${liveOrder.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                              })
+                            }
+                            aria-label={`Lihat foto ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi'} layar penuh`}
+                            title={ph.uploadedByName ? `Diunggah oleh ${ph.uploadedByName}` : undefined}
+                            className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
+                          >
+                            <SmartMediaImage
+                              photoId={ph.photoId ?? ph.id}
+                              src={ph.imageDataUrl}
+                              thumbnailUrl={ph.thumbnailUrl}
+                              mediumUrl={ph.mediumUrl}
+                              originalUrl={ph.originalUrl}
+                              variant="MEDIUM"
+                              uploadStatus={ph.uploadStatus}
+                              alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi'}
+                              className="h-full w-full object-cover"
+                            />
+                            <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                              {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
+                            </span>
+                          </button>
+                        ))}
+                        {orderWorkPhotos.map((wp) => (
+                          <button
+                            key={`wp_${wp.id}`}
+                            type="button"
+                            onClick={() =>
+                              setLightbox({
+                                url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
+                                photoId: wp.photoId ?? wp.id,
+                                thumbnailUrl: wp.thumbnailUrl,
+                                mediumUrl: wp.mediumUrl,
+                                originalUrl: wp.originalUrl,
+                                caption: `${wp.shoeCode || liveOrder.orderNumber} • ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
+                              })
+                            }
+                            aria-label={`Lihat foto kerja ${wp.photoType} layar penuh`}
+                            title={wp.uploadedByName ? `Diunggah oleh ${wp.uploadedByName}` : undefined}
+                            className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
+                          >
+                            <SmartMediaImage
+                              photoId={wp.photoId ?? wp.id}
+                              src={wp.imageDataUrl}
+                              thumbnailUrl={wp.thumbnailUrl}
+                              mediumUrl={wp.mediumUrl}
+                              originalUrl={wp.originalUrl}
+                              variant="MEDIUM"
+                              uploadStatus={wp.uploadStatus}
+                              alt={wp.photoType}
+                              className="h-full w-full object-cover"
+                            />
+                            <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                              {wp.photoType}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
-                    {photos.map((ph) => (
-                      <button
-                        key={ph.id}
-                        type="button"
-                        onClick={() =>
-                          setLightbox({
-                            url: ph.originalUrl || ph.mediumUrl || ph.imageDataUrl,
-                            photoId: ph.photoId ?? ph.id,
-                            thumbnailUrl: ph.thumbnailUrl,
-                            mediumUrl: ph.mediumUrl,
-                            originalUrl: ph.originalUrl,
-                            caption: `${liveOrder.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}`,
-                          })
-                        }
-                        className="relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
-                      >
-                        <SmartMediaImage
-                          photoId={ph.photoId ?? ph.id}
-                          src={ph.imageDataUrl}
-                          thumbnailUrl={ph.thumbnailUrl}
-                          mediumUrl={ph.mediumUrl}
-                          originalUrl={ph.originalUrl}
-                          variant="MEDIUM"
-                          uploadStatus={ph.uploadStatus}
-                          alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi'}
-                          className="h-full w-full object-cover"
-                        />
-                        <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
-                          {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
           );
         })()}

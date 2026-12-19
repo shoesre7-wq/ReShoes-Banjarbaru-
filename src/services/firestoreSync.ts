@@ -1179,20 +1179,42 @@ export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown
     return { index, total };
   };
 
+  const deriveServerMediaUrls = (
+    url: string
+  ): {
+    photoId?: string;
+    thumbnailUrl?: string;
+    mediumUrl?: string;
+    originalUrl?: string;
+  } => {
+    const match = url.match(/\/api\/media\/([^/?#]+)/i);
+    if (!match?.[1]) return {};
+    const pid = decodeURIComponent(match[1]);
+    return {
+      photoId: pid,
+      thumbnailUrl: `/api/media/${encodeURIComponent(pid)}/thumbnail`,
+      mediumUrl: `/api/media/${encodeURIComponent(pid)}/medium`,
+      originalUrl: `/api/media/${encodeURIComponent(pid)}/original`,
+    };
+  };
+
   for (const r of rawPhotoDocs) {
     const kind = r.kind === 'ORDER' ? 'ORDER' : 'WORK';
     const rawDocId = String(r.id ?? '');
     const shardMeta = kind === 'WORK' ? parseShardTag(r.docType) : parseShardTag(r.photoType);
 
     if (!shardMeta && !/__s\d+$/.test(rawDocId)) {
+      const imageUrl = String(r.imageDataUrl ?? '');
+      const derived = deriveServerMediaUrls(imageUrl);
       if (kind === 'WORK') {
         workPhotos.push({
           id: rawDocId.replace(/^wp_/, ''),
+          ...derived,
           assignmentId: String(r.assignmentId ?? ''),
           shoeId: (r.shoeId as string | null) ?? null,
           shoeCode: (r.shoeCode as string | null) ?? null,
           photoType: (r.photoType as WorkPhoto['photoType']) ?? 'PROCESS',
-          imageDataUrl: String(r.imageDataUrl ?? ''),
+          imageDataUrl: imageUrl,
           caption: (r.caption as string | null) ?? null,
           uploadedById: String(r.uploadedById ?? ''),
           uploadedByName: String(r.uploadedByName ?? ''),
@@ -1202,10 +1224,11 @@ export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown
       } else {
         orderPhotos.push({
           id: rawDocId.replace(/^op_/, ''),
+          ...derived,
           orderId: String(r.orderId ?? ''),
           shoeId: (r.shoeId as string | null) ?? null,
           docType: (r.docType as OrderPhoto['docType']) ?? 'INITIAL_CONDITION',
-          imageDataUrl: String(r.imageDataUrl ?? ''),
+          imageDataUrl: imageUrl,
           isPrimary: Boolean(r.isPrimary),
           caption: (r.caption as string | null) ?? null,
           uploadedById: String(r.uploadedById ?? ''),
@@ -1243,10 +1266,12 @@ export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown
     const head = bucket.parts.get(0) ?? bucket.parts.get(orderedIndices[0])!;
     const fullDataUrl = orderedIndices.map((idx) => String(bucket.parts.get(idx)?.imageDataUrl ?? '')).join('');
     if (!fullDataUrl) continue;
+    const derived = deriveServerMediaUrls(fullDataUrl);
 
     if (bucket.kind === 'WORK') {
       workPhotos.push({
         id: bucket.baseId.replace(/^wp_/, ''),
+        ...derived,
         assignmentId: String(head.assignmentId ?? ''),
         shoeId: (head.shoeId as string | null) ?? null,
         shoeCode: (head.shoeCode as string | null) ?? null,
@@ -1261,6 +1286,7 @@ export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown
     } else {
       orderPhotos.push({
         id: bucket.baseId.replace(/^op_/, ''),
+        ...derived,
         orderId: String(head.orderId ?? ''),
         shoeId: (head.shoeId as string | null) ?? null,
         docType: (head.docType as OrderPhoto['docType']) ?? 'INITIAL_CONDITION',
@@ -4348,6 +4374,7 @@ const CHUNKABLE_STATE_ARRAY_KEYS: Array<keyof PersistedState> = [
   'attendanceMonthlyLocks',
   'kasDapurCategories',
   'kasDapurTransactions',
+  'kasDapurAttachments',
   'kasDapurExpenseRequests',
   'kasDapurReconciliations',
 ];
@@ -4356,7 +4383,7 @@ const CHUNKABLE_KEY_SET = new Set<string>(CHUNKABLE_STATE_ARRAY_KEYS as string[]
 
 export interface ChunkedRestorePlan {
   basePayload: Record<string, unknown>;
-  appendSlices: Array<Partial<PersistedState>>;
+  appendSlices: Array<Partial<PersistedState> & { mediaPayloads?: unknown[] }>;
   totalEstimatedBytes: number;
 }
 
@@ -4388,16 +4415,26 @@ export function splitBackupPayloadIntoHttpChunks(
     }
   }
 
+  const rawMediaPayloads = Array.isArray(rootObj.mediaPayloads)
+    ? rootObj.mediaPayloads
+    : Array.isArray(sourceState.mediaPayloads)
+      ? sourceState.mediaPayloads
+      : [];
+
   const basePayload: Record<string, unknown> = hasSnapshotWrapper
     ? {
         ...rootObj,
+        ...(Array.isArray(rootObj.mediaPayloads) ? { mediaPayloads: [] } : {}),
         snapshot: baseState,
       }
-    : baseState;
+    : {
+        ...baseState,
+        ...(Array.isArray(sourceState.mediaPayloads) ? { mediaPayloads: [] } : {}),
+      };
 
   let baseBytes = estimateUtf8Bytes(basePayload);
   let totalEstimatedBytes = baseBytes;
-  const appendSlices: Array<Partial<PersistedState>> = [];
+  const appendSlices: Array<Partial<PersistedState> & { mediaPayloads?: unknown[] }> = [];
   let currentSlice: Record<string, unknown[]> | null = null;
   let currentSliceBytes = 0;
   let currentSliceItemCount = 0;
@@ -4417,7 +4454,7 @@ export function splitBackupPayloadIntoHttpChunks(
       }
 
       if (currentSlice && currentSliceItemCount > 0 && currentSliceBytes + itemBytes > maxChunkBytes) {
-        appendSlices.push(currentSlice as unknown as Partial<PersistedState>);
+        appendSlices.push(currentSlice as unknown as Partial<PersistedState> & { mediaPayloads?: unknown[] });
         currentSlice = null;
         currentSliceBytes = 0;
         currentSliceItemCount = 0;
@@ -4437,8 +4474,41 @@ export function splitBackupPayloadIntoHttpChunks(
     }
   }
 
+  for (const mediaItem of rawMediaPayloads) {
+    const itemBytes = estimateUtf8Bytes(mediaItem) + 64;
+    totalEstimatedBytes += itemBytes;
+
+    if (appendSlices.length === 0 && !currentSlice && baseBytes + itemBytes <= maxChunkBytes) {
+      if (!Array.isArray(basePayload.mediaPayloads)) {
+        basePayload.mediaPayloads = [];
+      }
+      (basePayload.mediaPayloads as unknown[]).push(mediaItem);
+      baseBytes += itemBytes;
+      continue;
+    }
+
+    if (currentSlice && currentSliceItemCount > 0 && currentSliceBytes + itemBytes > maxChunkBytes) {
+      appendSlices.push(currentSlice as unknown as Partial<PersistedState> & { mediaPayloads?: unknown[] });
+      currentSlice = null;
+      currentSliceBytes = 0;
+      currentSliceItemCount = 0;
+    }
+
+    if (!currentSlice) {
+      currentSlice = {};
+      currentSliceBytes = 64;
+      currentSliceItemCount = 0;
+    }
+    if (!currentSlice.mediaPayloads) {
+      currentSlice.mediaPayloads = [];
+    }
+    currentSlice.mediaPayloads.push(mediaItem);
+    currentSliceBytes += itemBytes;
+    currentSliceItemCount += 1;
+  }
+
   if (currentSlice && currentSliceItemCount > 0) {
-    appendSlices.push(currentSlice as unknown as Partial<PersistedState>);
+    appendSlices.push(currentSlice as unknown as Partial<PersistedState> & { mediaPayloads?: unknown[] });
   }
 
   return {

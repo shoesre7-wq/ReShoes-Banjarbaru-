@@ -18,7 +18,9 @@ import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.util.Base64;
+import android.content.ClipData;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -557,10 +559,24 @@ public class MainActivity extends AppCompatActivity {
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
                 if (filePathCallback == null) return;
-                Uri[] results = WebChromeClient.FileChooserParams.parseResult(
-                    result.getResultCode(),
-                    result.getData()
-                );
+                Uri[] results = null;
+                Intent data = result.getData();
+                if (result.getResultCode() == Activity.RESULT_OK && data != null) {
+                    ClipData clipData = data.getClipData();
+                    if (clipData != null && clipData.getItemCount() > 0) {
+                        results = new Uri[clipData.getItemCount()];
+                        for (int i = 0; i < clipData.getItemCount(); i++) {
+                            results[i] = clipData.getItemAt(i).getUri();
+                        }
+                    } else if (data.getData() != null) {
+                        results = new Uri[] { data.getData() };
+                    } else {
+                        results = WebChromeClient.FileChooserParams.parseResult(
+                            result.getResultCode(),
+                            data
+                        );
+                    }
+                }
                 filePathCallback.onReceiveValue(results);
                 filePathCallback = null;
             }
@@ -667,6 +683,26 @@ public class MainActivity extends AppCompatActivity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                Uri origin = request.getOrigin();
+                if (origin != null && ASSET_HOST.equals(origin.getHost())) {
+                    List<String> granted = new ArrayList<>();
+                    for (String res : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                            && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
+                                == PackageManager.PERMISSION_GRANTED) {
+                            granted.add(res);
+                        }
+                    }
+                    if (!granted.isEmpty()) {
+                        request.grant(granted.toArray(new String[0]));
+                        return;
+                    }
+                }
+                request.deny();
+            }
+
             @Override
             public boolean onShowFileChooser(
                 WebView webView,

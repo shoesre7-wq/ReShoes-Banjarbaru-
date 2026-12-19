@@ -10,6 +10,7 @@
     "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts tests/addendum.integration.test.ts tests/uwsae.test.ts tests/firestoreRules.test.ts tests/biEcosystem.test.ts tests/marketingIntelligence.test.ts tests/enterpriseSyncEngine.test.ts tests/hrisAndKasDapur.test.ts",
     "audit:uwsae": "tsx audit-engine/cli.ts",
     "build:apk": "node scripts/build-android-apk.mjs",
+    "android:prepare": "node scripts/build-android-apk.mjs --prepare-only",
     "start": "node server.ts"
   },
   "dependencies": {
@@ -40,6 +41,7 @@
     "tsx": "^4.23.15",
     "typescript": "~5.8.3",
     "typescript-eslint": "^8.74.0",
-    "vite": "^8.4.1"
+    "vite": "^8.4.1",
+    "vite-plugin-pwa": "^2.0.0"
   }
 }

@@ -30,7 +30,7 @@ import {
   StatusBadge,
   TableColumn,
 } from '../components/SharedComponents';
-import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
+import { createDefaultBackupSettings, WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
 import {
   downloadBackupFromGoogleDrive,
   DriveBackupFileEntry,
@@ -44,7 +44,17 @@ import {
   SupabaseBackupSummary,
   useReShoes,
 } from '../store/ReShoesContext';
-import { APP_ROLE_LABELS, AppRole, AppearanceMode, AuditLog, WAGE_POLICY_METHOD_LABELS, WagePolicyMethod, WorkshopMember } from '../types/models';
+import {
+  APP_ROLE_LABELS,
+  AppRole,
+  AppearanceMode,
+  AuditLog,
+  BackupPhotoResolutionMode,
+  BackupSettings,
+  WAGE_POLICY_METHOD_LABELS,
+  WagePolicyMethod,
+  WorkshopMember,
+} from '../types/models';
 import { formatDateTime } from '../utils/formatters';
 
 export const AuditAndProfileScreen: React.FC = () => {
@@ -130,6 +140,9 @@ export const AuditAndProfileScreen: React.FC = () => {
     fileName: string;
     ordersCount: number;
     shoesCount: number;
+    photosCount?: number;
+    mediaPayloadsCount?: number;
+    photoResolutionMode?: string;
     fileSizeMb?: string;
     raw: unknown;
   } | null>(null);
@@ -154,6 +167,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     deadlineCriticalDays?: number;
     wagePolicyMethod?: WagePolicyMethod;
     defaultPriceWagePct?: number;
+    backupSettings?: BackupSettings;
   }>({});
   const shopName = settingsDraft.shopName ?? state.settings.shopName;
   const maxTasks = settingsDraft.maxTasks ?? state.settings.maxActiveTasksPerTech;
@@ -171,6 +185,50 @@ export const AuditAndProfileScreen: React.FC = () => {
     Math.max(deadlineCriticalDays, Math.round((state.settings.deadlineWarningHours ?? 120) / 24));
   const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
   const defaultPriceWagePct = settingsDraft.defaultPriceWagePct ?? state.settings.defaultPriceWagePct ?? 40;
+  const backupSettings: BackupSettings = useMemo(() => {
+    const defaults = createDefaultBackupSettings();
+    return {
+      ...defaults,
+      ...(state.settings.backupSettings ?? {}),
+      ...(settingsDraft.backupSettings ?? {}),
+    };
+  }, [settingsDraft.backupSettings, state.settings.backupSettings]);
+
+  const updateBackupDraft = (patch: Partial<BackupSettings>) => {
+    setSettingsDraft((prev) => ({
+      ...prev,
+      backupSettings: {
+        ...createDefaultBackupSettings(),
+        ...(state.settings.backupSettings ?? {}),
+        ...(prev.backupSettings ?? {}),
+        ...patch,
+      },
+    }));
+  };
+
+  const handleSaveBackupSettingsOnly = () => {
+    updateSystemSettings({
+      backupSettings: {
+        ...backupSettings,
+        retentionCheckpointCount: Math.max(2, Math.min(20, Math.round(backupSettings.retentionCheckpointCount || 5))),
+        autoBackupIntervalMinutes: Math.max(1, Math.min(1440, Math.round(backupSettings.autoBackupIntervalMinutes || 5))),
+        updatedAt: backupSettings.updatedAt,
+      },
+    });
+    setSettingsDraft((prev) => {
+      const next = { ...prev };
+      delete next.backupSettings;
+      return next;
+    });
+    showToast('Settingan backup & semua foto berhasil disimpan.', 'success');
+    void handleRefreshDbInfo();
+  };
+
+  const formatBytesLabel = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  };
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
@@ -272,15 +330,19 @@ export const AuditAndProfileScreen: React.FC = () => {
   };
 
   const handleDownloadBackup = async () => {
-    const res = await exportDatabaseBackup();
+    const res = await exportDatabaseBackup({
+      includePhotos: backupSettings.includeAllPhotos,
+      photoResolutionMode: backupSettings.photoResolutionMode,
+    });
     if (!res.ok || !res.backup) return;
-    const jsonText = JSON.stringify(res.backup, null, 2);
+    const jsonText = JSON.stringify(res.backup);
     const blob = new Blob([jsonText], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const stamp = new Date().toISOString().slice(0, 10);
+    const suffix = backupSettings.includeAllPhotos ? 'full-photos' : 'data-only';
     const link = document.createElement('a');
     link.href = url;
-    link.download = `reshoes-database-backup-${stamp}.json`;
+    link.download = `reshoes-backup-${suffix}-${stamp}.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -307,12 +369,19 @@ export const AuditAndProfileScreen: React.FC = () => {
         );
         return;
       }
-      const res = await exportDatabaseBackup();
+      const includeDrivePhotos = backupSettings.includeAllPhotos && backupSettings.includePhotosInDrive;
+      const res = await exportDatabaseBackup({
+        includePhotos: includeDrivePhotos,
+        photoResolutionMode: backupSettings.photoResolutionMode,
+      });
       if (!res.ok || !res.backup) return;
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
-      const uploaded = await uploadBackupToGoogleDrive(res.backup, `reshoes-database-backup-${stamp}.json`, {
-        interactive: false,
-      });
+      const suffix = includeDrivePhotos ? 'full-photos' : 'data-only';
+      const uploaded = await uploadBackupToGoogleDrive(
+        res.backup,
+        `reshoes-backup-${suffix}-${stamp}.json`,
+        { interactive: false }
+      );
       showToast(`Backup tersimpan di Google Drive: ${uploaded.name}`, 'success');
       void handleRefreshDbInfo();
     } catch (err) {
@@ -340,10 +409,48 @@ export const AuditAndProfileScreen: React.FC = () => {
   };
 
   const extractBackupEnvelope = (raw: unknown): {
-    normalized: { snapshot: { orders: unknown[]; shoes: unknown[]; [key: string]: unknown }; pinRecords?: unknown[] };
+    normalized: {
+      snapshot: { orders: unknown[]; shoes: unknown[]; [key: string]: unknown };
+      pinRecords?: unknown[];
+      mediaPayloads?: unknown[];
+      backupManifest?: Record<string, unknown>;
+    };
     ordersCount: number;
     shoesCount: number;
+    photosCount: number;
+    mediaPayloadsCount: number;
+    photoResolutionMode?: string;
   } | null => {
+    const countSnapshotPhotos = (snap: Record<string, unknown>, mediaList: unknown[]): number => {
+      const manifestObj = snap.backupManifest as { photoInventory?: { totalPhotosCount?: number } } | undefined;
+      if (manifestObj?.photoInventory?.totalPhotosCount !== undefined) {
+        return Number(manifestObj.photoInventory.totalPhotosCount || 0);
+      }
+      const orderPhotos = Array.isArray(snap.orderPhotos) ? snap.orderPhotos.length : 0;
+      const workPhotos = Array.isArray(snap.workPhotos) ? snap.workPhotos.length : 0;
+      const payrollReceipts = Array.isArray(snap.payrollPayments)
+        ? snap.payrollPayments.filter((p) => Boolean((p as { receiptImageDataUrl?: string | null })?.receiptImageDataUrl)).length
+        : 0;
+      const opexReceipts = Array.isArray(snap.operatingExpenses)
+        ? snap.operatingExpenses.filter((e) => Boolean((e as { receiptImageDataUrl?: string | null })?.receiptImageDataUrl)).length
+        : 0;
+      const kasAtts = Array.isArray(snap.kasDapurAttachments) ? snap.kasDapurAttachments.length : 0;
+      const kasReqAtts = Array.isArray(snap.kasDapurExpenseRequests)
+        ? snap.kasDapurExpenseRequests.filter((r) => Boolean((r as { attachmentUrl?: string | null })?.attachmentUrl)).length
+        : 0;
+      const attSelfies = Array.isArray(snap.attendanceRecords)
+        ? snap.attendanceRecords.filter((r) => Boolean((r as { checkInPhotoDataUrl?: string | null })?.checkInPhotoDataUrl)).length
+        : 0;
+      const attLeaves = Array.isArray(snap.attendanceLeaves)
+        ? snap.attendanceLeaves.filter((l) => Boolean((l as { attachmentUrl?: string | null })?.attachmentUrl)).length
+        : 0;
+      const attCorr = Array.isArray(snap.attendanceCorrections)
+        ? snap.attendanceCorrections.filter((c) => Boolean((c as { evidenceUrl?: string | null })?.evidenceUrl)).length
+        : 0;
+      const refCount = orderPhotos + workPhotos + payrollReceipts + opexReceipts + kasAtts + kasReqAtts + attSelfies + attLeaves + attCorr;
+      return Math.max(refCount, mediaList.length);
+    };
+
     let candidate: unknown = raw;
     if (Array.isArray(candidate) && candidate.length > 0) {
       candidate = candidate[0];
@@ -354,26 +461,50 @@ export const AuditAndProfileScreen: React.FC = () => {
         const snap = obj.snapshot as Record<string, unknown>;
         if (Array.isArray(snap.orders)) {
           const shoes = Array.isArray(snap.shoes) ? snap.shoes : [];
+          const mediaList = Array.isArray(obj.mediaPayloads)
+            ? obj.mediaPayloads
+            : Array.isArray(snap.mediaPayloads)
+              ? snap.mediaPayloads
+              : [];
+          const manifest =
+            obj.backupManifest && typeof obj.backupManifest === 'object'
+              ? (obj.backupManifest as Record<string, unknown>)
+              : undefined;
           return {
             normalized: {
               ...obj,
               snapshot: { ...snap, orders: snap.orders, shoes },
               pinRecords: Array.isArray(obj.pinRecords) ? obj.pinRecords : undefined,
+              ...(mediaList.length > 0 ? { mediaPayloads: mediaList } : {}),
+              ...(manifest ? { backupManifest: manifest } : {}),
             },
             ordersCount: snap.orders.length,
             shoesCount: shoes.length,
+            photosCount: countSnapshotPhotos(snap, mediaList),
+            mediaPayloadsCount: mediaList.length,
+            photoResolutionMode: typeof manifest?.photoResolutionMode === 'string' ? manifest.photoResolutionMode : undefined,
           };
         }
       }
       if (Array.isArray(obj.orders)) {
         const shoes = Array.isArray(obj.shoes) ? obj.shoes : [];
+        const mediaList = Array.isArray(obj.mediaPayloads) ? obj.mediaPayloads : [];
+        const manifest =
+          obj.backupManifest && typeof obj.backupManifest === 'object'
+            ? (obj.backupManifest as Record<string, unknown>)
+            : undefined;
         return {
           normalized: {
             snapshot: { ...obj, orders: obj.orders, shoes },
             pinRecords: Array.isArray(obj.pinRecords) ? obj.pinRecords : undefined,
+            ...(mediaList.length > 0 ? { mediaPayloads: mediaList } : {}),
+            ...(manifest ? { backupManifest: manifest } : {}),
           },
           ordersCount: obj.orders.length,
           shoesCount: shoes.length,
+          photosCount: countSnapshotPhotos(obj, mediaList),
+          mediaPayloadsCount: mediaList.length,
+          photoResolutionMode: typeof manifest?.photoResolutionMode === 'string' ? manifest.photoResolutionMode : undefined,
         };
       }
       if (obj.payload_json && typeof obj.payload_json === 'object') {
@@ -408,6 +539,9 @@ export const AuditAndProfileScreen: React.FC = () => {
         fileName: entry.name,
         ordersCount: extracted.ordersCount,
         shoesCount: extracted.shoesCount,
+        photosCount: extracted.photosCount,
+        mediaPayloadsCount: extracted.mediaPayloadsCount,
+        photoResolutionMode: extracted.photoResolutionMode,
         raw: extracted.normalized,
       });
     } catch (err) {
@@ -435,6 +569,9 @@ export const AuditAndProfileScreen: React.FC = () => {
         fileName: file.name,
         ordersCount: extracted.ordersCount,
         shoesCount: extracted.shoesCount,
+        photosCount: extracted.photosCount,
+        mediaPayloadsCount: extracted.mediaPayloadsCount,
+        photoResolutionMode: extracted.photoResolutionMode,
         fileSizeMb: `${(file.size / (1024 * 1024)).toFixed(2)} MB`,
         raw: extracted.normalized,
       });
@@ -493,6 +630,12 @@ export const AuditAndProfileScreen: React.FC = () => {
       deadlineCriticalHours: Math.max(1, Math.round(deadlineCriticalDays || 3)) * 24,
       wagePolicyMethod,
       defaultPriceWagePct: Math.max(0, Math.min(100, defaultPriceWagePct)),
+      backupSettings: {
+        ...backupSettings,
+        retentionCheckpointCount: Math.max(2, Math.min(20, Math.round(backupSettings.retentionCheckpointCount || 5))),
+        autoBackupIntervalMinutes: Math.max(1, Math.min(1440, Math.round(backupSettings.autoBackupIntervalMinutes || 5))),
+        updatedAt: Date.now(),
+      },
     });
     setSettingsDraft({});
   };
@@ -1128,10 +1271,232 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
                 <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
                   <div className="text-[10px] text-[var(--text-muted)]">Backup Pengaman</div>
-                  <div className="font-mono-num text-sm font-extrabold">{dbInfo.backupsCount} file</div>
+                  <div className="font-mono-num text-sm font-extrabold">
+                    {dbInfo.backupsCount} db / {dbInfo.mediaBackupsCount ?? 0} foto
+                  </div>
                 </div>
               </div>
             )}
+
+            {/* Settingan Backup & Semua Foto (Tanpa Terkecuali) */}
+            <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-extrabold text-[var(--text-primary)]">
+                        Settingan Backup &amp; Semua Foto (Tanpa Terkecuali)
+                      </span>
+                      <StatusBadge
+                        label={backupSettings.includeAllPhotos ? 'Semua Foto Aktif' : 'Data Saja (Tanpa Foto)'}
+                        tone={backupSettings.includeAllPhotos ? 'success' : 'warning'}
+                      />
+                    </div>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      Mengatur cakupan foto order, foto pengerjaan teknisi, struk gaji/OPEX, lampiran Kas Dapur, serta swafoto absensi &amp; bukti HRIS agar ikut dibackup utuh tanpa pemotongan.
+                    </p>
+                  </div>
+                  {(isOwner || isManager) && (
+                    <button
+                      type="button"
+                      onClick={handleSaveBackupSettingsOnly}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-1.5 text-[11px] font-bold text-[var(--text-inverted)]"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Simpan Settingan Backup
+                    </button>
+                  )}
+                </div>
+
+                {/* Live Inventaris Foto */}
+                {dbInfo?.photoInventory && (
+                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-extrabold text-[var(--text-primary)]">
+                        Inventaris Foto Terinventarisasi (Real-Time)
+                      </span>
+                      <span className="font-mono-num text-[11px] font-bold text-[var(--primary)]">
+                        {dbInfo.photoInventory.totalPhotosCount} foto · Estimasi{' '}
+                        {formatBytesLabel(dbInfo.photoInventory.estimatedTotalBytes)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div className="rounded-lg bg-[var(--surface-secondary)] p-2">
+                        <div className="text-[10px] text-[var(--text-muted)]">Order &amp; Pengerjaan</div>
+                        <div className="font-mono-num text-xs font-extrabold">
+                          {dbInfo.photoInventory.orderPhotosCount + dbInfo.photoInventory.workPhotosCount} foto
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {dbInfo.photoInventory.orderPhotosCount} order · {dbInfo.photoInventory.workPhotosCount} kerja
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[var(--surface-secondary)] p-2">
+                        <div className="text-[10px] text-[var(--text-muted)]">Struk Gaji &amp; OPEX</div>
+                        <div className="font-mono-num text-xs font-extrabold">
+                          {dbInfo.photoInventory.payrollReceiptsCount + dbInfo.photoInventory.opexReceiptsCount} struk
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {dbInfo.photoInventory.payrollReceiptsCount} gaji · {dbInfo.photoInventory.opexReceiptsCount} OPEX
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[var(--surface-secondary)] p-2">
+                        <div className="text-[10px] text-[var(--text-muted)]">Lampiran Kas Dapur</div>
+                        <div className="font-mono-num text-xs font-extrabold">
+                          {dbInfo.photoInventory.kasDapurAttachmentsCount + dbInfo.photoInventory.kasDapurRequestAttachmentsCount} file
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {dbInfo.photoInventory.kasDapurAttachmentsCount} nota · {dbInfo.photoInventory.kasDapurRequestAttachmentsCount} ajuan
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[var(--surface-secondary)] p-2">
+                        <div className="text-[10px] text-[var(--text-muted)]">Swafoto &amp; Bukti HRIS</div>
+                        <div className="font-mono-num text-xs font-extrabold">
+                          {dbInfo.photoInventory.hrisSelfiesCount +
+                            dbInfo.photoInventory.hrisLeaveAttachmentsCount +
+                            dbInfo.photoInventory.hrisCorrectionEvidencesCount}{' '}
+                          foto
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {dbInfo.photoInventory.hrisSelfiesCount} selfie · {dbInfo.photoInventory.hrisLeaveAttachmentsCount + dbInfo.photoInventory.hrisCorrectionEvidencesCount} izin/koreksi
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <label className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={!isOwner && !isManager}
+                      checked={backupSettings.includeAllPhotos}
+                      onChange={(e) => updateBackupDraft({ includeAllPhotos: e.target.checked })}
+                    />
+                    <span>Sertakan seluruh foto tanpa terkecuali</span>
+                  </label>
+
+                  <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5">
+                    <label className="block text-[10px] font-bold text-[var(--text-muted)]">
+                      Kualitas &amp; Varian Foto di Backup
+                    </label>
+                    <select
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      value={backupSettings.photoResolutionMode}
+                      onChange={(e) =>
+                        updateBackupDraft({ photoResolutionMode: e.target.value as BackupPhotoResolutionMode })
+                      }
+                      className="mt-0.5 w-full bg-transparent text-xs font-bold outline-none disabled:opacity-50"
+                    >
+                      <option value="ALL_VARIANTS">Semua Varian (Original + Medium + Thumb)</option>
+                      <option value="ORIGINAL_ONLY">Original Saja (Kualitas Penuh)</option>
+                      <option value="MEDIUM_COMPACT">Medium Ringkas (Hemat Ukuran)</option>
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5">
+                      <label className="block text-[10px] font-bold text-[var(--text-muted)]">Retensi Checkpoint</label>
+                      <NumericInput
+                        min={2}
+                        max={20}
+                        emptyFallback={5}
+                        disabled={!isOwner && !isManager}
+                        value={backupSettings.retentionCheckpointCount}
+                        onChange={(val) =>
+                          updateBackupDraft({ retentionCheckpointCount: Math.max(2, Math.min(20, Math.round(val || 5))) })
+                        }
+                        className="w-full bg-transparent font-mono-num text-xs font-extrabold outline-none"
+                      />
+                    </div>
+                    <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5">
+                      <label className="block text-[10px] font-bold text-[var(--text-muted)]">Interval (menit)</label>
+                      <NumericInput
+                        min={1}
+                        max={1440}
+                        emptyFallback={5}
+                        disabled={!isOwner && !isManager}
+                        value={backupSettings.autoBackupIntervalMinutes}
+                        onChange={(val) =>
+                          updateBackupDraft({
+                            autoBackupIntervalMinutes: Math.max(1, Math.min(1440, Math.round(val || 5))),
+                          })
+                        }
+                        className="w-full bg-transparent font-mono-num text-xs font-extrabold outline-none"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <label className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      checked={backupSettings.includeOrderAndWorkPhotos}
+                      onChange={(e) => updateBackupDraft({ includeOrderAndWorkPhotos: e.target.checked })}
+                    />
+                    <span>Foto Order &amp; Kerja</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      checked={backupSettings.includeFinanceReceipts}
+                      onChange={(e) => updateBackupDraft({ includeFinanceReceipts: e.target.checked })}
+                    />
+                    <span>Struk Gaji &amp; OPEX</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      checked={backupSettings.includeKasDapurAttachments}
+                      onChange={(e) => updateBackupDraft({ includeKasDapurAttachments: e.target.checked })}
+                    />
+                    <span>Lampiran Kas Dapur</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      checked={backupSettings.includeHrisAttendancePhotos}
+                      onChange={(e) => updateBackupDraft({ includeHrisAttendancePhotos: e.target.checked })}
+                    />
+                    <span>Swafoto &amp; Bukti HRIS</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <label className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      checked={backupSettings.includePhotosInCheckpoint}
+                      onChange={(e) => updateBackupDraft({ includePhotosInCheckpoint: e.target.checked })}
+                    />
+                    <span>Salin folder foto pada Checkpoint Server</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      checked={backupSettings.includePhotosInDrive}
+                      onChange={(e) => updateBackupDraft({ includePhotosInDrive: e.target.checked })}
+                    />
+                    <span>Sertakan foto saat Simpan ke Google Drive</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11px] font-semibold">
+                    <input
+                      type="checkbox"
+                      disabled={(!isOwner && !isManager) || !backupSettings.includeAllPhotos}
+                      checked={backupSettings.includePhotosInSupabase}
+                      onChange={(e) => updateBackupDraft({ includePhotosInSupabase: e.target.checked })}
+                    />
+                    <span>Sertakan foto di Supabase (fallback &gt;24 MB)</span>
+                  </label>
+                </div>
+              </div>
+            </div>
 
             <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
               {/* Local IndexedDB Temporary Staging -> Push to Google Drive -> Sync Pipeline */}
@@ -1817,8 +2182,24 @@ export const AuditAndProfileScreen: React.FC = () => {
             <p className="text-[var(--text-secondary)]">
               File <span className="font-bold text-[var(--text-primary)]">{pendingRestorePayload.fileName}</span>
               {pendingRestorePayload.fileSizeMb ? ` (${pendingRestorePayload.fileSizeMb})` : ''} berisi{' '}
-              <span className="font-mono-num font-bold">{pendingRestorePayload.ordersCount} order</span> dan{' '}
-              <span className="font-mono-num font-bold">{pendingRestorePayload.shoesCount} sepatu</span>. Server akan membuat backup pengaman otomatis sebelum memulihkan data ini.
+              <span className="font-mono-num font-bold">{pendingRestorePayload.ordersCount} order</span>,{' '}
+              <span className="font-mono-num font-bold">{pendingRestorePayload.shoesCount} sepatu</span>
+              {typeof pendingRestorePayload.photosCount === 'number' && (
+                <>
+                  , dan{' '}
+                  <span className="font-mono-num font-bold">
+                    {pendingRestorePayload.photosCount} foto
+                  </span>
+                  {pendingRestorePayload.mediaPayloadsCount
+                    ? ` (${pendingRestorePayload.mediaPayloadsCount} file biner${
+                        pendingRestorePayload.photoResolutionMode
+                          ? ` · ${pendingRestorePayload.photoResolutionMode}`
+                          : ''
+                      })`
+                    : ''}
+                </>
+              )}
+              . Server akan membuat backup pengaman otomatis sebelum memulihkan data ini.
             </p>
             {restoreError && (
               <div className="rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-2 text-[11px] font-semibold text-[var(--error)]">

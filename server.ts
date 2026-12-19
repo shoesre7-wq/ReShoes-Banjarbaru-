@@ -217,6 +217,8 @@ function isAllowedProductionOrigin(origin: string, reqHost?: string): boolean {
     if (host === 'localhost' || host === '127.0.0.1') return true;
     if (parsed.protocol === 'capacitor:' && host === 'localhost') return true;
     if (
+      host === 'reshoesbanjarbaru.ai.studio' ||
+      host.endsWith('.ai.studio') ||
       host.endsWith('.run.app') ||
       host.endsWith('.aistudio.google.com') ||
       host.endsWith('.googleusercontent.com') ||
@@ -524,7 +526,15 @@ async function flushBackendPersistence(
         supabaseSyncTimer = null;
       }
       try {
-        const payload = queueEngine.exportSystemBackupPayload();
+        const bs = queueEngine.getResolvedBackupSettings();
+        const includePhotos = bs.includeAllPhotos && bs.includePhotosInSupabase;
+        let payload = queueEngine.exportSystemBackupPayload({
+          includePhotos,
+          photoResolutionMode: bs.photoResolutionMode,
+        });
+        if (includePhotos && Buffer.byteLength(JSON.stringify(payload), 'utf8') > 24 * 1024 * 1024) {
+          payload = queueEngine.exportSystemBackupPayload({ includePhotos: false });
+        }
         const pushed = await pushSupabaseBackup({
           workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
           label: reason,
@@ -2112,7 +2122,22 @@ app.post('/api/persistence/emergency-save', async (req, res) => {
 
 app.get('/api/backup/export', (req, res) => {
   try {
-    const backup = queueEngine.exportPortableBackup(actorIdFromReq(req));
+    const rawIncludePhotos = String(req.query.includePhotos ?? '').trim().toLowerCase();
+    const includePhotos =
+      rawIncludePhotos === 'true' || rawIncludePhotos === '1'
+        ? true
+        : rawIncludePhotos === 'false' || rawIncludePhotos === '0'
+          ? false
+          : undefined;
+    const rawMode = String(req.query.photoMode ?? '').trim().toUpperCase();
+    const photoResolutionMode =
+      rawMode === 'ALL_VARIANTS' || rawMode === 'ORIGINAL_ONLY' || rawMode === 'MEDIUM_COMPACT'
+        ? rawMode
+        : undefined;
+    const backup = queueEngine.exportPortableBackup(actorIdFromReq(req), {
+      includePhotos,
+      photoResolutionMode,
+    });
     res.json(backup);
   } catch (err) {
     handleRouteError(res, err);
@@ -2218,7 +2243,15 @@ app.post('/api/backup/supabase/push', async (req, res) => {
   }
   try {
     const { label } = (req.body as { label?: string } | undefined) ?? {};
-    const payload = queueEngine.exportPortableBackup(actorIdFromReq(req));
+    const bs = queueEngine.getResolvedBackupSettings();
+    const includePhotos = bs.includeAllPhotos && bs.includePhotosInSupabase;
+    let payload = queueEngine.exportPortableBackup(actorIdFromReq(req), {
+      includePhotos,
+      photoResolutionMode: bs.photoResolutionMode,
+    });
+    if (includePhotos && Buffer.byteLength(JSON.stringify(payload), 'utf8') > 24 * 1024 * 1024) {
+      payload = queueEngine.exportSystemBackupPayload({ includePhotos: false });
+    }
     const actor = payload.snapshot.members.find((m) => m.id === session.memberId);
     const pushRes = await pushSupabaseBackup({
       workshopId: WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID,
@@ -4369,7 +4402,12 @@ async function startServer() {
         setHeaders: (res, filePath) => {
           if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else if (filePath.endsWith('index.html')) {
+          } else if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
             res.setHeader('Cache-Control', 'no-cache');
           }
         },
