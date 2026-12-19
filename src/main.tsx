@@ -4,7 +4,7 @@ import { registerSW } from 'virtual:pwa-register';
 import './index.css';
 import App from './App';
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && import.meta.env.PROD) {
   const host = window.location.hostname;
   const isNativeShell =
     host === 'appassets.androidplatform.net' ||

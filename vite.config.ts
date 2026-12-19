@@ -96,9 +96,7 @@ export default defineConfig({
         ],
       },
       devOptions: {
-        enabled: true,
-        type: 'module',
-        navigateFallback: 'index.html',
+        enabled: false,
       },
     }),
   ],
@@ -114,6 +112,7 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 3000,
     hmr: false,
+    ws: false,
     allowedHosts: true,
     warmup: {
       clientFiles: [

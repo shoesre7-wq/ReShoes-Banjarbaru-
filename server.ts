@@ -4423,13 +4423,35 @@ async function startServer() {
   } else {
     const viteReadyPromise = import('vite').then(({ createServer: createViteServer }) =>
       createViteServer({
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, hmr: false, ws: false },
         appType: 'spa',
       })
     );
     app.use((req, res, next) => {
       viteReadyPromise
-        .then((vite) => {
+        .then(async (vite) => {
+          if (req.path === '/@vite/client') {
+            try {
+              const transformed = await vite.transformRequest('/@vite/client');
+              if (transformed?.code) {
+                const patched = transformed.code
+                  .replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    '/* HMR WebSocket disabled in middlewareMode */'
+                  )
+                  .replace(
+                    'this.transport.send(payload).catch((err) => {',
+                    'Promise.resolve().catch((err) => {'
+                  );
+                res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                res.setHeader('Cache-Control', 'no-cache');
+                res.status(200).send(patched);
+                return;
+              }
+            } catch {
+              // Fallback to default vite middleware on any transform error
+            }
+          }
           vite.middlewares(req, res, next);
         })
         .catch(next);
