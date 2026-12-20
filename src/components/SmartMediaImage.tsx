@@ -2,16 +2,29 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ImageOff, Loader2 } from 'lucide-react';
 import type { MediaUploadStatus, MediaVariant } from '../types/models';
 import { getCachedMediaObjectUrl, putCachedMediaBlob } from '../services/offlineSyncEngine';
+import { buildGoogleDriveAltMediaUrl, buildGoogleDriveImageUrl } from '../services/googleDriveMedia';
 
 interface SmartMediaAuthConfig {
   getAuthToken: () => string | null;
   buildApiUrl: (path: string) => string;
 }
 
+interface SmartMediaFirestoreConfig {
+  fetchPhotoFromFirestore: (photoId: string) => Promise<string | null>;
+  healServerMedia?: (photoId: string, dataUrl: string) => Promise<void>;
+}
+
 let mediaAuthConfig: SmartMediaAuthConfig = {
   getAuthToken: () => null,
   buildApiUrl: (path: string) => path,
 };
+
+let mediaFirestoreConfig: SmartMediaFirestoreConfig | null = null;
+const healedPhotoIds = new Set<string>();
+
+export function setSmartMediaFirestoreConfig(config: SmartMediaFirestoreConfig | null): void {
+  mediaFirestoreConfig = config;
+}
 
 let mediaAuthVersion = 0;
 const mediaAuthListeners = new Set<() => void>();
@@ -52,6 +65,7 @@ function buildVariantCandidates(
     thumbnailUrl?: string | null;
     mediumUrl?: string | null;
     originalUrl?: string | null;
+    driveFileId?: string | null;
   }
 ): Array<{ url: string; variant: MediaVariant }> {
   const ordered: Array<{ url: string | null | undefined; variant: MediaVariant }> =
@@ -76,6 +90,12 @@ function buildVariantCandidates(
             { url: urls.thumbnailUrl, variant: 'THUMBNAIL' },
           ];
 
+  if (urls.driveFileId && urls.driveFileId.trim()) {
+    const cleanId = urls.driveFileId.trim();
+    ordered.push({ url: buildGoogleDriveImageUrl(cleanId, variant), variant });
+    ordered.push({ url: buildGoogleDriveAltMediaUrl(cleanId, variant), variant });
+  }
+
   const seen = new Set<string>();
   const result: Array<{ url: string; variant: MediaVariant }> = [];
   for (const item of ordered) {
@@ -93,6 +113,7 @@ export interface SmartMediaImageProps {
   thumbnailUrl?: string | null;
   mediumUrl?: string | null;
   originalUrl?: string | null;
+  driveFileId?: string | null;
   variant?: MediaVariant;
   alt: string;
   className?: string;
@@ -122,6 +143,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
   thumbnailUrl,
   mediumUrl,
   originalUrl,
+  driveFileId,
   variant = 'THUMBNAIL',
   alt,
   className = '',
@@ -131,6 +153,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [authTick, setAuthTick] = useState<number>(mediaAuthVersion);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
   const [inView, setInView] = useState<boolean>(
     variant === 'ORIGINAL' || typeof IntersectionObserver === 'undefined'
   );
@@ -142,8 +165,8 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
   }, []);
 
   const candidates = useMemo(
-    () => buildVariantCandidates(variant, { src, thumbnailUrl, mediumUrl, originalUrl }),
-    [variant, src, thumbnailUrl, mediumUrl, originalUrl]
+    () => buildVariantCandidates(variant, { src, thumbnailUrl, mediumUrl, originalUrl, driveFileId }),
+    [variant, src, thumbnailUrl, mediumUrl, originalUrl, driveFileId]
   );
 
   const primaryCandidate = candidates[0] ?? null;
@@ -165,8 +188,8 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
 
   const requestKey = useMemo(
     () =>
-      `${effectivePhotoId ?? ''}|${variant}|${candidates.map((c) => c.url).join('||')}|${authToken ?? ''}|${authTick}`,
-    [effectivePhotoId, variant, candidates, authToken, authTick]
+      `${effectivePhotoId ?? ''}|${variant}|${candidates.map((c) => c.url).join('||')}|${authToken ?? ''}|${authTick}|${retryNonce}`,
+    [effectivePhotoId, variant, candidates, authToken, authTick, retryNonce]
   );
 
   const [resolved, setResolved] = useState<ResolvedState>({
@@ -180,6 +203,22 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
   const resolvedUrl = isCurrentKey ? resolved.url : primaryInlineUrl;
   const loading = isCurrentKey ? resolved.loading : !primaryInlineUrl && inView && candidates.length > 0;
   const errored = isCurrentKey ? resolved.errored : false;
+
+  // Automatically re-attempt loading if connectivity returns or server broadcasts fresh media
+  useEffect(() => {
+    if (primaryInlineUrl || !errored) return;
+    const triggerRetry = (ev?: Event) => {
+      const detail = (ev as CustomEvent<{ photoId?: string | null }> | undefined)?.detail;
+      if (detail?.photoId && effectivePhotoId && detail.photoId !== effectivePhotoId) return;
+      setRetryNonce((n) => n + 1);
+    };
+    window.addEventListener('online', triggerRetry);
+    window.addEventListener('reshoes:media-synced', triggerRetry);
+    return () => {
+      window.removeEventListener('online', triggerRetry);
+      window.removeEventListener('reshoes:media-synced', triggerRetry);
+    };
+  }, [primaryInlineUrl, errored, effectivePhotoId]);
 
   // Lazy load via IntersectionObserver for grids/lists; original modal loads immediately
   useEffect(() => {
@@ -202,10 +241,14 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
   useEffect(() => {
     if (primaryInlineUrl || !inView || candidates.length === 0) return;
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const retryDelaysMs = [900, 2200, 4500];
 
-    const loadMedia = async () => {
+    const loadMedia = async (attempt = 0) => {
       let previewUrl: string | null = null;
-      setResolved({ key: requestKey, url: null, loading: true, errored: false });
+      if (attempt === 0) {
+        setResolved({ key: requestKey, url: null, loading: true, errored: false });
+      }
 
       // 1. Check local bounded IndexedDB LRU media cache first
       if (effectivePhotoId) {
@@ -232,6 +275,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
       // 2. Fetch private authenticated endpoint across ordered variant fallbacks
       const token = authToken ?? mediaAuthConfig.getAuthToken();
       let loaded = false;
+      let shouldRetry = false;
 
       for (const candidate of candidates) {
         if (cancelled) return;
@@ -241,17 +285,44 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
           break;
         }
 
+        const isExternalDrive = /^https:\/\/(drive\.google\.com|lh3\.googleusercontent\.com)\//i.test(candidate.url);
+        if (isExternalDrive) {
+          // Cross-origin Drive image URLs work best directly in <img> without Bearer headers
+          try {
+            const imgOk = await new Promise<boolean>((resolve) => {
+              const probe = new Image();
+              probe.referrerPolicy = 'no-referrer';
+              probe.onload = () => resolve(true);
+              probe.onerror = () => resolve(false);
+              probe.src = candidate.url;
+            });
+            if (cancelled) return;
+            if (imgOk) {
+              setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
+              loaded = true;
+              break;
+            }
+          } catch {
+            // Try next fallback candidate
+          }
+          continue;
+        }
+
         const apiUrl = mediaAuthConfig.buildApiUrl(candidate.url);
         try {
           const res = await fetch(apiUrl, {
             headers: token ? { Authorization: `Bearer ${token}` } : undefined,
           });
           if (!res.ok) {
+            if (res.status >= 500 || res.status === 404 || res.status === 429 || (res.status === 401 && !token)) {
+              shouldRetry = true;
+            }
             continue;
           }
           const blob = await res.blob();
           if (cancelled) return;
           if (!blob || blob.size === 0) {
+            shouldRetry = true;
             continue;
           }
           if (effectivePhotoId) {
@@ -268,11 +339,52 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
           loaded = true;
           break;
         } catch {
-          // Try next fallback variant
+          shouldRetry = true;
+        }
+      }
+
+      if (!loaded && !cancelled && effectivePhotoId && mediaFirestoreConfig?.fetchPhotoFromFirestore) {
+        try {
+          const recoveredUrl = await mediaFirestoreConfig.fetchPhotoFromFirestore(effectivePhotoId);
+          if (!cancelled && recoveredUrl) {
+            if (recoveredUrl.startsWith('data:image/')) {
+              try {
+                const resp = await fetch(recoveredUrl);
+                const blob = await resp.blob();
+                if (!cancelled && blob && blob.size > 0) {
+                  const cachedObjUrl = await putCachedMediaBlob(effectivePhotoId, variant, blob);
+                  setResolved({ key: requestKey, url: cachedObjUrl, loading: false, errored: false });
+                } else if (!cancelled) {
+                  setResolved({ key: requestKey, url: recoveredUrl, loading: false, errored: false });
+                }
+              } catch {
+                if (!cancelled) {
+                  setResolved({ key: requestKey, url: recoveredUrl, loading: false, errored: false });
+                }
+              }
+              if (mediaFirestoreConfig.healServerMedia && !healedPhotoIds.has(effectivePhotoId)) {
+                healedPhotoIds.add(effectivePhotoId);
+                void mediaFirestoreConfig.healServerMedia(effectivePhotoId, recoveredUrl).catch(() => {
+                  healedPhotoIds.delete(effectivePhotoId);
+                });
+              }
+            } else {
+              setResolved({ key: requestKey, url: recoveredUrl, loading: false, errored: false });
+            }
+            loaded = true;
+          }
+        } catch {
+          // Proceed to retry / fallback state below
         }
       }
 
       if (!loaded && !cancelled) {
+        if (shouldRetry && attempt < retryDelaysMs.length) {
+          retryTimer = setTimeout(() => {
+            if (!cancelled) void loadMedia(attempt + 1);
+          }, retryDelaysMs[attempt]);
+          return;
+        }
         if (previewUrl) {
           setResolved({ key: requestKey, url: previewUrl, loading: false, errored: false });
         } else if (anyInlineFallback) {
@@ -283,9 +395,10 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
       }
     };
 
-    void loadMedia();
+    void loadMedia(0);
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [inView, requestKey, primaryInlineUrl, candidates, effectivePhotoId, variant, authToken, anyInlineFallback]);
 
@@ -305,6 +418,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
           alt={alt}
           loading={variant === 'ORIGINAL' ? 'eager' : 'lazy'}
           decoding="async"
+          referrerPolicy="no-referrer"
           onError={() => {
             if (anyInlineFallback && effectiveUrl !== anyInlineFallback) {
               setResolved({ key: requestKey, url: anyInlineFallback, loading: false, errored: false });

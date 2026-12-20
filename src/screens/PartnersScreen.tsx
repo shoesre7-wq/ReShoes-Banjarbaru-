@@ -468,6 +468,7 @@ export const PartnersScreen: React.FC = () => {
                       deadlineMillis={s.deadlineMillis}
                       queueStatus={s.queueStatus}
                       warningHours={state.settings.deadlineWarningHours}
+                      nearHours={state.settings.deadlineNearHours}
                       criticalHours={state.settings.deadlineCriticalHours}
                       isCompleted={s.status === 'COMPLETED'}
                       slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
@@ -499,8 +500,10 @@ export const PartnersScreen: React.FC = () => {
                     deadlineMillis={s.deadlineMillis}
                     queueStatus={s.queueStatus}
                     warningHours={state.settings.deadlineWarningHours}
+                    nearHours={state.settings.deadlineNearHours}
                     criticalHours={state.settings.deadlineCriticalHours}
                     isCompleted={s.status === 'COMPLETED'}
+                    slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
                   />
                 </div>
               </ReShoesCard>

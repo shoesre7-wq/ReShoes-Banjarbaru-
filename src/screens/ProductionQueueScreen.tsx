@@ -17,6 +17,7 @@ import {
   Search,
   ShieldAlert,
   Timer,
+  Undo2,
   WifiOff,
   Wrench,
 } from 'lucide-react';
@@ -163,6 +164,7 @@ export const ProductionQueueScreen: React.FC = () => {
     setCurrentScreen,
     claimAssignment,
     startAssignment,
+    unclaimAssignment,
     submitToQc,
     stageAndUploadWorkPhoto,
     stageAndUploadOrderPhotos,
@@ -194,6 +196,10 @@ export const ProductionQueueScreen: React.FC = () => {
   const [ownerUnlockTarget, setOwnerUnlockTarget] = useState<WorkAssignment | null>(null);
   const [ownerUnlockReason, setOwnerUnlockReason] = useState('');
 
+  // Technician cancel claim modal
+  const [unclaimTarget, setUnclaimTarget] = useState<WorkAssignment | null>(null);
+  const [unclaimReason, setUnclaimReason] = useState('');
+
   // Pair inventory usage modal
   const [usageTargetShoe, setUsageTargetShoe] = useState<Shoe | null>(null);
   const [usageItemId, setUsageItemId] = useState('');
@@ -212,6 +218,7 @@ export const ProductionQueueScreen: React.FC = () => {
     thumbnailUrl?: string | null;
     mediumUrl?: string | null;
     originalUrl?: string | null;
+    driveFileId?: string | null;
     caption?: string;
   } | null>(null);
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
@@ -280,24 +287,32 @@ export const ProductionQueueScreen: React.FC = () => {
     return map;
   }, [state.orderPhotos]);
 
+  const assignmentToShoeId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of state.assignments) map.set(a.id, a.shoeId);
+    return map;
+  }, [state.assignments]);
+
   const workPhotosByShoeId = useMemo(() => {
     const map = new Map<string, WorkPhoto[]>();
     for (const p of state.workPhotos) {
-      if (!p.shoeId) continue;
-      const list = map.get(p.shoeId);
+      const sid = p.shoeId || assignmentToShoeId.get(p.assignmentId);
+      if (!sid) continue;
+      const list = map.get(sid);
       if (list) list.push(p);
-      else map.set(p.shoeId, [p]);
+      else map.set(sid, [p]);
     }
     return map;
-  }, [state.workPhotos]);
+  }, [state.workPhotos, assignmentToShoeId]);
 
   const workPhotoByShoeId = useMemo(() => {
     const map = new Map<string, WorkPhoto>();
     for (const p of state.workPhotos) {
-      if (p.shoeId && !map.has(p.shoeId)) map.set(p.shoeId, p);
+      const sid = p.shoeId || assignmentToShoeId.get(p.assignmentId);
+      if (sid && !map.has(sid)) map.set(sid, p);
     }
     return map;
-  }, [state.workPhotos]);
+  }, [state.workPhotos, assignmentToShoeId]);
 
   const pendingHoldShoeIds = useMemo(() => {
     const set = new Set<string>();
@@ -562,11 +577,14 @@ export const ProductionQueueScreen: React.FC = () => {
         <span className="inline-flex items-center gap-1.5 rounded-md bg-red-600/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
           <span className="h-2 w-2 rounded-full bg-red-600" /> Lewat Deadline
         </span>
-        <span className="inline-flex items-center gap-1.5 rounded-md bg-rose-500/15 px-2 py-0.5 font-bold text-rose-600 dark:text-rose-400">
-          <span className="h-2 w-2 rounded-full bg-rose-500" /> Dekat Deadline (&le;{Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 72) / 24))} hari)
+        <span className="inline-flex items-center gap-1.5 rounded-md bg-red-500/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
+          <span className="h-2 w-2 rounded-full bg-red-500" /> Deadline (&le;{Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24))} hari)
+        </span>
+        <span className="inline-flex items-center gap-1.5 rounded-md bg-orange-500/15 px-2 py-0.5 font-bold text-orange-600 dark:text-orange-400">
+          <span className="h-2 w-2 rounded-full bg-orange-500" /> Mendekati Deadline (&le;{Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24))} hari)
         </span>
         <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/15 px-2 py-0.5 font-bold text-amber-700 dark:text-amber-300">
-          <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian (&le;{Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 72) / 24)), Math.round((state.settings.deadlineWarningHours ?? 120) / 24))} hari)
+          <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian (&le;{Math.max(Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24)), Math.round((state.settings.deadlineWarningHours ?? 120) / 24))} hari)
         </span>
         <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-500/15 px-2 py-0.5 font-bold text-sky-700 dark:text-sky-300">
           <span className="h-2 w-2 rounded-full bg-sky-500" /> On Hold
@@ -664,13 +682,21 @@ export const ProductionQueueScreen: React.FC = () => {
             const shoePhotos = (orderPhotosByOrderId.get(shoe.orderId) ?? []).filter(
               (p) => p.shoeId === shoe.id || !p.shoeId
             );
-            const thumbPhotoObj = shoePhotos[0] ?? workPhotoByShoeId.get(shoe.id) ?? null;
+            const shoeWorkPhotos = workPhotosByShoeId.get(shoe.id) ?? [];
+            const shoePhotoTotal = shoePhotos.length + shoeWorkPhotos.length;
+            const thumbPhotoObj =
+              shoePhotos.find((p) => p.isPrimary) ??
+              shoePhotos[0] ??
+              workPhotoByShoeId.get(shoe.id) ??
+              null;
             const thumbPhoto = thumbPhotoObj
               ? thumbPhotoObj.imageDataUrl ||
                 thumbPhotoObj.thumbnailUrl ||
                 thumbPhotoObj.mediumUrl ||
                 thumbPhotoObj.originalUrl ||
-                null
+                (thumbPhotoObj.driveFileId
+                  ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbPhotoObj.driveFileId)}&sz=w400`
+                  : null)
               : null;
 
             const queueStat = shoe.queueStatus ?? 'ACTIVE';
@@ -710,7 +736,8 @@ export const ProductionQueueScreen: React.FC = () => {
               state.settings.deadlineWarningHours,
               state.settings.deadlineCriticalHours,
               shoe.status === 'COMPLETED',
-              state.settings.slaIncludeHoldTime
+              state.settings.slaIncludeHoldTime,
+              state.settings.deadlineNearHours
             );
             const cardTheme = getDeadlineCardTheme(deadlineInfo.urgency, shoe.status === 'COMPLETED');
 
@@ -742,11 +769,12 @@ export const ProductionQueueScreen: React.FC = () => {
                             thumbnailUrl: thumbPhotoObj.thumbnailUrl,
                             mediumUrl: thumbPhotoObj.mediumUrl,
                             originalUrl: thumbPhotoObj.originalUrl,
+                            driveFileId: thumbPhotoObj.driveFileId,
                             caption: `${shoe.shoeCode} · ${shoe.brand}`,
                           })
                         }
                         aria-label={`Lihat foto ${shoe.shoeCode} layar penuh`}
-                        className="h-12 w-12 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] transition-transform hover:scale-105 sm:h-14 sm:w-14"
+                        className="relative h-12 w-12 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] transition-transform hover:scale-105 sm:h-14 sm:w-14"
                       >
                         <SmartMediaImage
                           photoId={thumbPhotoObj.photoId ?? thumbPhotoObj.id}
@@ -754,16 +782,32 @@ export const ProductionQueueScreen: React.FC = () => {
                           thumbnailUrl={thumbPhotoObj.thumbnailUrl}
                           mediumUrl={thumbPhotoObj.mediumUrl}
                           originalUrl={thumbPhotoObj.originalUrl}
+                          driveFileId={thumbPhotoObj.driveFileId}
                           variant="THUMBNAIL"
                           uploadStatus={thumbPhotoObj.uploadStatus}
                           alt={shoe.shoeCode}
                           className="h-full w-full object-cover"
                         />
+                        {shoePhotoTotal > 1 && (
+                          <span className="font-mono-num absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 text-[9px] font-bold text-white">
+                            {shoePhotoTotal}
+                          </span>
+                        )}
                       </button>
                     ) : (
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)] sm:h-14 sm:w-14">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPhotoTargetShoe(shoe);
+                          setShoePhotoDocType('INITIAL_CONDITION');
+                        }}
+                        title="Tambah Foto Sepatu"
+                        aria-label={`Tambah foto untuk ${shoe.shoeCode}`}
+                        className="flex h-12 w-12 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)] hover:border-[var(--primary)] hover:text-[var(--primary)] sm:h-14 sm:w-14"
+                      >
                         <Camera className="h-4 w-4" />
-                      </div>
+                        <span className="text-[8px] font-bold leading-none">Foto</span>
+                      </button>
                     )}
 
                     <div className="min-w-0 flex-1 space-y-1">
@@ -781,6 +825,7 @@ export const ProductionQueueScreen: React.FC = () => {
                           deadlineMillis={shoe.deadlineMillis}
                           queueStatus={shoe.queueStatus}
                           warningHours={state.settings.deadlineWarningHours}
+                          nearHours={state.settings.deadlineNearHours}
                           criticalHours={state.settings.deadlineCriticalHours}
                           isCompleted={shoe.status === 'COMPLETED'}
                           slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
@@ -1001,30 +1046,62 @@ export const ProductionQueueScreen: React.FC = () => {
                       )}
 
                       {!isHeld && activeTask.status === 'CLAIMED' && (
-                        <button
-                          type="button"
-                          disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || !canTechOperate}
-                          onClick={() => void handleStart(activeTask)}
-                          className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--info)] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
-                        >
-                          <Timer className="h-3.5 w-3.5" />
-                          {busyAssignmentId === activeTask.id ? 'Memulai...' : 'MULAI PENGERJAAN'}
-                        </button>
+                        <>
+                          {canTechOperate && (
+                            <button
+                              type="button"
+                              disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id}
+                              onClick={() => {
+                                setUnclaimTarget(activeTask);
+                                setUnclaimReason('');
+                              }}
+                              className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3.5 py-2 text-xs font-extrabold text-[var(--error)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                            >
+                              <Undo2 className="h-3.5 w-3.5" />
+                              BATAL KLAIM
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id || !canTechOperate}
+                            onClick={() => void handleStart(activeTask)}
+                            className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--info)] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                          >
+                            <Timer className="h-3.5 w-3.5" />
+                            {busyAssignmentId === activeTask.id ? 'Memulai...' : 'MULAI PENGERJAAN'}
+                          </button>
+                        </>
                       )}
 
                       {!isHeld && (activeTask.status === 'IN_PROGRESS' || activeTask.status === 'REWORK') && (
-                        <button
-                          type="button"
-                          disabled={isOfflineOrReconnecting || !canTechOperate}
-                          onClick={() => {
-                            setCompleteModalTask(activeTask);
-                            setCompleteNotes(activeTask.workNotes ?? '');
-                          }}
-                          className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#167942] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          SELESAI TAHAPAN
-                        </button>
+                        <>
+                          {activeTask.status === 'IN_PROGRESS' && canTechOperate && (
+                            <button
+                              type="button"
+                              disabled={isOfflineOrReconnecting || busyAssignmentId === activeTask.id}
+                              onClick={() => {
+                                setUnclaimTarget(activeTask);
+                                setUnclaimReason('');
+                              }}
+                              className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3.5 py-2 text-xs font-extrabold text-[var(--error)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                            >
+                              <Undo2 className="h-3.5 w-3.5" />
+                              BATAL KLAIM
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isOfflineOrReconnecting || !canTechOperate}
+                            onClick={() => {
+                              setCompleteModalTask(activeTask);
+                              setCompleteNotes(activeTask.workNotes ?? '');
+                            }}
+                            className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[#167942] px-4 py-2 text-xs font-extrabold text-white hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            SELESAI TAHAPAN
+                          </button>
+                        </>
                       )}
 
                       {!isHeld && activeTask.status === 'PENDING_QC' && (
@@ -1135,6 +1212,7 @@ export const ProductionQueueScreen: React.FC = () => {
                                       thumbnailUrl: ph.thumbnailUrl,
                                       mediumUrl: ph.mediumUrl,
                                       originalUrl: ph.originalUrl,
+                                      driveFileId: ph.driveFileId,
                                       caption: `${shoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
                                     })
                                   }
@@ -1146,6 +1224,7 @@ export const ProductionQueueScreen: React.FC = () => {
                                     thumbnailUrl={ph.thumbnailUrl}
                                     mediumUrl={ph.mediumUrl}
                                     originalUrl={ph.originalUrl}
+                                    driveFileId={ph.driveFileId}
                                     variant="THUMBNAIL"
                                     uploadStatus={ph.uploadStatus}
                                     alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
@@ -1164,6 +1243,7 @@ export const ProductionQueueScreen: React.FC = () => {
                                       thumbnailUrl: wp.thumbnailUrl,
                                       mediumUrl: wp.mediumUrl,
                                       originalUrl: wp.originalUrl,
+                                      driveFileId: wp.driveFileId,
                                       caption: `${shoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
                                     })
                                   }
@@ -1175,6 +1255,7 @@ export const ProductionQueueScreen: React.FC = () => {
                                     thumbnailUrl={wp.thumbnailUrl}
                                     mediumUrl={wp.mediumUrl}
                                     originalUrl={wp.originalUrl}
+                                    driveFileId={wp.driveFileId}
                                     variant="THUMBNAIL"
                                     uploadStatus={wp.uploadStatus}
                                     alt={wp.photoType}
@@ -1270,6 +1351,7 @@ export const ProductionQueueScreen: React.FC = () => {
                           thumbnailUrl: ph.thumbnailUrl,
                           mediumUrl: ph.mediumUrl,
                           originalUrl: ph.originalUrl,
+                          driveFileId: ph.driveFileId,
                           caption: `${completeModalTask.shoeCode} · ${PHOTO_TYPE_LABELS[ph.photoType] ?? ph.photoType}`,
                         })
                       }
@@ -1282,6 +1364,7 @@ export const ProductionQueueScreen: React.FC = () => {
                         thumbnailUrl={ph.thumbnailUrl}
                         mediumUrl={ph.mediumUrl}
                         originalUrl={ph.originalUrl}
+                        driveFileId={ph.driveFileId}
                         variant="MEDIUM"
                         uploadStatus={ph.uploadStatus}
                         alt={ph.photoType}
@@ -1595,6 +1678,7 @@ export const ProductionQueueScreen: React.FC = () => {
                           thumbnailUrl: ph.thumbnailUrl,
                           mediumUrl: ph.mediumUrl,
                           originalUrl: ph.originalUrl,
+                          driveFileId: ph.driveFileId,
                           caption: `${photoTargetShoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
                         })
                       }
@@ -1606,6 +1690,7 @@ export const ProductionQueueScreen: React.FC = () => {
                         thumbnailUrl={ph.thumbnailUrl}
                         mediumUrl={ph.mediumUrl}
                         originalUrl={ph.originalUrl}
+                        driveFileId={ph.driveFileId}
                         variant="MEDIUM"
                         uploadStatus={ph.uploadStatus}
                         alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
@@ -1627,6 +1712,7 @@ export const ProductionQueueScreen: React.FC = () => {
                           thumbnailUrl: wp.thumbnailUrl,
                           mediumUrl: wp.mediumUrl,
                           originalUrl: wp.originalUrl,
+                          driveFileId: wp.driveFileId,
                           caption: `${photoTargetShoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
                         })
                       }
@@ -1638,6 +1724,7 @@ export const ProductionQueueScreen: React.FC = () => {
                         thumbnailUrl={wp.thumbnailUrl}
                         mediumUrl={wp.mediumUrl}
                         originalUrl={wp.originalUrl}
+                        driveFileId={wp.driveFileId}
                         variant="MEDIUM"
                         uploadStatus={wp.uploadStatus}
                         alt={wp.photoType}
@@ -1662,6 +1749,7 @@ export const ProductionQueueScreen: React.FC = () => {
         thumbnailUrl={lightbox?.thumbnailUrl}
         mediumUrl={lightbox?.mediumUrl}
         originalUrl={lightbox?.originalUrl}
+        driveFileId={lightbox?.driveFileId}
         caption={lightbox?.caption}
         onClose={() => setLightbox(null)}
       />
@@ -1727,6 +1815,78 @@ export const ProductionQueueScreen: React.FC = () => {
               >
                 <LockOpen className="h-3.5 w-3.5" />
                 {busyAssignmentId === ownerUnlockTarget.id ? 'Membuka Kunci...' : 'Konfirmasi Buka Kunci'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalDialog>
+
+      {/* Batal Klaim Modal */}
+      <ModalDialog
+        open={Boolean(unclaimTarget)}
+        onClose={() => {
+          if (busyAssignmentId === unclaimTarget?.id) return;
+          setUnclaimTarget(null);
+          setUnclaimReason('');
+        }}
+        title="Batalkan Klaim Antrean"
+        subtitle={
+          unclaimTarget
+            ? `${unclaimTarget.shoeCode} · ${unclaimTarget.stageName} (${unclaimTarget.serviceName})`
+            : undefined
+        }
+        maxWidthClass="max-w-md"
+      >
+        {unclaimTarget && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (busyAssignmentId) return;
+              setBusyAssignmentId(unclaimTarget.id);
+              try {
+                const res = await unclaimAssignment(unclaimTarget.id, unclaimReason.trim() || undefined);
+                if (res.ok) {
+                  setUnclaimTarget(null);
+                  setUnclaimReason('');
+                }
+              } finally {
+                setBusyAssignmentId(null);
+              }
+            }}
+            className="space-y-4"
+          >
+            <div className="rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] p-3 text-xs text-[var(--error)]">
+              Klaim tahap <strong>{unclaimTarget.stageName}</strong> akan dilepas dan kembali ke status{' '}
+              <strong>Siap Diambil</strong> pada antrean produksi.
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Alasan Pembatalan (Opsional)</label>
+              <textarea
+                rows={2}
+                value={unclaimReason}
+                onChange={(e) => setUnclaimReason(e.target.value)}
+                placeholder="Contoh: Salah pencet / salah ambil pair."
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs outline-none focus:border-[var(--primary)]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setUnclaimTarget(null);
+                  setUnclaimReason('');
+                }}
+                className="rounded-xl border border-[var(--border-default)] px-4 py-2 text-xs font-semibold"
+              >
+                Kembali
+              </button>
+              <button
+                type="submit"
+                disabled={busyAssignmentId === unclaimTarget.id}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--error)] px-4 py-2 text-xs font-extrabold text-white hover:opacity-90 disabled:opacity-50"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                {busyAssignmentId === unclaimTarget.id ? 'Membatalkan...' : 'Ya, Batal Klaim'}
               </button>
             </div>
           </form>

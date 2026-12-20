@@ -671,7 +671,7 @@ export interface WorkAssignment {
   requiredSkill: ServiceCode;
   estimatedMinutes: number;
   wageSnapshotRp: number;
-  wageSourceMode?: 'POLICY' | 'PERCENT_OF_PRICE';
+  wageSourceMode?: 'POLICY' | 'FIXED_AMOUNT' | 'PERCENT_OF_PRICE';
   wagePercentSnapshot?: number | null;
   serviceLinePriceRp?: number | null;
   requireQc: boolean;
@@ -960,6 +960,7 @@ export interface SystemSettings {
   defaultPriceWagePct?: number;
   workflowCategoryLabels?: Partial<Record<ServiceCode, string>>;
   deadlineWarningHours?: number;
+  deadlineNearHours?: number;
   deadlineCriticalHours?: number;
   slaIncludeHoldTime?: boolean;
   autoBackupSupabase?: boolean;
@@ -1577,6 +1578,9 @@ export interface ShoeStageEditItem {
   requiredSkill: ServiceCode;
   estimatedMinutes: number;
   wageSnapshotRp: number;
+  wageSourceMode?: 'POLICY' | 'FIXED_AMOUNT' | 'PERCENT_OF_PRICE';
+  wagePercentSnapshot?: number | null;
+  serviceLinePriceRp?: number | null;
   requireQc: boolean;
   requirePhotoBefore: boolean;
   requirePhotoProcess: boolean;

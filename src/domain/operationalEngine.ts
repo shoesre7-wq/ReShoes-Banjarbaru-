@@ -221,7 +221,8 @@ export function computeOperationalIntelligence(params: {
   const nowMillis = params.nowMillis ?? Date.now();
   const slaIncludeHoldTime = params.settings.slaIncludeHoldTime ?? false;
   const warningHours = params.settings.deadlineWarningHours ?? 120;
-  const criticalHours = params.settings.deadlineCriticalHours ?? 72;
+  const nearHours = params.settings.deadlineNearHours ?? 72;
+  const criticalHours = params.settings.deadlineCriticalHours ?? 24;
   const { startMillis, endMillis } = params.window;
 
   const shoesInPeriod = params.shoes.filter(
@@ -291,10 +292,19 @@ export function computeOperationalIntelligence(params: {
   let activeCriticalCount = 0;
   let activeOnHoldCount = 0;
   activeShoes.forEach((s) => {
-    const info = formatLiveCountdown(s.deadlineMillis, nowMillis, s.queueStatus, warningHours, criticalHours, false);
+    const info = formatLiveCountdown(
+      s.deadlineMillis,
+      nowMillis,
+      s.queueStatus,
+      warningHours,
+      criticalHours,
+      false,
+      slaIncludeHoldTime,
+      nearHours
+    );
     if (info.urgency === 'OVERDUE') activeOverdueCount += 1;
     else if (info.urgency === 'CRITICAL') activeCriticalCount += 1;
-    else if (info.urgency === 'WARNING') activeWarningCount += 1;
+    else if (info.urgency === 'NEAR_DEADLINE' || info.urgency === 'WARNING') activeWarningCount += 1;
     else if (info.urgency === 'ON_HOLD') activeOnHoldCount += 1;
   });
 
@@ -697,14 +707,24 @@ export function buildOperationalPeriodReport(params: {
     .reduce((a, e) => a + Math.max(0, e.amountRp), 0);
 
   const warningHours = params.settings.deadlineWarningHours ?? 120;
-  const criticalHours = params.settings.deadlineCriticalHours ?? 72;
+  const nearHours = params.settings.deadlineNearHours ?? 72;
+  const criticalHours = params.settings.deadlineCriticalHours ?? 24;
   const activeShoes = params.shoes.filter((s) => !s.archived && s.status !== 'COMPLETED');
   const overdueShoes = activeShoes
     .map((s) => {
-      const cd = formatLiveCountdown(s.deadlineMillis, nowMillis, s.queueStatus, warningHours, criticalHours, false);
+      const cd = formatLiveCountdown(
+        s.deadlineMillis,
+        nowMillis,
+        s.queueStatus,
+        warningHours,
+        criticalHours,
+        false,
+        params.settings.slaIncludeHoldTime,
+        nearHours
+      );
       return { shoe: s, cd };
     })
-    .filter((x) => x.cd.urgency === 'OVERDUE' || x.cd.urgency === 'CRITICAL')
+    .filter((x) => x.cd.urgency === 'OVERDUE' || x.cd.urgency === 'CRITICAL' || x.cd.urgency === 'NEAR_DEADLINE')
     .map((x) => ({
       shoeCode: x.shoe.shoeCode,
       queueCode: x.shoe.queueCode || x.shoe.shoeCode,

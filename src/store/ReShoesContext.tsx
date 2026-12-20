@@ -178,12 +178,14 @@ import {
 import {
   deleteMemberDocFromFirestore,
   deleteSopDocFromFirestore,
+  fetchPhotoDataUrlFromFirestore,
   fetchWorkshopCloudMeta,
   FIRESTORE_QUOTA_UPGRADE_URL,
   isFirestoreQuotaError,
   isFirestoreQuotaPaused,
   loadBackupPayloadFromFirestore,
   PinRecordEntry,
+  pushPhotoToFirestoreImmediately,
   splitBackupPayloadIntoHttpChunks,
   syncWorkshopStateToFirestore,
   WorkshopCloudPreview,
@@ -216,7 +218,7 @@ import {
   subscribeOfflineSyncEngine,
   updateSyncCursorMeta,
 } from '../services/offlineSyncEngine';
-import { setSmartMediaAuthConfig } from '../components/SmartMediaImage';
+import { setSmartMediaAuthConfig, setSmartMediaFirestoreConfig } from '../components/SmartMediaImage';
 import type { SyncChangeRecord, SyncDashboardSummary } from '../types/models';
 
 interface SsotBackupPayloadShape {
@@ -997,6 +999,7 @@ interface ReShoesContextValue {
 
   claimAssignment: (assignmentId: string, technicianId?: string) => Promise<ActionResult>;
   startAssignment: (assignmentId: string) => Promise<ActionResult>;
+  unclaimAssignment: (assignmentId: string, reason?: string) => Promise<ActionResult>;
   uploadWorkPhoto: (params: {
     assignmentId: string;
     photoType: PhotoType;
@@ -1768,6 +1771,21 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       getAuthToken: () => authTokenRef.current,
       buildApiUrl,
     });
+    setSmartMediaFirestoreConfig({
+      fetchPhotoFromFirestore: (photoId) => fetchPhotoDataUrlFromFirestore(photoId),
+      healServerMedia: async (photoId, dataUrl) => {
+        const token = authTokenRef.current;
+        if (!token || !dataUrl.startsWith('data:image/')) return;
+        await fetch(buildApiUrl(`/api/media/${encodeURIComponent(photoId)}/restore`), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ dataUrl }),
+        });
+      },
+    });
   }, [buildApiUrl, authToken]);
 
   const buildWsUrl = useCallback(() => {
@@ -1870,8 +1888,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       ) {
         lastKnownCloudRevisionRef.current = snapshot.cloudRevision;
       }
+      const hasPhotoPayload = Boolean(
+        snapshot.addedWorkPhoto || (snapshot.addedOrderPhotos && snapshot.addedOrderPhotos.length > 0)
+      );
       if (
         !options?.force &&
+        !hasPhotoPayload &&
         typeof snapshot.stateVersion === 'number' &&
         snapshot.stateVersion > 0 &&
         snapshot.stateVersion <= lastAppliedStateVersionRef.current
@@ -1927,13 +1949,36 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const nextHoldRequests = snapshot.holdRequestsPatch
           ? mergeById(prev.holdRequests, snapshot.holdRequestsPatch, { prepend: true })
           : snapshot.holdRequests ?? prev.holdRequests;
+        const preserveInlineMedia = <T extends { id: string; photoId?: string | null; imageDataUrl: string }>(
+          prevList: T[],
+          incomingList: T[]
+        ): T[] => {
+          const prevInlineByKey = new Map<string, string>();
+          for (const p of prevList) {
+            if (p.imageDataUrl && p.imageDataUrl.startsWith('data:image/')) {
+              prevInlineByKey.set(p.id, p.imageDataUrl);
+              if (p.photoId) prevInlineByKey.set(p.photoId, p.imageDataUrl);
+            }
+          }
+          if (prevInlineByKey.size === 0) return incomingList;
+          return incomingList.map((item) => {
+            if (item.imageDataUrl && item.imageDataUrl.startsWith('data:image/')) return item;
+            const keep =
+              prevInlineByKey.get(item.id) || (item.photoId ? prevInlineByKey.get(item.photoId) : undefined);
+            return keep ? { ...item, imageDataUrl: keep } : item;
+          });
+        };
         const nextWorkPhotos = snapshot.addedWorkPhoto
-          ? mergeById(prev.workPhotos, [snapshot.addedWorkPhoto], { prepend: true })
-          : snapshot.workPhotos ?? prev.workPhotos;
+          ? preserveInlineMedia(prev.workPhotos, mergeById(prev.workPhotos, [snapshot.addedWorkPhoto], { prepend: true }))
+          : snapshot.workPhotos
+            ? preserveInlineMedia(prev.workPhotos, snapshot.workPhotos)
+            : prev.workPhotos;
         const nextOrderPhotos =
           snapshot.addedOrderPhotos && snapshot.addedOrderPhotos.length > 0
-            ? mergeById(prev.orderPhotos, snapshot.addedOrderPhotos, { prepend: true })
-            : snapshot.orderPhotos ?? prev.orderPhotos;
+            ? preserveInlineMedia(prev.orderPhotos, mergeById(prev.orderPhotos, snapshot.addedOrderPhotos, { prepend: true }))
+            : snapshot.orderPhotos
+              ? preserveInlineMedia(prev.orderPhotos, snapshot.orderPhotos)
+              : prev.orderPhotos;
 
         const nextMembers = snapshot.members
           ? hasCustomizedMemberDirectory(snapshot.members) || !hasCustomizedMemberDirectory(prev.members)
@@ -2041,6 +2086,22 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       });
       setLastSyncedAt(snapshot.serverTimestamp ?? Date.now());
+
+      if (hasPhotoPayload && typeof window !== 'undefined') {
+        const photoIds: string[] = [];
+        if (snapshot.addedWorkPhoto?.photoId) photoIds.push(snapshot.addedWorkPhoto.photoId);
+        if (snapshot.addedWorkPhoto?.id) photoIds.push(snapshot.addedWorkPhoto.id);
+        snapshot.addedOrderPhotos?.forEach((p) => {
+          if (p.photoId) photoIds.push(p.photoId);
+          if (p.id) photoIds.push(p.id);
+        });
+        const uniquePhotoIds = Array.from(new Set(photoIds));
+        if (uniquePhotoIds.length === 1) {
+          window.dispatchEvent(new CustomEvent('reshoes:media-synced', { detail: { photoId: uniquePhotoIds[0] } }));
+        } else {
+          window.dispatchEvent(new CustomEvent('reshoes:media-synced', { detail: { photoId: null } }));
+        }
+      }
 
       if (hasVersionGap && !pendingGapResyncRef.current) {
         pendingGapResyncRef.current = true;
@@ -2294,6 +2355,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               },
             })
           );
+          if (Date.now() - lastSnapshotReceivedAtRef.current > 3000) {
+            void refreshFromServerRef.current?.(false);
+          }
         };
         ws.onmessage = (evt) => {
           try {
@@ -2331,11 +2395,22 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 lastAppliedDeltaCursorRef.current = msg.latestCursor;
                 void updateSyncCursorMeta({ lastAppliedCursor: msg.latestCursor, lastSyncAt: Date.now() });
               }
+              const mediaEvents = new Set([
+                'media:uploaded',
+                'queue:photo',
+                'order:photos',
+                'media:drive_linked',
+                'database:restored',
+              ]);
+              if (msg.event && mediaEvents.has(msg.event) && typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('reshoes:media-synced', { detail: { event: msg.event } }));
+              }
               const isRecentLocal = Date.now() - lastLocalMutationAtRef.current < 800;
               if (!isRecentLocal && msg.event && msg.event !== 'ws:connected') {
                 const remoteLabels: Record<string, string> = {
                   'order:updated': 'Perubahan data order disinkronkan real-time.',
                   'shoe:stages_updated': 'Pembaruan tahapan sepatu disinkronkan real-time.',
+                  'queue:unclaimed': 'Klaim antrean dibatalkan & dikembalikan ke daftar siap ambil.',
                   'template:saved': 'Pembaruan template & tarif tahapan disinkronkan.',
                   'rates:synced': 'Tarif upah teknisi pada antrean aktif disinkronkan.',
                   'member:pin_updated': 'Pembaruan PIN akun disinkronkan.',
@@ -2448,7 +2523,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
         },
       });
-    }, 60_000);
+    }, 15_000);
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
@@ -3846,14 +3921,24 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const addPhotosToOrder = useCallback<ReShoesContextValue['addPhotosToOrder']>(
     async (orderId, photos) => {
-      const res = await apiRequest('/api/orders/' + encodeURIComponent(orderId) + '/photos', {
-        method: 'POST',
-        body: { photos },
-      });
+      const res = await apiRequest<{ snapshot?: DeltaSnapshotPayload }>(
+        '/api/orders/' + encodeURIComponent(orderId) + '/photos',
+        {
+          method: 'POST',
+          body: { photos },
+        }
+      );
       if (!res.ok) {
         showToast(res.error || 'Gagal menyimpan foto dokumentasi order.', 'error');
         return;
       }
+      const createdList = res.data?.snapshot?.addedOrderPhotos ?? [];
+      createdList.forEach((op, idx) => {
+        const srcDataUrl = photos[idx]?.dataUrl;
+        if (srcDataUrl && srcDataUrl.startsWith('data:image/')) {
+          void pushPhotoToFirestoreImmediately({ kind: 'ORDER', item: { ...op, imageDataUrl: srcDataUrl } });
+        }
+      });
       firestoreDirtyRef.current = true;
       showToast(`${photos.length} foto dokumentasi order ditambahkan.`, 'success');
     },
@@ -3984,6 +4069,34 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [apiRequest, connectionStatus, showToast]
   );
 
+  const unclaimAssignment = useCallback(
+    async (assignmentId: string, reason?: string): Promise<ActionResult> => {
+      if (connectionStatus === 'offline') {
+        const msg = 'Mode Offline: Pembatalan klaim harus dikonfirmasi oleh server.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      const idempotencyKey = generateId(`unclaim_${assignmentId}`);
+      const res = await apiRequest<{ assignment: WorkAssignment }>('/api/queue/unclaim', {
+        method: 'POST',
+        body: { assignmentId, reason, idempotencyKey },
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal membatalkan klaim antrean.', 'error');
+        return { ok: false, error: res.error };
+      }
+      const asg = res.data?.assignment;
+      showToast(
+        asg
+          ? `Klaim ${asg.shoeCode} (${asg.stageName}) dibatalkan & kembali ke antrean siap ambil.`
+          : 'Klaim antrean berhasil dibatalkan.',
+        'success'
+      );
+      return { ok: true };
+    },
+    [apiRequest, connectionStatus, showToast]
+  );
+
   const uploadWorkPhoto = useCallback<ReShoesContextValue['uploadWorkPhoto']>(
     async (params): Promise<ActionResult> => {
       if (connectionStatus === 'offline') {
@@ -3991,13 +4104,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(msg, 'error');
         return { ok: false, error: msg };
       }
-      const res = await apiRequest('/api/queue/photo', {
+      const res = await apiRequest<{ snapshot?: DeltaSnapshotPayload }>('/api/queue/photo', {
         method: 'POST',
         body: params,
       });
       if (!res.ok) {
         showToast(res.error || 'Gagal mengunggah foto bukti kerja.', 'error');
         return { ok: false, error: res.error };
+      }
+      const created = res.data?.snapshot?.addedWorkPhoto;
+      if (created && params.imageDataUrl.startsWith('data:image/')) {
+        void pushPhotoToFirestoreImmediately({
+          kind: 'WORK',
+          item: { ...created, imageDataUrl: params.imageDataUrl },
+        });
       }
       firestoreDirtyRef.current = true;
       showToast('Foto bukti kerja berhasil diunggah.', 'success');
@@ -7950,10 +8070,36 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           workPhotos: mergeById(prev.workPhotos, [optimisticPhoto], { prepend: true }),
         }));
 
+        // Immediately back up real compressed bytes to Firestore so every role sees it across restarts/devices
+        void pushPhotoToFirestoreImmediately({ kind: 'WORK', item: optimisticPhoto });
+
         // Background non-blocking upload
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
+          onPhotoReadyForCloud: ({ item, mediumDataUrl, thumbnailDataUrl }) => {
+            const bestDataUrl =
+              mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
+                ? mediumDataUrl
+                : thumbnailDataUrl.startsWith('data:image/')
+                  ? thumbnailDataUrl
+                  : mediumDataUrl;
+            if (!bestDataUrl.startsWith('data:image/')) return;
+            if (item.entityKind === 'WORK_PHOTO') {
+              void pushPhotoToFirestoreImmediately({
+                kind: 'WORK',
+                item: {
+                  ...optimisticPhoto,
+                  id: item.photoId,
+                  photoId: item.photoId,
+                  assignmentId: item.assignmentId || optimisticPhoto.assignmentId,
+                  shoeId: item.shoeId ?? optimisticPhoto.shoeId,
+                  photoType: (item.stageType as PhotoType) || optimisticPhoto.photoType,
+                  imageDataUrl: bestDataUrl,
+                },
+              });
+            }
+          },
           onAssetCompleted: ({ snapshot }) => {
             firestoreDirtyRef.current = true;
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
@@ -8023,9 +8169,44 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           orderPhotos: mergeById(prev.orderPhotos, optimisticList, { prepend: true }),
         }));
 
+        // Immediately back up every compressed order photo to Firestore for all workshop roles
+        for (const opItem of optimisticList) {
+          void pushPhotoToFirestoreImmediately({ kind: 'ORDER', item: opItem });
+        }
+
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
+          onPhotoReadyForCloud: ({ item, mediumDataUrl, thumbnailDataUrl }) => {
+            const bestDataUrl =
+              mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
+                ? mediumDataUrl
+                : thumbnailDataUrl.startsWith('data:image/')
+                  ? thumbnailDataUrl
+                  : mediumDataUrl;
+            if (!bestDataUrl.startsWith('data:image/')) return;
+            if (item.entityKind === 'ORDER_PHOTO') {
+              void pushPhotoToFirestoreImmediately({
+                kind: 'ORDER',
+                item: {
+                  id: item.photoId,
+                  photoId: item.photoId,
+                  orderId: item.orderId,
+                  shoeId: item.shoeId ?? null,
+                  docType: (item.stageType as OrderPhotoDocType) || 'INITIAL_CONDITION',
+                  imageDataUrl: bestDataUrl,
+                  isPrimary: optimisticList.find((x) => x.id === item.photoId)?.isPrimary ?? false,
+                  caption: item.caption ?? 'Dokumentasi Order',
+                  uploadedById: activeMember?.id ?? 'system',
+                  uploadedByName: activeMember?.displayName ?? 'Admin',
+                  fileSizeBytes: item.fileSize,
+                  version: 1,
+                  updatedAt: Date.now(),
+                  createdAt: item.createdAt,
+                },
+              });
+            }
+          },
           onAssetCompleted: ({ snapshot }) => {
             firestoreDirtyRef.current = true;
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
@@ -8578,6 +8759,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updateShoeStages,
       claimAssignment,
       startAssignment,
+      unclaimAssignment,
       uploadWorkPhoto,
       submitToQc,
       reassignAssignment,
@@ -8798,6 +8980,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updateShoeStages,
       claimAssignment,
       startAssignment,
+      unclaimAssignment,
       uploadWorkPhoto,
       submitToQc,
       reassignAssignment,

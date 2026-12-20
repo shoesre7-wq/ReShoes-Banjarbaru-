@@ -104,6 +104,7 @@ function getOrCreateDeviceId(): string {
 const listeners = new Set<(status: OfflineSyncEngineStatus) => void>();
 const memoryObjectUrls = new Map<string, string>();
 let uploadWorkerInFlight: Promise<void> | null = null;
+let uploadWorkerRerunRequested = false;
 let outboxWorkerInFlight: Promise<void> | null = null;
 
 async function idbGetAll<T>(storeName: string): Promise<T[]> {
@@ -395,31 +396,41 @@ export async function processAsyncMediaUploadQueue(params: {
   getAuthToken: () => string | null;
   buildApiUrl: (path: string) => string;
   onAssetCompleted?: (payload: { photoId: string; snapshot?: unknown }) => void;
+  onPhotoReadyForCloud?: (payload: {
+    item: MediaUploadQueueItem;
+    mediumDataUrl: string;
+    thumbnailDataUrl: string;
+  }) => void;
 }): Promise<void> {
-  if (uploadWorkerInFlight) return uploadWorkerInFlight;
+  if (uploadWorkerInFlight) {
+    uploadWorkerRerunRequested = true;
+    return uploadWorkerInFlight;
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   const authToken = params.getAuthToken();
   if (!authToken) return;
 
   uploadWorkerInFlight = (async () => {
     try {
-      const now = Date.now();
-      const allItems = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
-      const candidates = allItems
-        .filter(
-          (i) =>
-            (i.status === 'LOCAL_PENDING' ||
-              i.status === 'WAITING_UPLOAD' ||
-              i.status === 'RETRYING' ||
-              (i.status === 'FAILED' && i.retryCount < 6)) &&
-            (i.nextRetryAt || 0) <= now
-        )
-        .sort((a, b) => a.createdAt - b.createdAt);
+      do {
+        uploadWorkerRerunRequested = false;
+        const now = Date.now();
+        const allItems = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
+        const candidates = allItems
+          .filter(
+            (i) =>
+              (i.status === 'LOCAL_PENDING' ||
+                i.status === 'WAITING_UPLOAD' ||
+                i.status === 'RETRYING' ||
+                (i.status === 'FAILED' && i.retryCount < 6)) &&
+              (i.nextRetryAt || 0) <= now
+          )
+          .sort((a, b) => a.createdAt - b.createdAt);
 
-      for (const item of candidates) {
-        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
-        const freshToken = params.getAuthToken();
-        if (!freshToken) break;
+        for (const item of candidates) {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+          const freshToken = params.getAuthToken();
+          if (!freshToken) break;
 
         try {
           const uploadingState: MediaUploadQueueItem = {
@@ -436,6 +447,13 @@ export async function processAsyncMediaUploadQueue(params: {
             item.thumbnailBlob ? blobToDataUrl(item.thumbnailBlob) : Promise.resolve(item.localPreviewUrl || ''),
             item.mediumBlob ? blobToDataUrl(item.mediumBlob) : Promise.resolve(item.localPreviewUrl || ''),
           ]);
+
+          // 0. Fire immediate cloud backup with real compressed bytes so every role can recover photos even after server restarts
+          try {
+            params.onPhotoReadyForCloud?.({ item, mediumDataUrl, thumbnailDataUrl });
+          } catch {
+            // Non-fatal
+          }
 
           // 1. Always upload to shared workshop server FIRST so Owner, Admin, QC, and Technician can view immediately
           const res = await fetch(params.buildApiUrl('/api/media/upload'), {
@@ -568,7 +586,9 @@ export async function processAsyncMediaUploadQueue(params: {
           void notifyEngineSubscribers();
         }
       }
+      } while (uploadWorkerRerunRequested);
     } finally {
+      uploadWorkerRerunRequested = false;
       uploadWorkerInFlight = null;
     }
   })();

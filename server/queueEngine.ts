@@ -1398,6 +1398,22 @@ export class ProductionQueueEngine {
         this.setKv('migrated_deadline_3days_v1', true, now);
       }
 
+      if (!this.getKv<boolean>('migrated_deadline_5_3_1_days_v1', false)) {
+        const currentSettings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+        this.setKv(
+          'settings',
+          {
+            ...currentSettings,
+            deadlineWarningHours: 120,
+            deadlineNearHours: 72,
+            deadlineCriticalHours: 24,
+            updatedAt: now,
+          },
+          now
+        );
+        this.setKv('migrated_deadline_5_3_1_days_v1', true, now);
+      }
+
       this.hrisKas.seedDefaultsIfEmpty(now);
     });
   }
@@ -3905,6 +3921,18 @@ export class ProductionQueueEngine {
       this.setKv('pairInventoryUsage', [...newPairUsages, ...pairUsages], now);
       this.setKv('paymentTransactions', nextPaymentTxs, now);
       this.setKv('orderPhotos', [...createdOrderPhotos, ...orderPhotos], now);
+      createdOrderPhotos.forEach((op) => {
+        this.syncMedia.recordSyncChange({
+          entityType: 'ORDER_PHOTO',
+          recordId: op.id,
+          operation: 'INSERT',
+          version: op.version ?? 1,
+          updatedBy: actor.id,
+          actorName: actor.displayName,
+          payload: op as unknown as Record<string, unknown>,
+          createdAt: now,
+        });
+      });
 
       stageQueueKeysToRecompute.forEach((k) => this.recomputeAllStageQueues(k));
       this.insertAuditLog(
@@ -4237,6 +4265,168 @@ export class ProductionQueueEngine {
     });
   }
 
+  unclaimStageTask(params: {
+    actorId: string;
+    assignmentId: string;
+    reason?: string;
+    idempotencyKey?: string;
+    snapshotMode?: SnapshotResponseMode;
+  }): { assignment: WorkAssignment; snapshot: ServerStateSnapshot } {
+    const actor = this.requireActor(params.actorId);
+    return this.runTx(() => {
+      if (params.idempotencyKey) {
+        const dup = this.db
+          .prepare('SELECT response_json FROM idempotency_keys WHERE key = ?')
+          .get(params.idempotencyKey) as { response_json: string } | undefined;
+        if (dup) {
+          const parsed = JSON.parse(dup.response_json) as WorkAssignment;
+          return { assignment: parsed, snapshot: this.resolveSnapshotForMode(params.snapshotMode) };
+        }
+      }
+
+      const row = this.db.prepare('SELECT data_json FROM work_assignments WHERE id = ?').get(params.assignmentId) as
+        | { data_json: string }
+        | undefined;
+      if (!row) throw new QueueEngineError(404, 'TASK_NOT_FOUND', 'Tahapan tidak ditemukan.');
+      const task = JSON.parse(row.data_json) as WorkAssignment;
+
+      if (task.archived) {
+        throw new QueueEngineError(409, 'TASK_ARCHIVED', 'Tahapan sudah diarsipkan dan tidak dapat dibatalkan.');
+      }
+      if (task.status !== 'CLAIMED' && task.status !== 'IN_PROGRESS') {
+        throw new QueueEngineError(
+          409,
+          'INVALID_TRANSITION',
+          `Tahap berstatus ${task.status} tidak dapat dibatalkan klaimnya. Hanya tahap yang baru diklaim atau sedang dikerjakan (belum kirim QC) yang bisa dilepas.`
+        );
+      }
+
+      const isManager = MANAGER_ROLES.has(actor.role);
+      const isAssignedTech =
+        (actor.linkedTechnicianId && task.technicianId === actor.linkedTechnicianId) ||
+        (task.assignedToAccountId && task.assignedToAccountId === actor.id);
+      if (!isManager && !isAssignedTech) {
+        throw new QueueEngineError(
+          403,
+          'NOT_ASSIGNED_TECH',
+          'Hanya teknisi yang mengklaim tahap ini atau supervisor/owner yang dapat membatalkan klaim.'
+        );
+      }
+
+      const now = Date.now();
+      const prevStatus = task.status;
+      const prevTechName = task.technicianName || actor.displayName;
+      const reasonText = params.reason?.trim() || 'Dibatalkan oleh teknisi (salah klaim)';
+      const stageQueueKey = task.stageQueueKey ?? `${task.serviceCode}:${task.stageCode}`;
+
+      const released: WorkAssignment = {
+        ...task,
+        status: 'READY',
+        technicianId: null,
+        technicianName: null,
+        assignedToAccountId: null,
+        claimedAtMillis: null,
+        startedAtMillis: null,
+        updatedAt: now,
+      };
+      this.saveAssignment(released);
+
+      // Return shoe to WAITING only if no other stage on the same shoe is actively worked or waiting QC
+      const siblingRows = this.db
+        .prepare('SELECT data_json FROM work_assignments WHERE shoe_id = ? AND id != ? AND archived = 0')
+        .all(task.shoeId, task.id) as Array<{ data_json: string }>;
+      const hasOtherActiveStage = siblingRows.some((r) => {
+        const sib = JSON.parse(r.data_json) as WorkAssignment;
+        return (
+          sib.status === 'CLAIMED' ||
+          sib.status === 'IN_PROGRESS' ||
+          sib.status === 'PENDING_QC' ||
+          sib.status === 'REWORK'
+        );
+      });
+
+      const shoeRow = this.db.prepare('SELECT data_json FROM shoes WHERE id = ?').get(task.shoeId) as
+        | { data_json: string }
+        | undefined;
+      if (shoeRow && !hasOtherActiveStage) {
+        const shoe = JSON.parse(shoeRow.data_json) as Shoe;
+        if (shoe.status === 'IN_PROGRESS') {
+          this.saveShoe({
+            ...shoe,
+            status: 'WAITING',
+            updatedAt: now,
+          });
+        }
+      }
+
+      const orderShoeRows = this.db
+        .prepare('SELECT data_json FROM shoes WHERE order_id = ? AND archived = 0')
+        .all(task.orderId) as Array<{ data_json: string }>;
+      const orderHasActiveShoe = orderShoeRows.some((r) => {
+        const sh = JSON.parse(r.data_json) as Shoe;
+        return sh.status !== 'WAITING';
+      });
+      if (!orderHasActiveShoe) {
+        const orderRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(task.orderId) as
+          | { data_json: string }
+          | undefined;
+        if (orderRow) {
+          const order = JSON.parse(orderRow.data_json) as Order;
+          if (order.status === 'IN_PROGRESS') {
+            this.saveOrder({ ...order, status: 'OPEN', updatedAt: now });
+          }
+        }
+      }
+
+      this.insertStageHistory({
+        id: generateId('hist'),
+        orderId: released.orderId,
+        orderNumber: released.orderNumber,
+        shoeId: released.shoeId,
+        shoeCode: released.shoeCode,
+        assignmentId: released.id,
+        stageCode: released.stageCode,
+        stageName: released.stageName,
+        previousStatus: prevStatus,
+        newStatus: 'READY',
+        actorId: actor.id,
+        actorName: actor.displayName,
+        notes: `Klaim dilepas (${prevTechName}): ${reasonText}`,
+        createdAt: now,
+      });
+
+      this.insertAuditLog(
+        actor,
+        'UNCLAIM_STAGE',
+        'WorkAssignment',
+        released.id,
+        `${actor.displayName} membatalkan klaim ${released.shoeCode} - ${released.stageName} (${reasonText})`,
+        {
+          workOrderCode: released.shoeCode,
+          stageName: released.stageName,
+          oldValue: prevStatus,
+          newValue: 'READY',
+          reason: reasonText,
+        }
+      );
+
+      this.recomputeAllStageQueues(stageQueueKey);
+
+      const finalRow = this.db
+        .prepare('SELECT data_json FROM work_assignments WHERE id = ?')
+        .get(released.id) as { data_json: string } | undefined;
+      const finalTask = finalRow ? (JSON.parse(finalRow.data_json) as WorkAssignment) : released;
+
+      if (params.idempotencyKey) {
+        this.db
+          .prepare('INSERT OR IGNORE INTO idempotency_keys (key, action, actor_id, response_json, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run(params.idempotencyKey, 'UNCLAIM', actor.id, JSON.stringify(finalTask), now);
+      }
+
+      return { assignment: finalTask, snapshot: this.resolveSnapshotForMode(params.snapshotMode) };
+    });
+  }
+
   uploadWorkPhoto(params: {
     actorId: string;
     assignmentId: string;
@@ -4479,6 +4669,10 @@ export class ProductionQueueEngine {
     const levelRates = settings.levelRatesRp ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP;
     const techRate = technician?.baseWageRateRp ?? levelRates[level] ?? DEFAULT_TECHNICIAN_LEVEL_RATES_RP[level];
     const stageRate = Math.max(0, asg.wageSnapshotRp);
+
+    if (asg.wageSourceMode === 'FIXED_AMOUNT') {
+      return { amountRp: stageRate, level, method: 'STAGE_BASED', rateSnapshotRp: stageRate };
+    }
 
     if (asg.wageSourceMode === 'PERCENT_OF_PRICE' || method === 'PERCENTAGE_OF_PRICE') {
       if (asg.wageSourceMode === 'PERCENT_OF_PRICE') {
@@ -6629,16 +6823,147 @@ export class ProductionQueueEngine {
 
       const shoeSummary = `${shoe.brand}${shoe.model ? ` ${shoe.model}` : ''} (${shoe.color || '-'})`;
       const finalAssignments: WorkAssignment[] = [];
+      const approvedInputMap = new Map<string, ShoeStageEditItem>();
+      stages.forEach((st) => {
+        if (st.id && approvedIds.has(st.id)) {
+          approvedInputMap.set(st.id, st);
+        }
+      });
 
-      // Keep approved stages in front with clean stageOrder
+      const resolveStageWageConfig = (
+        item: ShoeStageEditItem,
+        prev?: WorkAssignment
+      ): {
+        wageSnapshotRp: number;
+        wageSourceMode: WorkAssignment['wageSourceMode'];
+        wagePercentSnapshot: number | null;
+        serviceLinePriceRp: number | null;
+      } => {
+        const lineMatch = shoe.serviceLines?.find(
+          (l) =>
+            l.serviceCode === (item.serviceCode || prev?.serviceCode || shoe.serviceCode) &&
+            (!prev?.templateId || !l.templateId || l.templateId === prev.templateId)
+        );
+        const rawLinePrice =
+          item.serviceLinePriceRp !== undefined && item.serviceLinePriceRp !== null
+            ? Number(item.serviceLinePriceRp)
+            : (prev?.serviceLinePriceRp ?? lineMatch?.posPriceRp ?? shoe.posPriceRp ?? 0);
+        const basePriceRp = Math.max(0, Math.round(Number.isFinite(rawLinePrice) ? rawLinePrice : 0));
+
+        const mode = item.wageSourceMode ?? prev?.wageSourceMode ?? 'POLICY';
+        if (mode === 'PERCENT_OF_PRICE') {
+          const rawPct =
+            item.wagePercentSnapshot !== undefined && item.wagePercentSnapshot !== null
+              ? Number(item.wagePercentSnapshot)
+              : Number(prev?.wagePercentSnapshot ?? 0);
+          const clampedPct = Math.max(0, Math.min(100, Number.isFinite(rawPct) ? Math.round(rawPct * 100) / 100 : 0));
+          const computedRp = Math.max(0, Math.round((basePriceRp * clampedPct) / 100));
+          return {
+            wageSnapshotRp: computedRp,
+            wageSourceMode: 'PERCENT_OF_PRICE',
+            wagePercentSnapshot: clampedPct,
+            serviceLinePriceRp: basePriceRp,
+          };
+        }
+
+        if (mode === 'FIXED_AMOUNT') {
+          return {
+            wageSnapshotRp: Math.max(0, Math.round(Number(item.wageSnapshotRp) || 0)),
+            wageSourceMode: 'FIXED_AMOUNT',
+            wagePercentSnapshot: null,
+            serviceLinePriceRp: basePriceRp > 0 ? basePriceRp : (prev?.serviceLinePriceRp ?? null),
+          };
+        }
+
+        return {
+          wageSnapshotRp: Math.max(0, Math.round(Number(item.wageSnapshotRp) || 0)),
+          wageSourceMode: 'POLICY',
+          wagePercentSnapshot: null,
+          serviceLinePriceRp: basePriceRp > 0 ? basePriceRp : (prev?.serviceLinePriceRp ?? null),
+        };
+      };
+
+      const payrollRecalcTargets = new Map<string, { technicianId: string; periodMonth: string; payrollId?: string | null }>();
+      const approvedWageAuditNotes: string[] = [];
+
+      // Keep approved stages in front with clean stageOrder; allow reconfiguring wage (nominal / % of price) & estimate
       approvedStages.forEach((asg, idx) => {
-        const updatedApproved: WorkAssignment = {
+        const edited = approvedInputMap.get(asg.id);
+        let updatedApproved: WorkAssignment = {
           ...asg,
           stageOrder: idx,
           updatedAt: now,
         };
+
+        if (edited) {
+          const nextMinutes = Math.max(5, Math.round(Number(edited.estimatedMinutes) || asg.estimatedMinutes || 15));
+          const wageEdited = edited.wageSourceMode !== undefined;
+          if (wageEdited) {
+            const nextWage = resolveStageWageConfig(edited, asg);
+            const wageChanged =
+              nextWage.wageSnapshotRp !== asg.wageSnapshotRp ||
+              (nextWage.wageSourceMode ?? 'POLICY') !== (asg.wageSourceMode ?? 'POLICY') ||
+              (nextWage.wagePercentSnapshot ?? null) !== (asg.wagePercentSnapshot ?? null) ||
+              (nextWage.serviceLinePriceRp ?? null) !== (asg.serviceLinePriceRp ?? null);
+
+            updatedApproved = {
+              ...updatedApproved,
+              estimatedMinutes: nextMinutes,
+              wageSnapshotRp: nextWage.wageSnapshotRp,
+              wageSourceMode: nextWage.wageSourceMode,
+              wagePercentSnapshot: nextWage.wagePercentSnapshot,
+              serviceLinePriceRp: nextWage.serviceLinePriceRp,
+            };
+
+            if (wageChanged) {
+              const earningRow = this.db
+                .prepare('SELECT id, data_json FROM technician_earnings WHERE assignment_id = ?')
+                .get(asg.id) as { id: string; data_json: string } | undefined;
+              if (earningRow) {
+                const earning = JSON.parse(earningRow.data_json) as TechnicianEarning;
+                const oldAmount = earning.amountRp;
+                const nextMethod: WagePolicyMethod =
+                  nextWage.wageSourceMode === 'PERCENT_OF_PRICE'
+                    ? 'PERCENTAGE_OF_PRICE'
+                    : nextWage.wageSourceMode === 'FIXED_AMOUNT'
+                      ? 'STAGE_BASED'
+                      : (earning.wageMethod ?? 'STAGE_BASED');
+                const updatedEarning: TechnicianEarning = {
+                  ...earning,
+                  amountRp: nextWage.wageSnapshotRp,
+                  wageRateSnapshotRp: nextWage.wageSnapshotRp,
+                  wageMethod: nextMethod,
+                  wagePercentSnapshot: nextWage.wagePercentSnapshot,
+                  serviceLinePriceRp: nextWage.serviceLinePriceRp,
+                };
+                this.db
+                  .prepare('UPDATE technician_earnings SET data_json = ? WHERE id = ?')
+                  .run(JSON.stringify(updatedEarning), earningRow.id);
+                payrollRecalcTargets.set(`${earning.technicianId}:${earning.periodMonth}`, {
+                  technicianId: earning.technicianId,
+                  periodMonth: earning.periodMonth,
+                  payrollId: earning.payrollId,
+                });
+                const modeDesc =
+                  nextWage.wageSourceMode === 'PERCENT_OF_PRICE'
+                    ? `${nextWage.wagePercentSnapshot ?? 0}% dari Rp${(nextWage.serviceLinePriceRp ?? 0).toLocaleString('id-ID')}`
+                    : 'Nominal';
+                approvedWageAuditNotes.push(
+                  `${asg.stageName}: Rp${oldAmount.toLocaleString('id-ID')} -> Rp${nextWage.wageSnapshotRp.toLocaleString('id-ID')} (${modeDesc})`
+                );
+              }
+            }
+          } else if (nextMinutes !== asg.estimatedMinutes) {
+            updatedApproved = { ...updatedApproved, estimatedMinutes: nextMinutes };
+          }
+        }
+
         this.saveAssignment(updatedApproved);
         finalAssignments.push(updatedApproved);
+      });
+
+      payrollRecalcTargets.forEach((target) => {
+        this.recalculatePayrollForPeriod(target.technicianId, target.periodMonth, target.payrollId, now);
       });
 
       editableInputs.forEach((item, idx) => {
@@ -6656,6 +6981,7 @@ export class ProductionQueueEngine {
         affectedQueueKeys.add(stageQueueKey);
 
         const prev = item.id ? existingMap.get(item.id) : undefined;
+        const nextWage = resolveStageWageConfig(item, prev);
         if (prev && prev.status !== 'APPROVED') {
           if (prev.stageQueueKey) affectedQueueKeys.add(prev.stageQueueKey);
           const isFirstPending = idx === 0;
@@ -6675,7 +7001,10 @@ export class ProductionQueueEngine {
             stageOrder,
             requiredSkill: item.requiredSkill || serviceCode,
             estimatedMinutes: Math.max(5, Number(item.estimatedMinutes) || 15),
-            wageSnapshotRp: Math.max(0, Number(item.wageSnapshotRp) || 0),
+            wageSnapshotRp: nextWage.wageSnapshotRp,
+            wageSourceMode: nextWage.wageSourceMode,
+            wagePercentSnapshot: nextWage.wagePercentSnapshot,
+            serviceLinePriceRp: nextWage.serviceLinePriceRp,
             requireQc: Boolean(item.requireQc),
             requirePhotoBefore: Boolean(item.requirePhotoBefore),
             requirePhotoProcess: Boolean(item.requirePhotoProcess),
@@ -6708,7 +7037,10 @@ export class ProductionQueueEngine {
             stageOrder,
             requiredSkill: item.requiredSkill || serviceCode,
             estimatedMinutes: Math.max(5, Number(item.estimatedMinutes) || 15),
-            wageSnapshotRp: Math.max(0, Number(item.wageSnapshotRp) || 0),
+            wageSnapshotRp: nextWage.wageSnapshotRp,
+            wageSourceMode: nextWage.wageSourceMode,
+            wagePercentSnapshot: nextWage.wagePercentSnapshot,
+            serviceLinePriceRp: nextWage.serviceLinePriceRp,
             requireQc: Boolean(item.requireQc),
             requirePhotoBefore: Boolean(item.requirePhotoBefore),
             requirePhotoProcess: Boolean(item.requirePhotoProcess),
@@ -6782,7 +7114,9 @@ export class ProductionQueueEngine {
         'UPDATE_SHOE_STAGES',
         'Shoe',
         shoe.id,
-        `Tahapan ${shoe.queueCode || shoe.shoeCode} diperbarui (${finalAssignments.length} tahap)`,
+        `Tahapan ${shoe.queueCode || shoe.shoeCode} diperbarui (${finalAssignments.length} tahap)${
+          approvedWageAuditNotes.length > 0 ? ` • Update upah payroll: ${approvedWageAuditNotes.join('; ')}` : ''
+        }`,
         { workOrderCode: shoe.shoeCode }
       );
       return this.getFullSnapshot();
@@ -7624,6 +7958,49 @@ export class ProductionQueueEngine {
     });
   }
 
+  private recalculatePayrollForPeriod(
+    technicianId: string,
+    periodMonth: string,
+    payrollId: string | null | undefined,
+    now: number
+  ): void {
+    const payrolls = this.getKv<Payroll[]>('payrolls', []);
+    const matchingPayroll = payrolls.find(
+      (p) => (payrollId && p.id === payrollId) || (p.technicianId === technicianId && p.periodMonth === periodMonth)
+    );
+    if (!matchingPayroll) return;
+
+    const periodRows = this.db
+      .prepare('SELECT data_json FROM technician_earnings WHERE technician_id = ? AND period_month = ?')
+      .all(technicianId, periodMonth) as Array<{ data_json: string }>;
+    const periodList = periodRows.map((r) => JSON.parse(r.data_json) as TechnicianEarning);
+    const nextGross = periodList.reduce((sum, item) => sum + item.amountRp, 0);
+    const net = Math.max(0, nextGross + matchingPayroll.adjustmentTotalRp);
+    const nextOutstanding = Math.max(0, net - matchingPayroll.totalPaidRp);
+    const nextStatus: PayrollStatus =
+      nextOutstanding <= 0 && net > 0
+        ? 'PAID'
+        : matchingPayroll.totalPaidRp > 0
+          ? 'PARTIALLY_PAID'
+          : matchingPayroll.status === 'PAID' || matchingPayroll.status === 'PARTIALLY_PAID'
+            ? 'DRAFT'
+            : matchingPayroll.status;
+
+    const nextPayrolls = payrolls.map((p) =>
+      p.id === matchingPayroll.id
+        ? {
+            ...p,
+            stageCount: periodList.length,
+            grossEarningsRp: nextGross,
+            outstandingRp: nextOutstanding,
+            status: nextStatus,
+            updatedAt: now,
+          }
+        : p
+    );
+    this.setKv('payrolls', nextPayrolls, now);
+  }
+
   updateTechnicianEarning(
     actorId: string | undefined,
     earningId: string,
@@ -7652,41 +8029,7 @@ export class ProductionQueueEngine {
         .run(JSON.stringify(updatedEarning), earningId);
 
       // Recalculate matching payroll summary if it exists
-      const payrolls = this.getKv<Payroll[]>('payrolls', []);
-      const matchingPayroll = payrolls.find(
-        (p) => p.id === earning.payrollId || (p.technicianId === earning.technicianId && p.periodMonth === earning.periodMonth)
-      );
-      if (matchingPayroll) {
-        const periodRows = this.db
-          .prepare('SELECT data_json FROM technician_earnings WHERE technician_id = ? AND period_month = ?')
-          .all(earning.technicianId, earning.periodMonth) as Array<{ data_json: string }>;
-        const periodList = periodRows.map((r) => JSON.parse(r.data_json) as TechnicianEarning);
-        const nextGross = periodList.reduce((sum, item) => sum + item.amountRp, 0);
-        const net = Math.max(0, nextGross + matchingPayroll.adjustmentTotalRp);
-        const nextOutstanding = Math.max(0, net - matchingPayroll.totalPaidRp);
-        const nextStatus: PayrollStatus =
-          nextOutstanding <= 0 && net > 0
-            ? 'PAID'
-            : matchingPayroll.totalPaidRp > 0
-              ? 'PARTIALLY_PAID'
-              : matchingPayroll.status === 'PAID' || matchingPayroll.status === 'PARTIALLY_PAID'
-                ? 'DRAFT'
-                : matchingPayroll.status;
-
-        const nextPayrolls = payrolls.map((p) =>
-          p.id === matchingPayroll.id
-            ? {
-                ...p,
-                stageCount: periodList.length,
-                grossEarningsRp: nextGross,
-                outstandingRp: nextOutstanding,
-                status: nextStatus,
-                updatedAt: now,
-              }
-            : p
-        );
-        this.setKv('payrolls', nextPayrolls, now);
-      }
+      this.recalculatePayrollForPeriod(earning.technicianId, earning.periodMonth, earning.payrollId, now);
 
       this.insertAuditLog(
         actor,
@@ -12034,11 +12377,11 @@ export class ProductionQueueEngine {
       const asset = mediaResult.asset;
       if (params.entityKind === 'WORK_PHOTO' && params.assignmentId) {
         const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
-        const alreadyLinked = workPhotos.some(
+        const existingIdx = workPhotos.findIndex(
           (w) => (w.photoId && w.photoId === asset.photoId) || w.id === asset.photoId
         );
         let addedWorkPhoto: WorkPhoto | undefined;
-        if (!alreadyLinked) {
+        if (existingIdx < 0) {
           addedWorkPhoto = {
             id: asset.photoId,
             photoId: asset.photoId,
@@ -12079,6 +12422,32 @@ export class ProductionQueueEngine {
             const task = JSON.parse(asgRow.data_json) as WorkAssignment;
             this.saveAssignment({ ...task, photoCount: task.photoCount + 1, updatedAt: now });
           }
+        } else {
+          const prev = workPhotos[existingIdx];
+          addedWorkPhoto = {
+            ...prev,
+            photoId: asset.photoId,
+            imageDataUrl: asset.mediumUrl,
+            thumbnailUrl: asset.thumbnailUrl,
+            mediumUrl: asset.mediumUrl,
+            originalUrl: asset.originalUrl,
+            uploadStatus: asset.uploadStatus,
+            driveFileId: asset.originalFileId ?? prev.driveFileId,
+            updatedAt: now,
+          };
+          const updatedList = [...workPhotos];
+          updatedList[existingIdx] = addedWorkPhoto;
+          this.setKv('workPhotos', updatedList, now);
+          this.syncMedia.recordSyncChange({
+            entityType: 'WORK_PHOTO',
+            recordId: addedWorkPhoto.id,
+            operation: 'UPDATE',
+            version: (prev.version ?? 1) + 1,
+            updatedBy: actor.id,
+            actorName: actor.displayName,
+            payload: addedWorkPhoto as unknown as Record<string, unknown>,
+            createdAt: now,
+          });
         }
         return {
           media: mediaResult,
@@ -12087,11 +12456,11 @@ export class ProductionQueueEngine {
       }
 
       const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
-      const alreadyOrderLinked = orderPhotos.some(
+      const existingOrderIdx = orderPhotos.findIndex(
         (o) => (o.photoId && o.photoId === asset.photoId) || o.id === asset.photoId
       );
       let addedOrderPhotos: OrderPhoto[] | undefined;
-      if (!alreadyOrderLinked) {
+      if (existingOrderIdx < 0) {
         const orderPhoto: OrderPhoto = {
           id: asset.photoId,
           photoId: asset.photoId,
@@ -12126,6 +12495,33 @@ export class ProductionQueueEngine {
           createdAt: now,
         });
         addedOrderPhotos = [orderPhoto];
+      } else {
+        const prev = orderPhotos[existingOrderIdx];
+        const healed: OrderPhoto = {
+          ...prev,
+          photoId: asset.photoId,
+          imageDataUrl: asset.mediumUrl,
+          thumbnailUrl: asset.thumbnailUrl,
+          mediumUrl: asset.mediumUrl,
+          originalUrl: asset.originalUrl,
+          uploadStatus: asset.uploadStatus,
+          driveFileId: asset.originalFileId ?? prev.driveFileId,
+          updatedAt: now,
+        };
+        const updatedList = [...orderPhotos];
+        updatedList[existingOrderIdx] = healed;
+        this.setKv('orderPhotos', updatedList, now);
+        this.syncMedia.recordSyncChange({
+          entityType: 'ORDER_PHOTO',
+          recordId: healed.id,
+          operation: 'UPDATE',
+          version: (prev.version ?? 1) + 1,
+          updatedBy: actor.id,
+          actorName: actor.displayName,
+          payload: healed as unknown as Record<string, unknown>,
+          createdAt: now,
+        });
+        addedOrderPhotos = [healed];
       }
       return {
         media: mediaResult,
@@ -12200,7 +12596,96 @@ export class ProductionQueueEngine {
     variant: 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL'
   ): MediaBinaryResult | null {
     this.requireActor(actorId);
-    return this.syncMedia.readMediaBinary(photoId, variant);
+    const direct = this.syncMedia.readMediaBinary(photoId, variant);
+    if (direct) return direct;
+
+    // Last-resort fallback: serve inline data:image/* if stored in workPhotos or orderPhotos
+    const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+    const wp = workPhotos.find((w) => w.photoId === photoId || w.id === photoId);
+    const orderPhotos = wp ? [] : this.getKv<OrderPhoto[]>('orderPhotos', []);
+    const op = wp ? undefined : orderPhotos.find((o) => o.photoId === photoId || o.id === photoId);
+    const inlineUrl = wp?.imageDataUrl ?? op?.imageDataUrl ?? '';
+    if (inlineUrl.startsWith('data:image/')) {
+      const m = inlineUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/);
+      if (m) {
+        const mimeType = m[1].toLowerCase();
+        const buffer = Buffer.from(m[2], 'base64');
+        if (buffer.length > 0) {
+          const ext = mimeType.includes('webp') ? 'webp' : mimeType.includes('png') ? 'png' : 'jpg';
+          return {
+            buffer,
+            mimeType,
+            fileName: `${photoId}.${ext}`,
+            variantUsed: variant,
+            asset: {
+              photoId,
+              transactionId: op?.orderId ?? wp?.assignmentId ?? photoId,
+              orderId: op?.orderId ?? wp?.assignmentId ?? photoId,
+              shoeId: wp?.shoeId ?? op?.shoeId ?? null,
+              assignmentId: wp?.assignmentId ?? null,
+              entityKind: wp ? 'WORK_PHOTO' : 'ORDER_PHOTO',
+              stageType: wp?.photoType ?? op?.docType ?? 'BEFORE',
+              ownerId: wp?.uploadedById ?? op?.uploadedById ?? 'system',
+              ownerName: wp?.uploadedByName ?? op?.uploadedByName ?? 'Workshop',
+              fileName: `${photoId}.${ext}`,
+              checksumSha256: wp?.checksumSha256 ?? op?.checksumSha256 ?? '',
+              originalFileId: wp?.driveFileId ?? op?.driveFileId ?? null,
+              thumbnailFileId: null,
+              mediumFileId: null,
+              thumbnailUrl: `/api/media/${encodeURIComponent(photoId)}/thumbnail`,
+              mediumUrl: `/api/media/${encodeURIComponent(photoId)}/medium`,
+              originalUrl: `/api/media/${encodeURIComponent(photoId)}/original`,
+              mimeType,
+              fileSize: buffer.length,
+              thumbnailSize: buffer.length,
+              mediumSize: buffer.length,
+              imageWidth: 0,
+              imageHeight: 0,
+              uploadStatus: 'COMPLETED',
+              retryCount: 0,
+              createdBy: wp?.uploadedById ?? op?.uploadedById ?? 'system',
+              createdAt: wp?.createdAt ?? op?.createdAt ?? Date.now(),
+              updatedAt: wp?.updatedAt ?? op?.updatedAt ?? Date.now(),
+              deletedAt: null,
+            },
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  restoreMediaAssetBinary(
+    actorId: string | undefined,
+    photoId: string,
+    dataUrl: string
+  ): { asset: MediaAsset; snapshot: ServerStateSnapshot } | null {
+    const actor = this.requireActor(actorId);
+    const cleanId = photoId.trim();
+    if (!cleanId || !dataUrl.startsWith('data:image/')) return null;
+
+    const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+    const wp = workPhotos.find((w) => w.photoId === cleanId || w.id === cleanId);
+    const orderPhotos = wp ? [] : this.getKv<OrderPhoto[]>('orderPhotos', []);
+    const op = wp ? undefined : orderPhotos.find((o) => o.photoId === cleanId || o.id === cleanId);
+
+    const asset = this.syncMedia.restoreMediaFromDataUrl({
+      photoId: cleanId,
+      dataUrl,
+      actor,
+      orderId: op?.orderId ?? wp?.assignmentId ?? cleanId,
+      shoeId: wp?.shoeId ?? op?.shoeId ?? null,
+      assignmentId: wp?.assignmentId ?? null,
+      entityKind: wp ? 'WORK_PHOTO' : 'ORDER_PHOTO',
+      stageType: wp?.photoType ?? op?.docType ?? 'BEFORE',
+      transactionId: op?.orderId ?? wp?.assignmentId ?? cleanId,
+    });
+    if (!asset) return null;
+    const snapshot = this.resolveSnapshotForMode('QUEUE_DELTA', {
+      addedWorkPhoto: wp,
+      addedOrderPhotos: op ? [op] : undefined,
+    });
+    return { asset, snapshot };
   }
 
   getSyncDashboardForOwner(actorId: string | undefined) {

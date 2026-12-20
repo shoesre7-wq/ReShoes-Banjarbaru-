@@ -82,6 +82,47 @@ export const PayrollSummaryScreen: React.FC = () => {
     return rows.find((r) => r.technicianId === detailRow.technicianId) ?? detailRow;
   }, [detailRow, rows]);
 
+  const shoesById = useMemo(
+    () => new Map(state.shoes.map((s) => [s.id, s])),
+    [state.shoes]
+  );
+
+  const assignmentsById = useMemo(
+    () => new Map(state.assignments.map((a) => [a.id, a])),
+    [state.assignments]
+  );
+
+  const resolveEarningDetails = (e: TechnicianEarning) => {
+    const assignment = assignmentsById.get(e.assignmentId);
+    const shoe = shoesById.get(e.shoeId);
+    const rawStage = (e.stageName || assignment?.stageName || '').trim();
+    const rawService = (e.serviceName || assignment?.serviceName || shoe?.serviceName || '').trim();
+
+    let stageLabel = rawStage || '-';
+    let serviceLabel = rawService;
+
+    if (rawService) {
+      const suffix = `(${rawService})`;
+      if (rawStage.endsWith(suffix)) {
+        stageLabel = rawStage.slice(0, -suffix.length).trim() || rawStage;
+      }
+    } else {
+      const parenMatch = rawStage.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
+      if (parenMatch) {
+        stageLabel = parenMatch[1].trim();
+        serviceLabel = parenMatch[2].trim();
+      }
+    }
+
+    const shoeLabel = [shoe?.brand, shoe?.model].filter(Boolean).join(' ').trim();
+
+    return {
+      stageLabel,
+      serviceLabel: serviceLabel || '-',
+      shoeLabel,
+    };
+  };
+
   const totalNet = rows.reduce((a, r) => a + r.netPayableRp, 0);
   const totalPaid = rows.reduce((a, r) => a + r.totalPaidRp, 0);
   const totalOutstanding = rows.reduce((a, r) => a + r.outstandingRp, 0);
@@ -334,34 +375,50 @@ export const PayrollSummaryScreen: React.FC = () => {
           <div className="space-y-4 text-xs">
             <div>
               <div className="mb-2 font-bold">Rincian Tahap Disetujui ({activeDetailRow.earnings.length})</div>
-              <div className="max-h-56 space-y-1.5 overflow-y-auto">
-                {activeDetailRow.earnings.map((e) => (
-                  <div key={e.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-                    <div className="min-w-0 flex-1">
-                      <div>
-                        <span className="font-mono-num font-bold">{e.shoeCode}</span> • {e.stageName}
+              <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                {activeDetailRow.earnings.map((e) => {
+                  const { stageLabel, serviceLabel, shoeLabel } = resolveEarningDetails(e);
+                  return (
+                    <div
+                      key={e.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-secondary)] px-3 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                          <span className="font-mono-num font-bold text-[var(--text-primary)]">{e.shoeCode}</span>
+                          {shoeLabel && (
+                            <span className="text-[11px] font-medium text-[var(--text-secondary)]">• {shoeLabel}</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                          <span className="font-semibold text-[var(--text-muted)]">Tahap:</span>{' '}
+                          <span className="font-semibold text-[var(--text-primary)]">{stageLabel}</span>
+                          <span className="mx-1.5 text-[var(--text-muted)]">•</span>
+                          <span className="font-semibold text-[var(--text-muted)]">Layanan:</span>{' '}
+                          <span className="font-semibold text-[var(--text-primary)]">{serviceLabel}</span>
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          {TECHNICIAN_LEVEL_LABELS[e.technicianLevel ?? 'JUNIOR']} • {WAGE_POLICY_METHOD_LABELS[e.wageMethod ?? 'TECHNICIAN_BASED']} • Snapshot {formatRupiah(e.wageRateSnapshotRp ?? e.amountRp)} • {e.approvalStatus ?? 'APPROVED'}
+                        </div>
                       </div>
-                      <div className="text-[10px] text-[var(--text-muted)]">
-                        {TECHNICIAN_LEVEL_LABELS[e.technicianLevel ?? 'JUNIOR']} • {WAGE_POLICY_METHOD_LABELS[e.wageMethod ?? 'TECHNICIAN_BASED']} • Snapshot {formatRupiah(e.wageRateSnapshotRp ?? e.amountRp)} • {e.approvalStatus ?? 'APPROVED'}
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-num font-bold">{formatRupiah(e.amountRp)}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditEarningModal(e);
+                            setEditEarningAmount(e.amountRp);
+                            setEditEarningReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1 text-[10px] font-bold hover:border-[var(--primary)]"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          Edit
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono-num font-bold">{formatRupiah(e.amountRp)}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditEarningModal(e);
-                          setEditEarningAmount(e.amountRp);
-                          setEditEarningReason('');
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1 text-[10px] font-bold hover:border-[var(--primary)]"
-                      >
-                        <Edit3 className="h-3 w-3" />
-                        Edit
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
             <div>
@@ -544,7 +601,14 @@ export const PayrollSummaryScreen: React.FC = () => {
         open={Boolean(editEarningModal)}
         onClose={() => setEditEarningModal(null)}
         title={`Edit Upah Tahap • ${editEarningModal?.shoeCode ?? ''}`}
-        subtitle={editEarningModal ? `${editEarningModal.technicianName} — ${editEarningModal.stageName}` : ''}
+        subtitle={
+          editEarningModal
+            ? (() => {
+                const { stageLabel, serviceLabel } = resolveEarningDetails(editEarningModal);
+                return `${editEarningModal.technicianName} — Tahap: ${stageLabel} • Layanan: ${serviceLabel}`;
+              })()
+            : ''
+        }
         maxWidthClass="max-w-sm"
       >
         {editEarningModal && (

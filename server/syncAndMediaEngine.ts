@@ -289,6 +289,13 @@ export class EnterpriseSyncMediaEngine {
       CREATE INDEX IF NOT EXISTS idx_media_assets_status
         ON media_assets(upload_status, updated_at DESC);
 
+      -- 5b. Durable SQLite binary mirror so media survives ephemeral disk wipes/restarts
+      CREATE TABLE IF NOT EXISTS media_blobs (
+        rel_key TEXT PRIMARY KEY,
+        data BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       -- 6. Module H & J: Conflict Audit & Sync Metrics Telemetry
       CREATE TABLE IF NOT EXISTS sync_conflicts (
         id TEXT PRIMARY KEY,
@@ -337,25 +344,76 @@ export class EnterpriseSyncMediaEngine {
   }
 
   private writeMediaBuffer(relKey: string, buf: Buffer): string {
-    if (!this.mediaStoreDir) {
-      this.inMemoryBuffers.set(relKey, buf);
-      return relKey;
+    const normalizedKey = relKey.replace(/\\/g, '/');
+    try {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO media_blobs (rel_key, data, updated_at)
+           VALUES (?, ?, ?)`
+        )
+        .run(normalizedKey, buf, Date.now());
+    } catch {
+      // Best-effort SQLite mirror; continue writing disk/memory buffer
     }
-    const target = this.resolveSafeMediaPath(relKey);
-    if (!target) throw new Error('Media directory unavailable.');
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, buf);
-    return relKey;
+    if (!this.mediaStoreDir) {
+      this.inMemoryBuffers.set(normalizedKey, buf);
+      return normalizedKey;
+    }
+    const target = this.resolveSafeMediaPath(normalizedKey);
+    if (!target) {
+      this.inMemoryBuffers.set(normalizedKey, buf);
+      return normalizedKey;
+    }
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, buf);
+    } catch {
+      // SQLite media_blobs already holds the durable binary copy
+    }
+    return normalizedKey;
   }
 
   private readMediaBuffer(relKey: string | null): Buffer | null {
     if (!relKey) return null;
+    const normalizedKey = relKey.replace(/\\/g, '/');
     if (!this.mediaStoreDir) {
-      return this.inMemoryBuffers.get(relKey) ?? null;
+      const mem = this.inMemoryBuffers.get(normalizedKey);
+      if (mem) return mem;
+    } else {
+      const target = this.resolveSafeMediaPath(normalizedKey);
+      if (target && fs.existsSync(target)) {
+        try {
+          return fs.readFileSync(target);
+        } catch {
+          // Fall through to SQLite media_blobs
+        }
+      }
     }
-    const target = this.resolveSafeMediaPath(relKey);
-    if (!target || !fs.existsSync(target)) return null;
-    return fs.readFileSync(target);
+    try {
+      const row = this.db
+        .prepare('SELECT data FROM media_blobs WHERE rel_key = ?')
+        .get(normalizedKey) as { data?: Uint8Array | Buffer } | undefined;
+      if (row?.data) {
+        const buf = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+        if (buf.length > 0) {
+          if (this.mediaStoreDir) {
+            const target = this.resolveSafeMediaPath(normalizedKey);
+            if (target) {
+              try {
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, buf);
+              } catch {
+                // Best-effort disk repopulation
+              }
+            }
+          }
+          return buf;
+        }
+      }
+    } catch {
+      // Ignore if blob read fails
+    }
+    return null;
   }
 
   recordSyncChange(params: {
@@ -882,11 +940,58 @@ export class EnterpriseSyncMediaEngine {
     const now = Date.now();
     const idempotencyKey = input.idempotencyKey?.trim() || null;
 
+    const originalDecoded = decodeImagePayloadToBuffer(input.originalDataUrl);
+    const thumbDecoded = input.thumbnailDataUrl
+      ? decodeImagePayloadToBuffer(input.thumbnailDataUrl)
+      : originalDecoded;
+    const mediumDecoded = input.mediumDataUrl
+      ? decodeImagePayloadToBuffer(input.mediumDataUrl)
+      : originalDecoded;
+
+    const extFromMime = originalDecoded.mimeType.includes('webp')
+      ? 'webp'
+      : originalDecoded.mimeType.includes('png')
+        ? 'png'
+        : 'jpg';
+
+    const ensureExistingRowFiles = (row: Record<string, unknown>): void => {
+      const existingPhotoId = String(row.photo_id);
+      const origPath = (row.local_original_path as string | null) ?? null;
+      const thumbPath = (row.local_thumbnail_path as string | null) ?? null;
+      const medPath = (row.local_medium_path as string | null) ?? null;
+      const missingOrig = !origPath || !this.readMediaBuffer(origPath);
+      const missingThumb = !thumbPath || !this.readMediaBuffer(thumbPath);
+      const missingMed = !medPath || !this.readMediaBuffer(medPath);
+      if (!missingOrig && !missingThumb && !missingMed) return;
+
+      const repairedOrig = missingOrig
+        ? this.writeMediaBuffer(origPath || path.join('ORIGINAL', `${existingPhotoId}_original.${extFromMime}`), originalDecoded.buffer)
+        : origPath!;
+      const repairedThumb = missingThumb
+        ? this.writeMediaBuffer(thumbPath || path.join('THUMBNAILS', `${existingPhotoId}_thumb.${extFromMime}`), thumbDecoded.buffer)
+        : thumbPath!;
+      const repairedMed = missingMed
+        ? this.writeMediaBuffer(medPath || path.join('MEDIUM', `${existingPhotoId}_medium.${extFromMime}`), mediumDecoded.buffer)
+        : medPath!;
+
+      this.db
+        .prepare(
+          `UPDATE media_assets
+           SET local_original_path = ?, local_thumbnail_path = ?, local_medium_path = ?, updated_at = ?
+           WHERE photo_id = ?`
+        )
+        .run(repairedOrig, repairedThumb, repairedMed, now, existingPhotoId);
+      row.local_original_path = repairedOrig;
+      row.local_thumbnail_path = repairedThumb;
+      row.local_medium_path = repairedMed;
+    };
+
     if (idempotencyKey) {
       const existingByIdem = this.db
         .prepare('SELECT * FROM media_assets WHERE idempotency_key = ? AND deleted_at IS NULL')
         .get(idempotencyKey) as Record<string, unknown> | undefined;
       if (existingByIdem) {
+        ensureExistingRowFiles(existingByIdem);
         return {
           asset: this.rowToMediaAsset(existingByIdem),
           deduplicated: true,
@@ -895,14 +1000,6 @@ export class EnterpriseSyncMediaEngine {
         };
       }
     }
-
-    const originalDecoded = decodeImagePayloadToBuffer(input.originalDataUrl);
-    const thumbDecoded = input.thumbnailDataUrl
-      ? decodeImagePayloadToBuffer(input.thumbnailDataUrl)
-      : originalDecoded;
-    const mediumDecoded = input.mediumDataUrl
-      ? decodeImagePayloadToBuffer(input.mediumDataUrl)
-      : originalDecoded;
 
     const checksumSha256 =
       input.checksumSha256?.trim().toLowerCase() ||
@@ -917,6 +1014,7 @@ export class EnterpriseSyncMediaEngine {
       )
       .get(checksumSha256, input.transactionId, input.stageType) as Record<string, unknown> | undefined;
     if (existingSameTx) {
+      ensureExistingRowFiles(existingSameTx);
       return {
         asset: this.rowToMediaAsset(existingSameTx),
         deduplicated: true,
@@ -934,11 +1032,7 @@ export class EnterpriseSyncMediaEngine {
       .get(checksumSha256) as Record<string, unknown> | undefined;
 
     const photoId = input.photoId?.trim() || generateId('img');
-    const ext = originalDecoded.mimeType.includes('webp')
-      ? 'webp'
-      : originalDecoded.mimeType.includes('png')
-        ? 'png'
-        : 'jpg';
+    const ext = extFromMime;
     const fileName =
       input.fileName?.trim() ||
       buildCanonicalDrivePhotoFileName({
@@ -954,10 +1048,15 @@ export class EnterpriseSyncMediaEngine {
     let localMedPath: string;
     let reusedFrom: string | null = null;
 
-    if (reusableAny && reusableAny.local_original_path) {
-      localOrigPath = String(reusableAny.local_original_path);
-      localThumbPath = String(reusableAny.local_thumbnail_path || reusableAny.local_original_path);
-      localMedPath = String(reusableAny.local_medium_path || reusableAny.local_original_path);
+    const reusableOrigPath = reusableAny?.local_original_path ? String(reusableAny.local_original_path) : null;
+    const reusableHasDiskFile = reusableOrigPath ? this.readMediaBuffer(reusableOrigPath) !== null : false;
+
+    if (reusableAny && reusableOrigPath && reusableHasDiskFile) {
+      localOrigPath = reusableOrigPath;
+      const candidateThumb = String(reusableAny.local_thumbnail_path || reusableOrigPath);
+      const candidateMed = String(reusableAny.local_medium_path || reusableOrigPath);
+      localThumbPath = this.readMediaBuffer(candidateThumb) ? candidateThumb : reusableOrigPath;
+      localMedPath = this.readMediaBuffer(candidateMed) ? candidateMed : reusableOrigPath;
       reusedFrom = String(reusableAny.photo_id);
     } else {
       localOrigPath = this.writeMediaBuffer(path.join('ORIGINAL', `${photoId}_original.${ext}`), originalDecoded.buffer);
@@ -1162,6 +1261,103 @@ export class EnterpriseSyncMediaEngine {
       }
     }
     return null;
+  }
+
+  restoreMediaFromDataUrl(params: {
+    photoId: string;
+    dataUrl: string;
+    actor: WorkshopMember;
+    orderId?: string | null;
+    shoeId?: string | null;
+    assignmentId?: string | null;
+    entityKind?: 'WORK_PHOTO' | 'ORDER_PHOTO';
+    stageType?: string;
+    transactionId?: string | null;
+  }): MediaAsset | null {
+    const cleanId = params.photoId.trim();
+    if (!cleanId || !params.dataUrl.startsWith('data:image/')) return null;
+    const decoded = decodeImagePayloadToBuffer(params.dataUrl);
+    if (!decoded.buffer || decoded.buffer.length === 0) return null;
+    const ext = decoded.mimeType.includes('webp')
+      ? 'webp'
+      : decoded.mimeType.includes('png')
+        ? 'png'
+        : 'jpg';
+    const safeId = sanitizePathToken(cleanId, 'img');
+    const now = Date.now();
+    const existing = this.db
+      .prepare('SELECT * FROM media_assets WHERE photo_id = ? AND deleted_at IS NULL')
+      .get(cleanId) as Record<string, unknown> | undefined;
+
+    const origKey = (existing?.local_original_path as string | null) || path.posix.join('ORIGINAL', `${safeId}_original.${ext}`);
+    const medKey = (existing?.local_medium_path as string | null) || path.posix.join('MEDIUM', `${safeId}_medium.${ext}`);
+    const thumbKey = (existing?.local_thumbnail_path as string | null) || path.posix.join('THUMBNAILS', `${safeId}_thumb.${ext}`);
+
+    this.writeMediaBuffer(origKey, decoded.buffer);
+    this.writeMediaBuffer(medKey, decoded.buffer);
+    this.writeMediaBuffer(thumbKey, decoded.buffer);
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE media_assets
+           SET local_original_path = ?, local_medium_path = ?, local_thumbnail_path = ?, mime_type = ?, updated_at = ?
+           WHERE photo_id = ?`
+        )
+        .run(origKey, medKey, thumbKey, decoded.mimeType, now, cleanId);
+      const updated = this.db.prepare('SELECT * FROM media_assets WHERE photo_id = ?').get(cleanId) as Record<string, unknown>;
+      return this.rowToMediaAsset(updated);
+    }
+
+    const txId = params.transactionId?.trim() || params.orderId?.trim() || cleanId;
+    const orderId = params.orderId?.trim() || txId;
+    const entityKind = params.entityKind ?? 'ORDER_PHOTO';
+    const stageType = params.stageType?.trim() || 'BEFORE';
+    const checksumSha256 = createHash('sha256').update(decoded.buffer).digest('hex');
+    const fileName = buildCanonicalDrivePhotoFileName({
+      transactionId: txId,
+      photoId: cleanId,
+      stageType,
+      timestamp: now,
+      ext,
+    });
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO media_assets (
+          photo_id, transaction_id, order_id, shoe_id, assignment_id, entity_kind, stage_type,
+          owner_id, owner_name, file_name, checksum_sha256,
+          original_file_id, thumbnail_file_id, medium_file_id,
+          local_original_path, local_thumbnail_path, local_medium_path,
+          mime_type, file_size, thumbnail_size, medium_size, image_width, image_height,
+          upload_status, idempotency_key, retry_count, last_error, drive_web_view_link,
+          created_by, created_at, updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'COMPLETED', NULL, 0, NULL, NULL, ?, ?, ?, NULL)`
+      )
+      .run(
+        cleanId,
+        txId,
+        orderId,
+        params.shoeId ?? null,
+        params.assignmentId ?? null,
+        entityKind,
+        stageType,
+        params.actor.id,
+        params.actor.displayName,
+        fileName,
+        checksumSha256,
+        origKey,
+        thumbKey,
+        medKey,
+        decoded.mimeType,
+        decoded.buffer.length,
+        decoded.buffer.length,
+        decoded.buffer.length,
+        params.actor.id,
+        now,
+        now
+      );
+    const saved = this.db.prepare('SELECT * FROM media_assets WHERE photo_id = ?').get(cleanId) as Record<string, unknown>;
+    return this.rowToMediaAsset(saved);
   }
 
   softDeleteMediaAsset(photoId: string, actor: WorkshopMember): boolean {
@@ -1532,6 +1728,7 @@ export class EnterpriseSyncMediaEngine {
     }
     if (options?.replaceExisting) {
       this.db.exec('DELETE FROM media_assets;');
+      this.db.exec('DELETE FROM media_blobs;');
       this.inMemoryBuffers.clear();
       if (this.mediaStoreDir && fs.existsSync(this.mediaStoreDir)) {
         for (const sub of ['THUMBNAILS', 'MEDIUM', 'ORIGINAL']) {

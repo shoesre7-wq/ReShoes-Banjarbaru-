@@ -164,6 +164,7 @@ export const AuditAndProfileScreen: React.FC = () => {
     autoBackupSupabase?: boolean;
     autoSyncFirestore?: boolean;
     deadlineWarningDays?: number;
+    deadlineNearDays?: number;
     deadlineCriticalDays?: number;
     wagePolicyMethod?: WagePolicyMethod;
     defaultPriceWagePct?: number;
@@ -179,10 +180,13 @@ export const AuditAndProfileScreen: React.FC = () => {
   const autoSyncFirestore = settingsDraft.autoSyncFirestore ?? state.settings.autoSyncFirestore ?? true;
   const deadlineCriticalDays =
     settingsDraft.deadlineCriticalDays ??
-    Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 72) / 24));
+    Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24));
+  const deadlineNearDays =
+    settingsDraft.deadlineNearDays ??
+    Math.max(deadlineCriticalDays, Math.round((state.settings.deadlineNearHours ?? 72) / 24));
   const deadlineWarningDays =
     settingsDraft.deadlineWarningDays ??
-    Math.max(deadlineCriticalDays, Math.round((state.settings.deadlineWarningHours ?? 120) / 24));
+    Math.max(deadlineNearDays, Math.round((state.settings.deadlineWarningHours ?? 120) / 24));
   const wagePolicyMethod = settingsDraft.wagePolicyMethod ?? state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED';
   const defaultPriceWagePct = settingsDraft.defaultPriceWagePct ?? state.settings.defaultPriceWagePct ?? 40;
   const backupSettings: BackupSettings = useMemo(() => {
@@ -624,10 +628,18 @@ export const AuditAndProfileScreen: React.FC = () => {
       autoSyncFirestore,
       deadlineWarningHours:
         Math.max(
-          Math.max(1, Math.round(deadlineCriticalDays || 3)),
-          Math.round(deadlineWarningDays || 5),
+          Math.max(
+            Math.max(1, Math.round(deadlineCriticalDays || 1)),
+            Math.round(deadlineNearDays || 3)
+          ),
+          Math.round(deadlineWarningDays || 5)
         ) * 24,
-      deadlineCriticalHours: Math.max(1, Math.round(deadlineCriticalDays || 3)) * 24,
+      deadlineNearHours:
+        Math.max(
+          Math.max(1, Math.round(deadlineCriticalDays || 1)),
+          Math.round(deadlineNearDays || 3)
+        ) * 24,
+      deadlineCriticalHours: Math.max(1, Math.round(deadlineCriticalDays || 1)) * 24,
       wagePolicyMethod,
       defaultPriceWagePct: Math.max(0, Math.min(100, defaultPriceWagePct)),
       backupSettings: {
@@ -989,7 +1001,7 @@ export const AuditAndProfileScreen: React.FC = () => {
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block font-semibold">Perhatian / Warning (Hari)</label>
+                  <label className="mb-1 block font-semibold">Perhatian (Hari)</label>
                   <NumericInput
                     min={1}
                     emptyFallback={5}
@@ -999,15 +1011,27 @@ export const AuditAndProfileScreen: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">Dekat Deadline / Critical (Hari)</label>
+                  <label className="mb-1 block font-semibold">Mendekati Deadline (Hari)</label>
                   <NumericInput
                     min={1}
                     emptyFallback={3}
+                    value={deadlineNearDays}
+                    onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineNearDays: val }))}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold">Deadline (Hari)</label>
+                  <NumericInput
+                    min={1}
+                    emptyFallback={1}
                     value={deadlineCriticalDays}
                     onChange={(val) => setSettingsDraft((prev) => ({ ...prev, deadlineCriticalDays: val }))}
                     className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                   />
                 </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block font-semibold">Kebijakan Upah Teknisi</label>
                   <select

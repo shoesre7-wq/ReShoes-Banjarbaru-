@@ -658,6 +658,14 @@ public class MainActivity extends AppCompatActivity {
                 if (ASSET_HOST.equals(uri.getHost())) {
                     return false;
                 }
+                String path = uri.getPath() != null ? uri.getPath() : "";
+                if (path.startsWith("/__/auth/handler")) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(defaultServerUrl != null && !defaultServerUrl.trim().isEmpty() ? defaultServerUrl.trim() : "https://reshoesbanjarbaru.ai.studio")));
+                    } catch (Exception ignored) {
+                    }
+                    return true;
+                }
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (Exception ignored) {

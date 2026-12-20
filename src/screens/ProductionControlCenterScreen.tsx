@@ -675,7 +675,8 @@ export const ProductionControlCenterScreen: React.FC = () => {
                     state.settings.deadlineWarningHours,
                     state.settings.deadlineCriticalHours,
                     shoe.status === 'COMPLETED',
-                    state.settings.slaIncludeHoldTime
+                    state.settings.slaIncludeHoldTime,
+                    state.settings.deadlineNearHours
                   );
                   const cardTheme = getDeadlineCardTheme(deadlineInfo.urgency, shoe.status === 'COMPLETED');
 
@@ -708,6 +709,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
                               deadlineMillis={shoe.deadlineMillis}
                               queueStatus={shoe.queueStatus}
                               warningHours={state.settings.deadlineWarningHours}
+                              nearHours={state.settings.deadlineNearHours}
                               criticalHours={state.settings.deadlineCriticalHours}
                               isCompleted={shoe.status === 'COMPLETED'}
                               slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
@@ -895,7 +897,8 @@ export const ProductionControlCenterScreen: React.FC = () => {
                   state.settings.deadlineWarningHours,
                   state.settings.deadlineCriticalHours,
                   shoe?.status === 'COMPLETED',
-                  state.settings.slaIncludeHoldTime
+                  state.settings.slaIncludeHoldTime,
+                  state.settings.deadlineNearHours
                 );
                 const cardTheme = getDeadlineCardTheme(deadlineInfo.urgency, shoe?.status === 'COMPLETED');
                 return (

@@ -137,7 +137,7 @@ export function parseDateTimeInput(dtStr: string): number {
   return Number.isFinite(parsed) ? parsed : Date.now();
 }
 
-export type DeadlineUrgency = 'NORMAL' | 'WARNING' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD';
+export type DeadlineUrgency = 'NORMAL' | 'WARNING' | 'NEAR_DEADLINE' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD';
 
 export interface LiveCountdownInfo {
   label: string;
@@ -173,13 +173,19 @@ export function getDeadlineCardTheme(
       return {
         cardClass: 'border-red-500/80 bg-red-500/14 dark:bg-red-950/45',
         accentBarClass: 'bg-red-500',
-        badgeText: 'Dekat Tenggat',
+        badgeText: 'Deadline',
+      };
+    case 'NEAR_DEADLINE':
+      return {
+        cardClass: 'border-orange-500/75 bg-orange-500/14 dark:bg-orange-950/40',
+        accentBarClass: 'bg-orange-500',
+        badgeText: 'Mendekati Deadline',
       };
     case 'WARNING':
       return {
         cardClass: 'border-amber-500/75 bg-amber-500/14 dark:bg-amber-950/35',
         accentBarClass: 'bg-amber-500',
-        badgeText: 'Mendekati Deadline',
+        badgeText: 'Perhatian',
       };
     case 'ON_HOLD':
       return {
@@ -202,9 +208,10 @@ export function formatLiveCountdown(
   nowMillis = Date.now(),
   queueStatus?: ShoeQueueStatus | string,
   warningHours = 120,
-  criticalHours = 72,
+  criticalHours = 24,
   isCompleted = false,
-  slaIncludeHoldTime = false
+  slaIncludeHoldTime = false,
+  nearHours = 72
 ): LiveCountdownInfo {
   if ((queueStatus === 'HOLD' || queueStatus === 'BLOCKED') && !slaIncludeHoldTime) {
     const diff = deadlineMillis - nowMillis;
@@ -236,19 +243,24 @@ export function formatLiveCountdown(
 
   const remainingHours = diff / 3_600_000;
   const criticalDays = criticalHours >= 24 ? Math.round(criticalHours / 24) : 0;
-  const warningDays = warningHours >= 24 ? Math.max(criticalDays, Math.round(warningHours / 24)) : 0;
+  const nearDays = nearHours >= 24 ? Math.max(criticalDays, Math.round(nearHours / 24)) : criticalDays;
+  const warningDays = warningHours >= 24 ? Math.max(nearDays, Math.round(warningHours / 24)) : nearDays;
   const urgency: DeadlineUrgency =
     criticalHours >= 24
       ? calendarDaysDiff <= criticalDays
         ? 'CRITICAL'
-        : calendarDaysDiff <= warningDays
-          ? 'WARNING'
-          : 'NORMAL'
+        : calendarDaysDiff <= nearDays
+          ? 'NEAR_DEADLINE'
+          : calendarDaysDiff <= warningDays
+            ? 'WARNING'
+            : 'NORMAL'
       : remainingHours <= criticalHours
         ? 'CRITICAL'
-        : remainingHours <= warningHours
-          ? 'WARNING'
-          : 'NORMAL';
+        : remainingHours <= nearHours
+          ? 'NEAR_DEADLINE'
+          : remainingHours <= warningHours
+            ? 'WARNING'
+            : 'NORMAL';
 
   const label =
     calendarDaysDiff >= 1

@@ -5,6 +5,51 @@ import {
 
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const folderIdCache = new Map<string, string>();
+const sharedPermissionCache = new Set<string>();
+
+export function buildGoogleDriveImageUrl(fileId: string, variant: 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL'): string {
+  const cleanId = encodeURIComponent(fileId.trim());
+  const sz = variant === 'THUMBNAIL' ? 'w400' : variant === 'MEDIUM' ? 'w1000' : 'w2000';
+  return `https://drive.google.com/thumbnail?id=${cleanId}&sz=${sz}`;
+}
+
+export function buildGoogleDriveAltMediaUrl(fileId: string, variant: 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL'): string {
+  const cleanId = encodeURIComponent(fileId.trim());
+  const sz = variant === 'THUMBNAIL' ? 'w400' : variant === 'MEDIUM' ? 'w1000' : 'w2000';
+  return `https://lh3.googleusercontent.com/d/${cleanId}=${sz}`;
+}
+
+export async function grantAnyoneReaderPermission(token: string, fileId: string): Promise<boolean> {
+  if (!token || !fileId) return false;
+  if (sharedPermissionCache.has(fileId)) return true;
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?supportsAllDrives=true`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'reader',
+          type: 'anyone',
+        }),
+      }
+    );
+    if (res.status === 401) {
+      clearInMemoryGoogleAccessToken();
+      return false;
+    }
+    if (res.ok || res.status === 409) {
+      sharedPermissionCache.add(fileId);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function sanitizeToken(raw: string, fallback: string): string {
   const clean = (raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
@@ -219,10 +264,11 @@ export interface DriveMediaUploadResult {
 }
 
 /**
- * Uploads 3-tier shoe photos privately into Google Drive under:
+ * Uploads 3-tier shoe photos into Google Drive under:
  * RESHOES_STORAGE/TRANSACTIONS/YEAR/MONTH/TRANSACTION_ID/{BEFORE,PROCESS,AFTER}/
  * plus RESHOES_STORAGE/{THUMBNAILS,MEDIUM,ORIGINAL}/
- * Never marks customer photos publicly readable.
+ * Grants anyone-with-link read-only permission so all workshop roles can view
+ * photos inside the app even without signing in to the Owner's Google account.
  */
 export async function uploadThreeTierMediaToGoogleDrive(params: {
   photoId: string;
@@ -294,6 +340,13 @@ export async function uploadThreeTierMediaToGoogleDrive(params: {
     }),
   ]);
 
+  // Grant read-only link access so every role in the app can view these photos
+  await Promise.all([
+    grantAnyoneReaderPermission(token, origRes.fileId),
+    grantAnyoneReaderPermission(token, medRes.fileId),
+    grantAnyoneReaderPermission(token, thumbRes.fileId),
+  ]);
+
   return {
     uploaded: true,
     reason: 'UPLOADED',
@@ -302,4 +355,71 @@ export async function uploadThreeTierMediaToGoogleDrive(params: {
     mediumFileId: medRes.fileId,
     driveWebViewLink: origRes.webViewLink,
   };
+}
+
+export async function shareAllReshoesMediaWithAnyone(): Promise<{
+  ok: boolean;
+  reason?: string;
+  folderShared: boolean;
+  sharedCount: number;
+  failedCount: number;
+}> {
+  const token = getInMemoryGoogleAccessToken();
+  if (!token) {
+    return {
+      ok: false,
+      reason: 'Google Drive belum terhubung. Silakan hubungkan Google Drive terlebih dahulu.',
+      folderShared: false,
+      sharedCount: 0,
+      failedCount: 0,
+    };
+  }
+
+  let folderShared = false;
+  let sharedCount = 0;
+  let failedCount = 0;
+
+  try {
+    const rootSearchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+      `name = 'RESHOES_STORAGE' and mimeType = '${FOLDER_MIME}' and trashed = false`
+    )}&fields=files(id,name)&pageSize=5&spaces=drive`;
+    const roots = await driveJsonFetch<{ files?: Array<{ id: string }> }>(rootSearchUrl, token, { method: 'GET' });
+    for (const f of roots.files ?? []) {
+      const ok = await grantAnyoneReaderPermission(token, f.id);
+      if (ok) folderShared = true;
+    }
+
+    let pageToken: string | undefined;
+    do {
+      const q = `mimeType contains 'image/' and trashed = false`;
+      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+        q
+      )}&fields=nextPageToken,files(id,name,appProperties)&pageSize=100&spaces=drive${
+        pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
+      }`;
+      const res = await driveJsonFetch<{
+        nextPageToken?: string;
+        files?: Array<{ id: string; appProperties?: Record<string, string> }>;
+      }>(url, token, {
+        method: 'GET',
+      });
+      const files = (res.files ?? []).filter((f) => Boolean(f.appProperties?.reshoesPhotoId));
+      for (const file of files) {
+        const ok = await grantAnyoneReaderPermission(token, file.id);
+        if (ok) sharedCount += 1;
+        else failedCount += 1;
+      }
+      pageToken = res.nextPageToken;
+    } while (pageToken);
+
+    return { ok: true, folderShared, sharedCount, failedCount };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : 'Gagal memperbarui izin akses foto Google Drive.',
+      folderShared,
+      sharedCount,
+      failedCount,
+    };
+  }
 }

@@ -145,15 +145,25 @@ export const DashboardScreen: React.FC = () => {
             s.queueStatus,
             state.settings.deadlineWarningHours,
             state.settings.deadlineCriticalHours,
-            false
+            false,
+            state.settings.slaIncludeHoldTime,
+            state.settings.deadlineNearHours
           );
           if (info.urgency === 'OVERDUE') acc.overdue += 1;
           else if (info.urgency === 'CRITICAL') acc.critical += 1;
+          else if (info.urgency === 'NEAR_DEADLINE') acc.nearDeadline += 1;
           return acc;
         },
-        { overdue: 0, critical: 0 }
+        { overdue: 0, critical: 0, nearDeadline: 0 }
       ),
-    [activeShoes, now, state.settings.deadlineCriticalHours, state.settings.deadlineWarningHours]
+    [
+      activeShoes,
+      now,
+      state.settings.deadlineCriticalHours,
+      state.settings.deadlineNearHours,
+      state.settings.deadlineWarningHours,
+      state.settings.slaIncludeHoldTime,
+    ]
   );
 
   const waitingStageBubbles = useMemo(() => {
@@ -593,15 +603,17 @@ export const DashboardScreen: React.FC = () => {
       targetScreen: AppScreenId;
     }> = [];
 
-    if (deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0) {
+    if (deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0 || deadlineAlerts.nearDeadline > 0) {
       recommendationLabels.push({
         id: 'sla_overdue',
         tag: 'Prioritas SLA',
         label:
           deadlineAlerts.overdue > 0
-            ? `Tuntaskan ${deadlineAlerts.overdue} Sepatu Overdue`
-            : `Pantau ${deadlineAlerts.critical} Sepatu Mendekati Tenggat`,
-        tone: 'error',
+            ? `Tuntaskan ${deadlineAlerts.overdue} Sepatu Lewat Deadline`
+            : deadlineAlerts.critical > 0
+            ? `Tuntaskan ${deadlineAlerts.critical} Sepatu Deadline`
+            : `Pantau ${deadlineAlerts.nearDeadline} Sepatu Mendekati Deadline`,
+        tone: deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0 ? 'error' : 'warning',
         targetScreen: isManager ? 'production_control_center' : 'production_queue',
       });
     }
@@ -704,6 +716,7 @@ export const DashboardScreen: React.FC = () => {
     activeTechStages.length,
     completedReadyOrders.length,
     deadlineAlerts.critical,
+    deadlineAlerts.nearDeadline,
     deadlineAlerts.overdue,
     fifoPipelineMetrics,
     isManager,
@@ -838,7 +851,10 @@ export const DashboardScreen: React.FC = () => {
       </div>
 
       {/* Hold Approval & Live Deadline Alert Strip */}
-      {(isManager && pendingHoldRequests.length > 0) || deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0 ? (
+      {(isManager && pendingHoldRequests.length > 0) ||
+      deadlineAlerts.overdue > 0 ||
+      deadlineAlerts.critical > 0 ||
+      deadlineAlerts.nearDeadline > 0 ? (
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
           {isManager && pendingHoldRequests.length > 0 && (
             <ReShoesCard
@@ -861,7 +877,7 @@ export const DashboardScreen: React.FC = () => {
               <StatusBadge label="Review" tone="warning" className="shrink-0" />
             </ReShoesCard>
           )}
-          {(deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0) && (
+          {(deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0 || deadlineAlerts.nearDeadline > 0) && (
             <ReShoesCard
               onClick={() => setCurrentScreen('production_queue')}
               className="flex items-center justify-between gap-3 border-[var(--error)]/40 bg-[var(--error-bg)]/35"
@@ -875,11 +891,16 @@ export const DashboardScreen: React.FC = () => {
                     Peringatan Tenggat Sepatu
                   </div>
                   <div className="truncate text-[11px] text-[var(--text-secondary)]">
-                    {deadlineAlerts.overdue} overdue • {deadlineAlerts.critical} mendekati tenggat
+                    {deadlineAlerts.overdue} lewat deadline • {deadlineAlerts.critical} deadline •{' '}
+                    {deadlineAlerts.nearDeadline} mendekati deadline
                   </div>
                 </div>
               </div>
-              <StatusBadge label={`${deadlineAlerts.overdue + deadlineAlerts.critical} Alert`} tone="error" className="shrink-0" />
+              <StatusBadge
+                label={`${deadlineAlerts.overdue + deadlineAlerts.critical + deadlineAlerts.nearDeadline} Alert`}
+                tone={deadlineAlerts.overdue > 0 || deadlineAlerts.critical > 0 ? 'error' : 'warning'}
+                className="shrink-0"
+              />
             </ReShoesCard>
           )}
         </div>

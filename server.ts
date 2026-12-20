@@ -215,8 +215,11 @@ function isAllowedProductionOrigin(origin: string, reqHost?: string): boolean {
     if (reqHost && parsed.host === reqHost) return true;
     const host = parsed.hostname.toLowerCase();
     if (host === 'localhost' || host === '127.0.0.1') return true;
-    if (parsed.protocol === 'capacitor:' && host === 'localhost') return true;
+    if ((parsed.protocol === 'capacitor:' || parsed.protocol === 'ionic:') && host === 'localhost') {
+      return true;
+    }
     if (
+      host === 'appassets.androidplatform.net' ||
       host === 'reshoesbanjarbaru.ai.studio' ||
       host.endsWith('.ai.studio') ||
       host.endsWith('.run.app') ||
@@ -254,8 +257,12 @@ app.use((req, res, next) => {
   }
 
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-actor-id, Authorization');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, x-actor-id, Authorization, X-Reshoes-Native-Apk, x-reshoes-keepalive, Cache-Control, Pragma, Accept, X-Requested-With, Idempotency-Key'
+  );
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Access-Control-Max-Age', '86400');
   const fwdProtoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || '').split(',')[0]?.trim().toLowerCase();
   const fwdHostRaw = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0]?.trim();
   if (fwdProtoRaw === 'https' && fwdHostRaw && !fwdHostRaw.includes('localhost') && !fwdHostRaw.startsWith('127.')) {
@@ -1811,6 +1818,28 @@ app.post('/api/queue/start', (req, res) => {
     const { assignmentId } = req.body as { assignmentId: string };
     const result = queueEngine.startStageTask({ actorId, assignmentId, snapshotMode: 'QUEUE_DELTA' });
     broadcastSnapshot('queue:started', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/queue/unclaim', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req) ?? '';
+    const { assignmentId, reason, idempotencyKey } = req.body as {
+      assignmentId: string;
+      reason?: string;
+      idempotencyKey?: string;
+    };
+    const result = queueEngine.unclaimStageTask({
+      actorId,
+      assignmentId,
+      reason,
+      idempotencyKey,
+      snapshotMode: 'QUEUE_DELTA',
+    });
+    broadcastSnapshot('queue:unclaimed', result.snapshot);
     res.json(result);
   } catch (err) {
     handleRouteError(res, err);
@@ -4007,6 +4036,30 @@ function serveMediaVariant(req: Request, res: Response, variant: 'THUMBNAIL' | '
 app.get('/api/media/:photoId/thumbnail', (req, res) => serveMediaVariant(req, res, 'THUMBNAIL'));
 app.get('/api/media/:photoId/medium', (req, res) => serveMediaVariant(req, res, 'MEDIUM'));
 app.get('/api/media/:photoId/original', (req, res) => serveMediaVariant(req, res, 'ORIGINAL'));
+
+app.post('/api/media/:photoId/restore', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req);
+    if (!actorId) {
+      res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const body = (req.body || {}) as { dataUrl?: string };
+    if (!body.dataUrl || !String(body.dataUrl).startsWith('data:image/')) {
+      res.status(400).json({ error: 'dataUrl gambar tidak valid.', code: 'INVALID_MEDIA_PAYLOAD' });
+      return;
+    }
+    const result = queueEngine.restoreMediaAssetBinary(actorId, String(req.params.photoId), String(body.dataUrl));
+    if (!result) {
+      res.status(400).json({ error: 'Gagal memulihkan file gambar.', code: 'RESTORE_FAILED' });
+      return;
+    }
+    broadcastSnapshot('media:uploaded', result.snapshot);
+    res.json({ ok: true, asset: result.asset });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
 
 app.delete('/api/media/:photoId', (req, res) => {
   try {

@@ -10,6 +10,7 @@ import {
   Layers,
   RefreshCw,
   RotateCcw,
+  Share2,
   ShieldAlert,
   Trash2,
   UploadCloud,
@@ -19,6 +20,7 @@ import {
 import {
   EmptyStateCard,
   KpiMetricCard,
+  ModalDialog,
   ReShoesCard,
   ResponsiveSvgChart,
   StatusBadge,
@@ -26,6 +28,7 @@ import {
   type SvgChartDatum,
 } from '../../components/SharedComponents';
 import { useReShoes } from '../../store/ReShoesContext';
+import { shareAllReshoesMediaWithAnyone } from '../../services/googleDriveMedia';
 import type { MediaUploadStatus, SyncDashboardSummary, SyncHealthColor } from '../../types/models';
 import { formatDateTime } from '../../utils/formatters';
 
@@ -80,6 +83,8 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
   const [retryingNow, setRetryingNow] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [confirmShareOpen, setConfirmShareOpen] = useState(false);
+  const [sharingDrive, setSharingDrive] = useState(false);
 
   const loadDashboard = useCallback(
     async (silent = false) => {
@@ -447,10 +452,10 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
             </div>
           </div>
 
-          {!driveStagingStatus.driveConnected && (
+          {!driveStagingStatus.driveConnected ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] p-2.5 text-xs">
               <span className="text-[var(--text-secondary)]">
-                Foto tetap aman tersimpan di storage privat server; hubungkan sesi Google Drive jika ingin mirror folder otomatis.
+                Foto tetap aman tersimpan di server; hubungkan Google Drive agar foto otomatis dicerminkan dan bisa dilihat semua role lewat tautan Drive.
               </span>
               <button
                 type="button"
@@ -461,7 +466,76 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
                 Hubungkan Google Drive
               </button>
             </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--success)]/30 bg-[var(--success-bg)]/50 p-2.5 text-xs">
+              <span className="text-[var(--text-secondary)]">
+                Setiap foto baru yang diunggah ke Google Drive otomatis diberikan akses lihat (baca saja) untuk seluruh tim di aplikasi ini.
+              </span>
+              <button
+                type="button"
+                disabled={sharingDrive}
+                onClick={() => setConfirmShareOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)] hover:opacity-95 disabled:opacity-60"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+                {sharingDrive ? 'Membagikan...' : 'Bagikan Semua Foto Lama'}
+              </button>
+            </div>
           )}
+
+          <ModalDialog
+            open={confirmShareOpen}
+            onClose={() => {
+              if (!sharingDrive) setConfirmShareOpen(false);
+            }}
+            title="Bagikan Akses Foto Google Drive"
+            subtitle="Izin baca saja (Siapa saja yang memiliki tautan) untuk semua file foto ReShoes"
+            maxWidthClass="max-w-md"
+          >
+            <div className="space-y-4 text-xs">
+              <p className="text-[var(--text-secondary)]">
+                Tindakan ini akan memperbarui izin seluruh folder dan file foto sepatu di{' '}
+                <strong className="text-[var(--text-primary)]">RESHOES_STORAGE</strong> pada Google Drive Anda
+                menjadi <strong>hanya lihat (reader)</strong> agar Admin, QC, Teknisi, dan semua anggota tim dapat
+                melihat pratinjau foto di dalam aplikasi tanpa harus login akun Google Owner.
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={sharingDrive}
+                  onClick={() => setConfirmShareOpen(false)}
+                  className="rounded-xl border border-[var(--border-default)] px-4 py-2 font-semibold"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={sharingDrive}
+                  onClick={async () => {
+                    setSharingDrive(true);
+                    try {
+                      const res = await shareAllReshoesMediaWithAnyone();
+                      if (res.ok) {
+                        showToast(
+                          `Akses lihat aktif untuk ${res.sharedCount} foto Drive${res.failedCount > 0 ? ` (${res.failedCount} gagal)` : ''}.`,
+                          res.failedCount > 0 ? 'warning' : 'success'
+                        );
+                        setConfirmShareOpen(false);
+                      } else {
+                        showToast(res.reason || 'Gagal memperbarui izin Google Drive.', 'error');
+                      }
+                    } finally {
+                      setSharingDrive(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-60"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  {sharingDrive ? 'Memproses...' : 'Ya, Bagikan Akses Lihat'}
+                </button>
+              </div>
+            </div>
+          </ModalDialog>
         </ReShoesCard>
 
         <ReShoesCard className="space-y-3">

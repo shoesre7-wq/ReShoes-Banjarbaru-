@@ -1007,13 +1007,18 @@ export function buildAssignmentRecordFields(
   };
 }
 
+function isCloudRenderablePhotoUrl(url: string): boolean {
+  const trimmed = url.trim();
+  return trimmed.startsWith('data:image/') || /^https:\/\//i.test(trimmed);
+}
+
 export function buildPhotoRecordFields(
   photo: { kind: 'WORK'; item: WorkPhoto } | { kind: 'ORDER'; item: OrderPhoto },
   workshopId: string,
   creatorUid: string
 ): Record<string, unknown> | null {
   const dataUrl = String(photo.item.imageDataUrl ?? '');
-  if (!dataUrl || dataUrl.length > MAX_FIRESTORE_PHOTO_CHARS) {
+  if (!dataUrl || !isCloudRenderablePhotoUrl(dataUrl) || dataUrl.length > MAX_FIRESTORE_PHOTO_CHARS) {
     return null;
   }
   if (photo.kind === 'WORK') {
@@ -1075,7 +1080,7 @@ export function buildPhotoRecordShards(
   creatorUid: string
 ): Array<Record<string, unknown>> {
   const dataUrl = String(photo.item.imageDataUrl ?? '');
-  if (!dataUrl) {
+  if (!dataUrl || !isCloudRenderablePhotoUrl(dataUrl)) {
     return [];
   }
 
@@ -3329,7 +3334,9 @@ export async function syncWorkshopStateToFirestore(
   }
 
   // 4. Photos (multi-shard support for multi-MB photos; immutable create; owner-only metadata update)
+  // Skip relative /api/media/... or blob: URLs so Firestore only holds real cloud-renderable images.
   for (const wp of params.state.workPhotos) {
+    if (!isCloudRenderablePhotoUrl(String(wp.imageDataUrl ?? ''))) continue;
     const shards = buildPhotoRecordShards({ kind: 'WORK', item: wp }, workshopId, uid);
     if (shards.length === 0) {
       skippedOversizedPhotos += 1;
@@ -3341,6 +3348,7 @@ export async function syncWorkshopStateToFirestore(
     }
   }
   for (const op of params.state.orderPhotos) {
+    if (!isCloudRenderablePhotoUrl(String(op.imageDataUrl ?? ''))) continue;
     const shards = buildPhotoRecordShards({ kind: 'ORDER', item: op }, workshopId, uid);
     if (shards.length === 0) {
       skippedOversizedPhotos += 1;
@@ -4517,3 +4525,135 @@ export function splitBackupPayloadIntoHttpChunks(
     totalEstimatedBytes,
   };
 }
+
+// ============================================================================
+// REAL-TIME CROSS-ROLE FIRESTORE PHOTO BACKUP & RECOVERY
+// ============================================================================
+
+const photoMissCache = new Map<string, number>();
+const PHOTO_MISS_TTL_MS = 20_000;
+
+/**
+ * Immediately saves a compressed real image (data:image/jpeg;base64,...) into
+ * workshops/{workshopId}/photos/{docId} so every workshop role can recover and
+ * view it across devices, WebViews, container restarts, and Publish deploys,
+ * even when Google Drive is not connected.
+ */
+export async function pushPhotoToFirestoreImmediately(
+  photo:
+    | { kind: 'WORK'; item: WorkPhoto }
+    | { kind: 'ORDER'; item: OrderPhoto },
+  workshopId: string = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): Promise<boolean> {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
+    return false;
+  }
+  const dataUrl = String(photo.item.imageDataUrl ?? '');
+  if (!isCloudRenderablePhotoUrl(dataUrl)) {
+    return false;
+  }
+
+  const shards = buildPhotoRecordShards(photo, workshopId, user.uid);
+  if (shards.length === 0) {
+    return false;
+  }
+
+  try {
+    for (const shard of shards) {
+      const shardId = String(shard.id);
+      const ref = doc(db, 'workshops', workshopId, 'photos', shardId);
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        const prevUrl = String(existing.data()?.imageDataUrl ?? '');
+        if (isCloudRenderablePhotoUrl(prevUrl)) {
+          continue;
+        }
+      }
+      await setDoc(ref, {
+        ...shard,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    const rawId = photo.item.id || photo.item.photoId || '';
+    if (rawId) photoMissCache.delete(rawId);
+    return true;
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded(err);
+    }
+    return false;
+  }
+}
+
+/**
+ * Looks up a photo by ID from workshops/{workshopId}/photos (trying both wp_ and op_ doc IDs)
+ * and reassembles sharded image documents when present. Returns null if missing or not a
+ * real cloud-renderable image URL.
+ */
+export async function fetchPhotoDataUrlFromFirestore(
+  photoId: string,
+  workshopId: string = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): Promise<string | null> {
+  const cleanId = (photoId || '').trim();
+  if (!cleanId) return null;
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
+    return null;
+  }
+  const missAt = photoMissCache.get(cleanId);
+  if (missAt && Date.now() - missAt < PHOTO_MISS_TTL_MS) {
+    return null;
+  }
+
+  const candidateDocIds = Array.from(
+    new Set([
+      toSafeFirestoreId(`op_${cleanId}`, 'op'),
+      toSafeFirestoreId(`wp_${cleanId}`, 'wp'),
+      toSafeFirestoreId(`op_${cleanId}`, 'op').slice(0, 114),
+      toSafeFirestoreId(`wp_${cleanId}`, 'wp').slice(0, 114),
+    ])
+  );
+
+  for (const docId of candidateDocIds) {
+    try {
+      const snap = await getDoc(doc(db, 'workshops', workshopId, 'photos', docId));
+      if (!snap.exists()) continue;
+      const data = snap.data() as Record<string, unknown>;
+      const kind = data.kind === 'ORDER' ? 'ORDER' : 'WORK';
+      const tag = String(kind === 'WORK' ? data.docType ?? '' : data.photoType ?? '');
+      const shardMatch = tag.match(/^SHARD:0:(\d+)$/);
+      if (shardMatch) {
+        const total = Number.parseInt(shardMatch[1], 10);
+        const parts: string[] = [String(data.imageDataUrl ?? '')];
+        for (let i = 1; i < total; i += 1) {
+          const partSnap = await getDoc(doc(db, 'workshops', workshopId, 'photos', `${docId}__s${i}`));
+          if (partSnap.exists()) {
+            parts.push(String(partSnap.data()?.imageDataUrl ?? ''));
+          }
+        }
+        const joined = parts.join('');
+        if (isCloudRenderablePhotoUrl(joined)) {
+          photoMissCache.delete(cleanId);
+          return joined;
+        }
+        continue;
+      }
+      const url = String(data.imageDataUrl ?? '');
+      if (isCloudRenderablePhotoUrl(url)) {
+        photoMissCache.delete(cleanId);
+        return url;
+      }
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaExceeded(err);
+        return null;
+      }
+    }
+  }
+
+  photoMissCache.set(cleanId, Date.now());
+  return null;
+}
+

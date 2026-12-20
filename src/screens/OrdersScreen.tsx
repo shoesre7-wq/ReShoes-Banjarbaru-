@@ -350,7 +350,18 @@ export const OrdersScreen: React.FC = () => {
   // Edit Shoe Stages Modal state
   const [stageModalShoe, setStageModalShoe] = useState<Shoe | null>(null);
   const [stageDrafts, setStageDrafts] = useState<
-    Array<ShoeStageEditItem & { keyId: string; status: AssignmentStatus; lockedApproved: boolean }>
+    Array<
+      ShoeStageEditItem & {
+        keyId: string;
+        status: AssignmentStatus;
+        lockedApproved: boolean;
+        wageMode: 'FIXED_AMOUNT' | 'PERCENT_OF_PRICE';
+        wagePercent: number;
+        basePriceRp: number;
+        editingWage: boolean;
+        wageDirty: boolean;
+      }
+    >
   >([]);
   const [savingShoeStages, setSavingShoeStages] = useState(false);
   const [visibleOrderLimit, setVisibleOrderLimit] = useState(30);
@@ -1030,23 +1041,51 @@ export const OrdersScreen: React.FC = () => {
         .sort((a, b) => a.stageOrder - b.stageOrder);
       setStageModalShoe(shoe);
       setStageDrafts(
-        shoeAssignments.map((a) => ({
-          keyId: a.id,
-          id: a.id,
-          serviceCode: a.serviceCode,
-          serviceName: a.serviceName,
-          stageCode: a.stageCode,
-          stageName: a.stageName,
-          requiredSkill: a.requiredSkill,
-          estimatedMinutes: a.estimatedMinutes,
-          wageSnapshotRp: a.wageSnapshotRp,
-          requireQc: a.requireQc,
-          requirePhotoBefore: a.requirePhotoBefore,
-          requirePhotoProcess: a.requirePhotoProcess,
-          requirePhotoAfter: a.requirePhotoAfter,
-          status: a.status,
-          lockedApproved: a.status === 'APPROVED',
-        }))
+        shoeAssignments.map((a) => {
+          const lineMatch = shoe.serviceLines?.find(
+            (l) =>
+              l.serviceCode === a.serviceCode &&
+              (!a.templateId || !l.templateId || l.templateId === a.templateId)
+          );
+          const basePriceRp = Math.max(
+            0,
+            Math.round(a.serviceLinePriceRp ?? lineMatch?.posPriceRp ?? shoe.posPriceRp ?? 0)
+          );
+          const isPercent =
+            a.wageSourceMode === 'PERCENT_OF_PRICE' ||
+            (a.wagePercentSnapshot !== undefined && a.wagePercentSnapshot !== null && a.wagePercentSnapshot > 0);
+          const wagePercent =
+            a.wagePercentSnapshot !== undefined && a.wagePercentSnapshot !== null && Number.isFinite(a.wagePercentSnapshot)
+              ? Math.round(a.wagePercentSnapshot * 100) / 100
+              : basePriceRp > 0
+                ? Math.round((a.wageSnapshotRp / basePriceRp) * 10000) / 100
+                : 0;
+          return {
+            keyId: a.id,
+            id: a.id,
+            serviceCode: a.serviceCode,
+            serviceName: a.serviceName,
+            stageCode: a.stageCode,
+            stageName: a.stageName,
+            requiredSkill: a.requiredSkill,
+            estimatedMinutes: a.estimatedMinutes,
+            wageSnapshotRp: a.wageSnapshotRp,
+            wageSourceMode: a.wageSourceMode,
+            wagePercentSnapshot: a.wagePercentSnapshot ?? null,
+            serviceLinePriceRp: basePriceRp,
+            requireQc: a.requireQc,
+            requirePhotoBefore: a.requirePhotoBefore,
+            requirePhotoProcess: a.requirePhotoProcess,
+            requirePhotoAfter: a.requirePhotoAfter,
+            status: a.status,
+            lockedApproved: a.status === 'APPROVED',
+            wageMode: isPercent ? 'PERCENT_OF_PRICE' : 'FIXED_AMOUNT',
+            wagePercent,
+            basePriceRp,
+            editingWage: false,
+            wageDirty: false,
+          };
+        })
       );
     },
     [state.assignments]
@@ -1055,6 +1094,10 @@ export const OrdersScreen: React.FC = () => {
   const addDraftShoeStage = () => {
     if (!stageModalShoe) return;
     const nextIdx = stageDrafts.length + 1;
+    const defaultBasePrice = Math.max(0, Math.round(stageModalShoe.posPriceRp ?? 0));
+    const defaultWageRp = 20_000;
+    const defaultPct =
+      defaultBasePrice > 0 ? Math.round((defaultWageRp / defaultBasePrice) * 10000) / 100 : 0;
     setStageDrafts((prev) => [
       ...prev,
       {
@@ -1065,13 +1108,21 @@ export const OrdersScreen: React.FC = () => {
         stageName: `Tahap Tambahan ${nextIdx}`,
         requiredSkill: stageModalShoe.serviceCode,
         estimatedMinutes: 20,
-        wageSnapshotRp: 20_000,
+        wageSnapshotRp: defaultWageRp,
+        wageSourceMode: 'FIXED_AMOUNT',
+        wagePercentSnapshot: null,
+        serviceLinePriceRp: defaultBasePrice,
         requireQc: true,
         requirePhotoBefore: false,
         requirePhotoProcess: false,
         requirePhotoAfter: true,
         status: 'LOCKED',
         lockedApproved: false,
+        wageMode: 'FIXED_AMOUNT',
+        wagePercent: defaultPct,
+        basePriceRp: defaultBasePrice,
+        editingWage: false,
+        wageDirty: true,
       },
     ]);
   };
@@ -1106,20 +1157,37 @@ export const OrdersScreen: React.FC = () => {
     }
     setSavingShoeStages(true);
     try {
-      const payload: ShoeStageEditItem[] = stageDrafts.map((s) => ({
-        id: s.id,
-        serviceCode: s.serviceCode,
-        serviceName: s.serviceName,
-        stageCode: s.stageCode,
-        stageName: s.stageName.trim() || 'Tahap Pengerjaan',
-        requiredSkill: s.requiredSkill,
-        estimatedMinutes: Math.max(5, s.estimatedMinutes || 15),
-        wageSnapshotRp: Math.max(0, s.wageSnapshotRp || 0),
-        requireQc: Boolean(s.requireQc),
-        requirePhotoBefore: Boolean(s.requirePhotoBefore),
-        requirePhotoProcess: Boolean(s.requirePhotoProcess),
-        requirePhotoAfter: Boolean(s.requirePhotoAfter),
-      }));
+      const payload: ShoeStageEditItem[] = stageDrafts.map((s) => {
+        const shouldSendWageOverride = s.wageDirty || !s.id;
+        const computedWageRp =
+          s.wageMode === 'PERCENT_OF_PRICE'
+            ? Math.max(0, Math.round((Math.max(0, s.basePriceRp) * Math.max(0, Math.min(100, s.wagePercent))) / 100))
+            : Math.max(0, Math.round(s.wageSnapshotRp || 0));
+        return {
+          id: s.id,
+          serviceCode: s.serviceCode,
+          serviceName: s.serviceName,
+          stageCode: s.stageCode,
+          stageName: s.stageName.trim() || 'Tahap Pengerjaan',
+          requiredSkill: s.requiredSkill,
+          estimatedMinutes: Math.max(5, s.estimatedMinutes || 15),
+          wageSnapshotRp: shouldSendWageOverride ? computedWageRp : Math.max(0, s.wageSnapshotRp || 0),
+          ...(shouldSendWageOverride
+            ? {
+                wageSourceMode: s.wageMode,
+                wagePercentSnapshot:
+                  s.wageMode === 'PERCENT_OF_PRICE'
+                    ? Math.max(0, Math.min(100, Math.round(s.wagePercent * 100) / 100))
+                    : null,
+                serviceLinePriceRp: Math.max(0, Math.round(s.basePriceRp || 0)),
+              }
+            : {}),
+          requireQc: Boolean(s.requireQc),
+          requirePhotoBefore: Boolean(s.requirePhotoBefore),
+          requirePhotoProcess: Boolean(s.requirePhotoProcess),
+          requirePhotoAfter: Boolean(s.requirePhotoAfter),
+        };
+      });
       const res = await updateShoeStages(stageModalShoe.id, payload);
       if (res.ok) {
         setStageModalShoe(null);
@@ -1343,8 +1411,9 @@ export const OrdersScreen: React.FC = () => {
     }
 
     const urgencyRank: Record<string, number> = {
-      OVERDUE: 4,
-      CRITICAL: 3,
+      OVERDUE: 5,
+      CRITICAL: 4,
+      NEAR_DEADLINE: 3,
       WARNING: 2,
       ON_HOLD: 1,
       NORMAL: 0,
@@ -1360,7 +1429,9 @@ export const OrdersScreen: React.FC = () => {
           const payBadge = getStatusToneAndLabel(order.paymentStatus);
           const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
           const isPartner = order.entityType === 'PARTNER';
-          const worstShoeUrgency = orderShoes.reduce<'NORMAL' | 'WARNING' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD'>(
+          const worstShoeUrgency = orderShoes.reduce<
+            'NORMAL' | 'WARNING' | 'NEAR_DEADLINE' | 'CRITICAL' | 'OVERDUE' | 'ON_HOLD'
+          >(
             (acc, s) => {
               if (s.status === 'COMPLETED') return acc;
               const info = formatLiveCountdown(
@@ -1370,7 +1441,8 @@ export const OrdersScreen: React.FC = () => {
                 state.settings.deadlineWarningHours,
                 state.settings.deadlineCriticalHours,
                 false,
-                state.settings.slaIncludeHoldTime
+                state.settings.slaIncludeHoldTime,
+                state.settings.deadlineNearHours
               );
               return urgencyRank[info.urgency] > urgencyRank[acc] ? info.urgency : acc;
             },
@@ -1440,7 +1512,8 @@ export const OrdersScreen: React.FC = () => {
                     state.settings.deadlineWarningHours,
                     state.settings.deadlineCriticalHours,
                     shoe.status === 'COMPLETED',
-                    state.settings.slaIncludeHoldTime
+                    state.settings.slaIncludeHoldTime,
+                    state.settings.deadlineNearHours
                   );
                   const shoeCardTheme = getDeadlineCardTheme(
                     shoeDeadline.urgency,
@@ -1453,6 +1526,7 @@ export const OrdersScreen: React.FC = () => {
                       className={`flex flex-col gap-2 rounded-xl border px-2.5 py-2 text-xs sm:flex-row sm:items-center sm:justify-between ${
                         shoeDeadline.urgency === 'OVERDUE' ||
                         shoeDeadline.urgency === 'CRITICAL' ||
+                        shoeDeadline.urgency === 'NEAR_DEADLINE' ||
                         shoeDeadline.urgency === 'WARNING' ||
                         shoeDeadline.urgency === 'ON_HOLD'
                           ? shoeCardTheme.cardClass
@@ -1469,6 +1543,7 @@ export const OrdersScreen: React.FC = () => {
                             deadlineMillis={shoe.deadlineMillis}
                             queueStatus={shoe.queueStatus}
                             warningHours={state.settings.deadlineWarningHours}
+                            nearHours={state.settings.deadlineNearHours}
                             criticalHours={state.settings.deadlineCriticalHours}
                             isCompleted={shoe.status === 'COMPLETED'}
                             slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
@@ -1741,6 +1816,7 @@ export const OrdersScreen: React.FC = () => {
     state.inventoryItems,
     state.printerSettings,
     state.settings.deadlineCriticalHours,
+    state.settings.deadlineNearHours,
     state.settings.deadlineWarningHours,
     state.settings.slaIncludeHoldTime,
     submitStage,
@@ -3739,7 +3815,7 @@ export const OrdersScreen: React.FC = () => {
         open={Boolean(stageModalShoe)}
         onClose={() => setStageModalShoe(null)}
         title={`Atur Tahapan Sepatu • ${stageModalShoe?.queueCode || stageModalShoe?.shoeCode || ''}`}
-        subtitle="Tambah tahap baru, ubah upah/estimasi, atur urutan, atau hapus tahap yang belum QC Approved"
+        subtitle="Atur ulang upah (nominal atau % harga), estimasi, urutan, atau tambah/hapus tahapan"
         maxWidthClass="max-w-2xl"
       >
         {stageModalShoe && (
@@ -3750,7 +3826,11 @@ export const OrdersScreen: React.FC = () => {
                   {stageModalShoe.brand} {stageModalShoe.model} ({stageDrafts.length} Tahap)
                 </div>
                 <div className="text-[11px] text-[var(--text-secondary)]">
-                  Total Upah Tahapan:{' '}
+                  Harga Sepatu:{' '}
+                  <strong className="font-mono-num text-[var(--text-primary)]">
+                    {formatRupiah(stageModalShoe.posPriceRp)}
+                  </strong>
+                  {' • '}Total Upah Tahapan:{' '}
                   <strong className="font-mono-num text-[var(--success)]">
                     {formatRupiah(stageDrafts.reduce((sum, s) => sum + (s.wageSnapshotRp || 0), 0))}
                   </strong>
@@ -3767,118 +3847,328 @@ export const OrdersScreen: React.FC = () => {
             </div>
 
             <div className="space-y-2.5">
-              {stageDrafts.map((st, idx) => (
-                <div
-                  key={st.keyId}
-                  className={`space-y-2 rounded-xl border p-3 ${
-                    st.lockedApproved
-                      ? 'border-[var(--success)]/40 bg-[var(--success-bg)]/25'
-                      : 'border-[var(--border-default)] bg-[var(--surface-secondary)]'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--text-inverted)]">
-                        Tahap #{idx + 1}
-                      </span>
-                      <StatusBadge
-                        label={st.lockedApproved ? 'Selesai QC · Terkunci' : ASSIGNMENT_STATUS_LABELS[st.status]}
-                        tone={st.lockedApproved ? 'success' : 'info'}
-                      />
-                    </div>
-                    {st.lockedApproved ? (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--success)]">
-                        <Lock className="h-3 w-3" />
-                        Upah Sudah Masuk Payroll
-                      </span>
-                    ) : (
-                      <div className="flex items-center gap-1">
+              {stageDrafts.map((st, idx) => {
+                const renderWageConfigurator = () => (
+                  <div className="space-y-2 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-[var(--text-secondary)]">Metode Upah Teknisi</span>
+                      <div className="inline-flex overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] p-0.5 text-[10px] font-bold">
                         <button
                           type="button"
-                          disabled={idx === 0 || Boolean(stageDrafts[idx - 1]?.lockedApproved)}
-                          onClick={() => moveEditableStage(idx, -1)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
-                          title="Naikkan urutan"
+                          onClick={() =>
+                            setStageDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, wageMode: 'FIXED_AMOUNT', wageDirty: true }
+                                  : row
+                              )
+                            )
+                          }
+                          className={`rounded-md px-2.5 py-1 transition-colors ${
+                            st.wageMode === 'FIXED_AMOUNT'
+                              ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
                         >
-                          <ArrowUp className="h-3.5 w-3.5" />
+                          Nominal (Rp)
                         </button>
                         <button
                           type="button"
-                          disabled={idx === stageDrafts.length - 1 || Boolean(stageDrafts[idx + 1]?.lockedApproved)}
-                          onClick={() => moveEditableStage(idx, 1)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
-                          title="Turunkan urutan"
+                          onClick={() =>
+                            setStageDrafts((prev) =>
+                              prev.map((row, i) => {
+                                if (i !== idx) return row;
+                                const nextBase =
+                                  row.basePriceRp > 0
+                                    ? row.basePriceRp
+                                    : Math.max(0, Math.round(stageModalShoe.posPriceRp ?? 0));
+                                const nextPct =
+                                  row.wageMode === 'PERCENT_OF_PRICE'
+                                    ? row.wagePercent
+                                    : nextBase > 0
+                                      ? Math.round((row.wageSnapshotRp / nextBase) * 10000) / 100
+                                      : row.wagePercent;
+                                const computedRp = Math.max(0, Math.round((nextBase * nextPct) / 100));
+                                return {
+                                  ...row,
+                                  wageMode: 'PERCENT_OF_PRICE',
+                                  basePriceRp: nextBase,
+                                  wagePercent: nextPct,
+                                  wageSnapshotRp: computedRp,
+                                  wageDirty: true,
+                                };
+                              })
+                            )
+                          }
+                          className={`rounded-md px-2.5 py-1 transition-colors ${
+                            st.wageMode === 'PERCENT_OF_PRICE'
+                              ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
                         >
-                          <ArrowDown className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={stageDrafts.length <= 1}
-                          onClick={() => removeDraftStage(idx)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--error)]/30 bg-[var(--surface-primary)] text-[var(--error)] disabled:opacity-35"
-                          title="Hapus tahap"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          Persentase (%)
                         </button>
                       </div>
-                    )}
-                  </div>
-
-                  {st.lockedApproved ? (
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-bold">
-                        {st.stageName} ({SERVICE_CODE_LABELS[st.serviceCode]})
-                      </span>
-                      <span className="font-mono-num font-bold text-[var(--success)]">
-                        {formatRupiah(st.wageSnapshotRp)} • {st.estimatedMinutes} mnt
-                      </span>
                     </div>
-                  ) : (
-                    <>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-                        <div className="sm:col-span-2">
-                          <label className="mb-1 block text-[11px] font-bold">Nama Tahap</label>
-                          <input
-                            type="text"
-                            required
-                            value={st.stageName}
-                            onChange={(e) =>
-                              setStageDrafts((prev) =>
-                                prev.map((row, i) => (i === idx ? { ...row, stageName: e.target.value } : row))
-                              )
-                            }
-                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                          />
-                        </div>
+
+                    {st.wageMode === 'FIXED_AMOUNT' ? (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 sm:items-end">
                         <div>
-                          <label className="mb-1 block text-[11px] font-bold">Upah Teknisi (Rp)</label>
+                          <label className="mb-1 block text-[11px] font-bold">Nominal Upah (Rp)</label>
                           <NumericInput
                             min={0}
                             emptyFallback={0}
                             value={st.wageSnapshotRp}
                             onChange={(val) =>
                               setStageDrafts((prev) =>
-                                prev.map((row, i) => (i === idx ? { ...row, wageSnapshotRp: val } : row))
+                                prev.map((row, i) =>
+                                  i === idx
+                                    ? {
+                                        ...row,
+                                        wageSnapshotRp: val,
+                                        wagePercent:
+                                          row.basePriceRp > 0
+                                            ? Math.round((val / row.basePriceRp) * 10000) / 100
+                                            : row.wagePercent,
+                                        wageDirty: true,
+                                      }
+                                    : row
+                                )
                               )
                             }
-                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5"
                           />
                         </div>
-                        <div>
-                          <label className="mb-1 block text-[11px] font-bold">Estimasi (Menit)</label>
-                          <NumericInput
-                            min={5}
-                            emptyFallback={15}
-                            value={st.estimatedMinutes}
-                            onChange={(val) =>
-                              setStageDrafts((prev) =>
-                                prev.map((row, i) => (i === idx ? { ...row, estimatedMinutes: val } : row))
-                              )
-                            }
-                            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
-                          />
+                        <div className="pb-1.5 text-[11px] text-[var(--text-muted)]">
+                          {st.basePriceRp > 0 ? (
+                            <>
+                              Setara{' '}
+                              <strong className="font-mono-num text-[var(--text-primary)]">
+                                {Math.round((st.wageSnapshotRp / st.basePriceRp) * 10000) / 100}%
+                              </strong>{' '}
+                              dari harga {formatRupiah(st.basePriceRp)}
+                            </>
+                          ) : (
+                            'Menggunakan tarif nominal tetap'
+                          )}
                         </div>
                       </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block text-[11px] font-bold">Persentase Upah (%)</label>
+                            <NumericInput
+                              min={0}
+                              max={100}
+                              allowDecimal
+                              emptyFallback={0}
+                              value={st.wagePercent}
+                              onChange={(val) =>
+                                setStageDrafts((prev) =>
+                                  prev.map((row, i) => {
+                                    if (i !== idx) return row;
+                                    const clamped = Math.max(0, Math.min(100, val));
+                                    return {
+                                      ...row,
+                                      wagePercent: clamped,
+                                      wageSnapshotRp: Math.max(0, Math.round((row.basePriceRp * clamped) / 100)),
+                                      wageDirty: true,
+                                    };
+                                  })
+                                )
+                              }
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[11px] font-bold">Harga Dasar Layanan (Rp)</label>
+                            <NumericInput
+                              min={0}
+                              emptyFallback={0}
+                              value={st.basePriceRp}
+                              onChange={(val) =>
+                                setStageDrafts((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? {
+                                          ...row,
+                                          basePriceRp: val,
+                                          wageSnapshotRp: Math.max(0, Math.round((val * row.wagePercent) / 100)),
+                                          wageDirty: true,
+                                        }
+                                      : row
+                                  )
+                                )
+                              }
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5"
+                            />
+                          </div>
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">
+                          Hasil perhitungan:{' '}
+                          <strong className="font-mono-num text-[var(--success)]">
+                            {formatRupiah(st.wageSnapshotRp)}
+                          </strong>{' '}
+                          <span className="text-[var(--text-muted)]">
+                            ({st.wagePercent}% × {formatRupiah(st.basePriceRp)})
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+
+                return (
+                  <div
+                    key={st.keyId}
+                    className={`space-y-2 rounded-xl border p-3 ${
+                      st.lockedApproved
+                        ? 'border-[var(--success)]/40 bg-[var(--success-bg)]/25'
+                        : 'border-[var(--border-default)] bg-[var(--surface-secondary)]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono-num rounded-md bg-[var(--primary)] px-2 py-0.5 text-[10px] font-extrabold text-[var(--text-inverted)]">
+                          Tahap #{idx + 1}
+                        </span>
+                        <StatusBadge
+                          label={st.lockedApproved ? 'Selesai QC · Payroll' : ASSIGNMENT_STATUS_LABELS[st.status]}
+                          tone={st.lockedApproved ? 'success' : 'info'}
+                        />
+                        {st.lockedApproved && st.wageDirty && (
+                          <StatusBadge label="Diubah" tone="warning" />
+                        )}
+                      </div>
+                      {st.lockedApproved ? (
+                        <div className="flex items-center gap-2">
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[var(--success)]">
+                            <Lock className="h-3 w-3" />
+                            Tersinkron Payroll
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setStageDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, editingWage: !row.editingWage } : row
+                                )
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1 text-[10px] font-bold text-[var(--text-primary)] hover:border-[var(--primary)]"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            {st.editingWage ? 'Tutup Edit' : 'Edit Upah'}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={idx === 0 || Boolean(stageDrafts[idx - 1]?.lockedApproved)}
+                            onClick={() => moveEditableStage(idx, -1)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
+                            title="Naikkan urutan"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === stageDrafts.length - 1 || Boolean(stageDrafts[idx + 1]?.lockedApproved)}
+                            onClick={() => moveEditableStage(idx, 1)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] disabled:opacity-35"
+                            title="Turunkan urutan"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={stageDrafts.length <= 1}
+                            onClick={() => removeDraftStage(idx)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--error)]/30 bg-[var(--surface-primary)] text-[var(--error)] disabled:opacity-35"
+                            title="Hapus tahap"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {st.lockedApproved ? (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-bold">
+                            {st.stageName} ({SERVICE_CODE_LABELS[st.serviceCode]})
+                          </span>
+                          <span className="font-mono-num font-bold text-[var(--success)]">
+                            {formatRupiah(st.wageSnapshotRp)}
+                            <span className="ml-1 font-normal text-[var(--text-secondary)]">
+                              ({st.wageMode === 'PERCENT_OF_PRICE' ? `${st.wagePercent}%` : 'Nominal'})
+                            </span>
+                            {' • '}
+                            {st.estimatedMinutes} mnt
+                          </span>
+                        </div>
+                        {st.editingWage && (
+                          <div className="space-y-2 pt-1">
+                            {renderWageConfigurator()}
+                            <div className="flex flex-wrap items-end justify-between gap-2">
+                              <div className="w-36">
+                                <label className="mb-1 block text-[11px] font-bold">Estimasi (Menit)</label>
+                                <NumericInput
+                                  min={5}
+                                  emptyFallback={15}
+                                  value={st.estimatedMinutes}
+                                  onChange={(val) =>
+                                    setStageDrafts((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, estimatedMinutes: val } : row))
+                                    )
+                                  }
+                                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                                />
+                              </div>
+                              <p className="flex-1 text-[10px] leading-snug text-[var(--text-secondary)]">
+                                Simpan perubahan di bawah untuk otomatis menyinkronkan upah teknisi &amp; total Payroll terkait.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <div className="sm:col-span-2">
+                            <label className="mb-1 block text-[11px] font-bold">Nama Tahap</label>
+                            <input
+                              type="text"
+                              required
+                              value={st.stageName}
+                              onChange={(e) =>
+                                setStageDrafts((prev) =>
+                                  prev.map((row, i) => (i === idx ? { ...row, stageName: e.target.value } : row))
+                                )
+                              }
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[11px] font-bold">Estimasi (Menit)</label>
+                            <NumericInput
+                              min={5}
+                              emptyFallback={15}
+                              value={st.estimatedMinutes}
+                              onChange={(val) =>
+                                setStageDrafts((prev) =>
+                                  prev.map((row, i) => (i === idx ? { ...row, estimatedMinutes: val } : row))
+                                )
+                              }
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                            />
+                          </div>
+                        </div>
+
+                        {renderWageConfigurator()}
 
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                         <div>
@@ -3980,10 +4270,11 @@ export const OrdersScreen: React.FC = () => {
                           Foto After
                         </label>
                       </div>
-                    </>
-                  )}
-                </div>
-              ))}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             <div className="flex justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
@@ -4061,6 +4352,7 @@ export const OrdersScreen: React.FC = () => {
                             deadlineMillis={shoe.deadlineMillis}
                             queueStatus={shoe.queueStatus}
                             warningHours={state.settings.deadlineWarningHours}
+                            nearHours={state.settings.deadlineNearHours}
                             criticalHours={state.settings.deadlineCriticalHours}
                             isCompleted={shoe.status === 'COMPLETED'}
                             slaIncludeHoldTime={state.settings.slaIncludeHoldTime}

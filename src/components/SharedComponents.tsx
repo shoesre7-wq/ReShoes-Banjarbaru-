@@ -588,9 +588,10 @@ const FullScreenPhotoViewer: React.FC<{
   thumbnailUrl?: string | null;
   mediumUrl?: string | null;
   originalUrl?: string | null;
+  driveFileId?: string | null;
   caption?: string;
   onClose: () => void;
-}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, caption, onClose }) => {
+}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, driveFileId, caption, onClose }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
@@ -763,6 +764,7 @@ const FullScreenPhotoViewer: React.FC<{
             thumbnailUrl={thumbnailUrl}
             mediumUrl={mediumUrl}
             originalUrl={originalUrl}
+            driveFileId={driveFileId}
             variant="ORIGINAL"
             transparentBackground
             alt={caption || 'Dokumentasi'}
@@ -784,13 +786,14 @@ export const FullScreenPhotoModal: React.FC<{
   thumbnailUrl?: string | null;
   mediumUrl?: string | null;
   originalUrl?: string | null;
+  driveFileId?: string | null;
   caption?: string;
   onClose: () => void;
-}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, caption, onClose }) => {
-  const hasMedia = Boolean(imageUrl || photoId || originalUrl || mediumUrl || thumbnailUrl);
+}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, driveFileId, caption, onClose }) => {
+  const hasMedia = Boolean(imageUrl || photoId || originalUrl || mediumUrl || thumbnailUrl || driveFileId);
   if (!hasMedia) return null;
 
-  const viewerKey = `${photoId ?? ''}|${originalUrl ?? ''}|${mediumUrl ?? ''}|${thumbnailUrl ?? ''}|${imageUrl ?? ''}`;
+  const viewerKey = `${photoId ?? ''}|${originalUrl ?? ''}|${mediumUrl ?? ''}|${thumbnailUrl ?? ''}|${driveFileId ?? ''}|${imageUrl ?? ''}`;
   const content = (
     <FullScreenPhotoViewer
       key={viewerKey}
@@ -799,6 +802,7 @@ export const FullScreenPhotoModal: React.FC<{
       thumbnailUrl={thumbnailUrl}
       mediumUrl={mediumUrl}
       originalUrl={originalUrl}
+      driveFileId={driveFileId}
       caption={caption}
       onClose={onClose}
     />
@@ -897,6 +901,7 @@ export const LiveDeadlineBadge: React.FC<{
   deadlineMillis: number;
   queueStatus?: ShoeQueueStatus | string;
   warningHours?: number;
+  nearHours?: number;
   criticalHours?: number;
   isCompleted?: boolean;
   slaIncludeHoldTime?: boolean;
@@ -906,7 +911,8 @@ export const LiveDeadlineBadge: React.FC<{
     deadlineMillis,
     queueStatus,
     warningHours = 120,
-    criticalHours = 72,
+    nearHours = 72,
+    criticalHours = 24,
     isCompleted = false,
     slaIncludeHoldTime,
     nowMillis: externalNowMillis,
@@ -927,13 +933,16 @@ export const LiveDeadlineBadge: React.FC<{
       queueStatus,
       warningHours,
       criticalHours,
-      isCompleted
+      isCompleted,
+      slaIncludeHoldTime,
+      nearHours
     );
 
     const styleMap: Record<DeadlineUrgency, string> = {
       NORMAL: 'border-[var(--success)]/30 bg-[var(--success-bg)] text-[var(--success)]',
-      WARNING: 'border-[var(--warning)]/35 bg-[var(--warning-bg)] text-[var(--warning)]',
-      CRITICAL: 'border-[var(--error)]/40 bg-[var(--error-bg)] text-[var(--error)] animate-pulse',
+      WARNING: 'border-amber-500/45 bg-amber-500/15 text-amber-700 dark:text-amber-300',
+      NEAR_DEADLINE: 'border-orange-500/50 bg-orange-500/15 text-orange-700 dark:text-orange-300',
+      CRITICAL: 'border-[var(--error)]/45 bg-[var(--error-bg)] text-[var(--error)] animate-pulse',
       OVERDUE: 'border-[var(--error)]/60 bg-[var(--error-bg)] text-[var(--error)]',
       ON_HOLD: 'border-[var(--info)]/35 bg-[var(--info-bg)] text-[var(--info)]',
     };
@@ -947,6 +956,15 @@ export const LiveDeadlineBadge: React.FC<{
             ? CheckCircle2
             : Clock;
 
+    const tierLabel =
+      info.urgency === 'CRITICAL'
+        ? 'Deadline'
+        : info.urgency === 'NEAR_DEADLINE'
+          ? 'Mendekati Deadline'
+          : info.urgency === 'WARNING'
+            ? 'Perhatian'
+            : undefined;
+
     return (
       <span
         className={`font-mono-num inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-bold ${styleMap[info.urgency]}`}
@@ -955,7 +973,7 @@ export const LiveDeadlineBadge: React.FC<{
             ? slaIncludeHoldTime
               ? 'Kebijakan SLA: waktu hold tetap dihitung'
               : 'Kebijakan SLA: waktu hold dikecualikan dari SLA'
-            : undefined
+            : tierLabel
         }
       >
         <Icon className="h-3 w-3 shrink-0" />

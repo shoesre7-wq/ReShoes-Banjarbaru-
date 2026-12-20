@@ -219,7 +219,9 @@ async function supabaseRestFetch<T>(
   const endpoint = new URL(`/rest/v1/${cfg.tableName}${pathAndQuery}`, cfg.baseUrl);
   const headers = new Headers(init.headers);
   headers.set('apikey', cfg.serviceKey);
-  headers.set('Authorization', `Bearer ${cfg.serviceKey}`);
+  if (!cfg.serviceKey.startsWith('sb_')) {
+    headers.set('Authorization', `Bearer ${cfg.serviceKey}`);
+  }
   if (!headers.has('Content-Type') && init.body) {
     headers.set('Content-Type', 'application/json');
   }

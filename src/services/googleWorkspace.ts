@@ -81,23 +81,80 @@ export function getGoogleWorkspaceSession(): GoogleWorkspaceSessionInfo {
   };
 }
 
+function isNativeApkWebView(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return (
+    host === 'appassets.androidplatform.net' ||
+    window.location.protocol === 'file:' ||
+    Boolean((window as unknown as { __RESHOES_NATIVE_APK__?: boolean }).__RESHOES_NATIVE_APK__) ||
+    Boolean((window as unknown as { __RESHOES_GOOGLE_AUTH_BRIDGE__?: unknown }).__RESHOES_GOOGLE_AUTH_BRIDGE__)
+  );
+}
+
+function formatWorkspaceSignInError(err: unknown): Error {
+  const code = (err as { code?: string })?.code ?? '';
+  const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  if (code === 'auth/unauthorized-domain') {
+    return new Error(
+      `Domain aplikasi (${host || 'ini'}) belum terdaftar di Authorized Domains Firebase Authentication.`
+    );
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return new Error('Popup koneksi Google Drive ditutup sebelum selesai. Silakan coba lagi.');
+  }
+  if (code === 'auth/popup-blocked') {
+    return new Error('Browser memblokir popup Google Drive. Izinkan popup untuk situs ini lalu coba lagi.');
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return new Error('Login Google belum diaktifkan di Firebase Authentication project ini.');
+  }
+  if (
+    code === 'auth/invalid-action' ||
+    code === 'auth/internal-error' ||
+    /requested action is invalid|bad-request|disallowed_useragent/i.test(rawMsg)
+  ) {
+    return new Error(
+      'Koneksi Google Drive ditolak oleh popup/WebView browser. Buka https://reshoesbanjarbaru.ai.studio langsung di Chrome/Safari (bukan WebView dalam aplikasi), izinkan popup, lalu hubungkan ulang Google Drive.'
+    );
+  }
+  if (code === 'auth/network-request-failed') {
+    return new Error('Koneksi internet diperlukan untuk menghubungkan Google Drive.');
+  }
+  if (err instanceof Error) return err;
+  return new Error('Gagal menghubungkan akun Google Drive.');
+}
+
 export async function signInWithGoogleWorkspace(): Promise<GoogleWorkspaceSessionInfo> {
+  if (isNativeApkWebView()) {
+    throw new Error(
+      'Koneksi Google Drive OAuth tidak dapat dijalankan langsung di WebView APK Android. Buka https://reshoesbanjarbaru.ai.studio di Chrome (atau aplikasi Web PWA) untuk menghubungkan Google Drive. Data dan foto workshop tetap tersinkron otomatis ke server & Cloud Firestore di dalam APK.'
+    );
+  }
+
   const provider = new GoogleAuthProvider();
   WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
   const currentEmail = auth.currentUser?.email?.trim();
-  if (currentEmail) {
-    provider.setCustomParameters({ login_hint: currentEmail });
-  }
+  provider.setCustomParameters({
+    prompt: 'select_account',
+    ...(currentEmail ? { login_hint: currentEmail } : {}),
+  });
 
-  const result = await signInWithPopup(auth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  const token = credential?.accessToken ?? null;
-  if (!token) {
-    throw new Error('Token akses Google Workspace tidak diterima dari popup OAuth.');
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const token = credential?.accessToken ?? null;
+    if (!token) {
+      throw new Error('Token akses Google Workspace tidak diterima dari popup OAuth.');
+    }
+    memoryAccessToken = token;
+    notifyWorkspaceTokenChanged();
+    return getGoogleWorkspaceSession();
+  } catch (err) {
+    throw formatWorkspaceSignInError(err);
   }
-  memoryAccessToken = token;
-  notifyWorkspaceTokenChanged();
-  return getGoogleWorkspaceSession();
 }
 
 export async function signOutGoogleWorkspace(): Promise<void> {

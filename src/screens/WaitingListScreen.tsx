@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bell, Clock, ListChecks, Loader2, PauseCircle, PlayCircle, Search, Wrench } from 'lucide-react';
+import { Bell, Camera, Clock, ListChecks, Loader2, PauseCircle, PlayCircle, Search, Wrench } from 'lucide-react';
 import {
   EmptyStateCard,
   FilterChipRow,
+  FullScreenPhotoModal,
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
@@ -11,8 +12,9 @@ import {
   StatusBadge,
   TransitionFlagDot,
 } from '../components/SharedComponents';
+import { SmartMediaImage } from '../components/SmartMediaImage';
 import { useReShoes } from '../store/ReShoesContext';
-import { SERVICE_CODE_LABELS, ServiceCode, Shoe } from '../types/models';
+import { OrderPhoto, SERVICE_CODE_LABELS, ServiceCode, Shoe, WorkPhoto } from '../types/models';
 import { formatDate, formatLiveCountdown, formatRupiah, getDeadlineCardTheme } from '../utils/formatters';
 
 export const WaitingListScreen: React.FC = () => {
@@ -24,6 +26,15 @@ export const WaitingListScreen: React.FC = () => {
   const [holdMinutes, setHoldMinutes] = useState(120);
   const [busyAssignmentId, setBusyAssignmentId] = useState<string | null>(null);
   const [submittingHold, setSubmittingHold] = useState(false);
+  const [lightbox, setLightbox] = useState<{
+    url: string;
+    photoId?: string | null;
+    thumbnailUrl?: string | null;
+    mediumUrl?: string | null;
+    originalUrl?: string | null;
+    driveFileId?: string | null;
+    caption?: string;
+  } | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -36,6 +47,34 @@ export const WaitingListScreen: React.FC = () => {
     state.shoes.forEach((s) => map.set(s.id, s));
     return map;
   }, [state.shoes]);
+
+  const assignmentToShoeId = useMemo(() => {
+    const map = new Map<string, string>();
+    state.assignments.forEach((a) => map.set(a.id, a.shoeId));
+    return map;
+  }, [state.assignments]);
+
+  const orderPhotosByOrderId = useMemo(() => {
+    const map = new Map<string, OrderPhoto[]>();
+    state.orderPhotos.forEach((p) => {
+      const list = map.get(p.orderId);
+      if (list) list.push(p);
+      else map.set(p.orderId, [p]);
+    });
+    return map;
+  }, [state.orderPhotos]);
+
+  const workPhotosByShoeId = useMemo(() => {
+    const map = new Map<string, WorkPhoto[]>();
+    state.workPhotos.forEach((p) => {
+      const sid = p.shoeId || assignmentToShoeId.get(p.assignmentId);
+      if (!sid) return;
+      const list = map.get(sid);
+      if (list) list.push(p);
+      else map.set(sid, [p]);
+    });
+    return map;
+  }, [state.workPhotos, assignmentToShoeId]);
 
   const pendingHoldShoeIds = useMemo(() => {
     const ids = new Set<string>();
@@ -166,11 +205,14 @@ export const WaitingListScreen: React.FC = () => {
         <span className="inline-flex items-center gap-1 rounded-md bg-red-600/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
           <span className="h-2 w-2 rounded-full bg-red-600" /> Lewat Deadline
         </span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2 py-0.5 font-bold text-rose-600 dark:text-rose-400">
-          <span className="h-2 w-2 rounded-full bg-rose-500" /> Dekat Deadline
+        <span className="inline-flex items-center gap-1 rounded-md bg-red-500/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
+          <span className="h-2 w-2 rounded-full bg-red-500" /> Deadline (&le;{Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24))} hari)
+        </span>
+        <span className="inline-flex items-center gap-1 rounded-md bg-orange-500/15 px-2 py-0.5 font-bold text-orange-600 dark:text-orange-400">
+          <span className="h-2 w-2 rounded-full bg-orange-500" /> Mendekati Deadline (&le;{Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24))} hari)
         </span>
         <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 font-bold text-amber-700 dark:text-amber-300">
-          <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian
+          <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian (&le;{Math.max(Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24)), Math.round((state.settings.deadlineWarningHours ?? 120) / 24))} hari)
         </span>
         <span className="inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-2 py-0.5 font-bold text-sky-700 dark:text-sky-300">
           <span className="h-2 w-2 rounded-full bg-sky-500" /> Hold
@@ -262,9 +304,27 @@ export const WaitingListScreen: React.FC = () => {
               state.settings.deadlineWarningHours,
               state.settings.deadlineCriticalHours,
               shoe?.status === 'COMPLETED',
-              state.settings.slaIncludeHoldTime
+              state.settings.slaIncludeHoldTime,
+              state.settings.deadlineNearHours
             );
             const cardTheme = getDeadlineCardTheme(deadlineInfo.urgency, shoe?.status === 'COMPLETED');
+            const orderPhotosForShoe = (orderPhotosByOrderId.get(a.orderId) ?? []).filter(
+              (p) => p.shoeId === a.shoeId || !p.shoeId
+            );
+            const workPhotosForShoe = workPhotosByShoeId.get(a.shoeId) ?? [];
+            const totalPhotoCount = orderPhotosForShoe.length + workPhotosForShoe.length;
+            const thumbPhotoObj =
+              orderPhotosForShoe.find((p) => p.isPrimary) ??
+              orderPhotosForShoe[0] ??
+              workPhotosForShoe[0] ??
+              null;
+            const thumbPhoto = thumbPhotoObj
+              ? thumbPhotoObj.imageDataUrl ||
+                thumbPhotoObj.thumbnailUrl ||
+                thumbPhotoObj.mediumUrl ||
+                thumbPhotoObj.originalUrl ||
+                (thumbPhotoObj.driveFileId ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbPhotoObj.driveFileId)}&sz=w400` : null)
+              : null;
 
             return (
               <ReShoesCard
@@ -276,6 +336,53 @@ export const WaitingListScreen: React.FC = () => {
                   aria-hidden="true"
                 />
                 <div className="flex items-start justify-between gap-2.5">
+                  {thumbPhoto && thumbPhotoObj ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightbox({
+                          url:
+                            thumbPhotoObj.originalUrl ||
+                            thumbPhotoObj.mediumUrl ||
+                            thumbPhotoObj.thumbnailUrl ||
+                            thumbPhoto,
+                          photoId: thumbPhotoObj.photoId ?? thumbPhotoObj.id,
+                          thumbnailUrl: thumbPhotoObj.thumbnailUrl,
+                          mediumUrl: thumbPhotoObj.mediumUrl,
+                          originalUrl: thumbPhotoObj.originalUrl,
+                          driveFileId: thumbPhotoObj.driveFileId,
+                          caption: `${a.shoeCode} · ${shoe?.brand ?? a.serviceName}`,
+                        })
+                      }
+                      aria-label={`Lihat foto ${a.shoeCode} layar penuh`}
+                      className="relative h-12 w-12 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] transition-transform hover:scale-105 sm:h-14 sm:w-14"
+                    >
+                      <SmartMediaImage
+                        photoId={thumbPhotoObj.photoId ?? thumbPhotoObj.id}
+                        src={thumbPhoto}
+                        thumbnailUrl={thumbPhotoObj.thumbnailUrl}
+                        mediumUrl={thumbPhotoObj.mediumUrl}
+                        originalUrl={thumbPhotoObj.originalUrl}
+                        driveFileId={thumbPhotoObj.driveFileId}
+                        variant="THUMBNAIL"
+                        uploadStatus={thumbPhotoObj.uploadStatus}
+                        alt={a.shoeCode}
+                        className="h-full w-full object-cover"
+                      />
+                      {totalPhotoCount > 1 && (
+                        <span className="font-mono-num absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 text-[9px] font-bold text-white">
+                          {totalPhotoCount}
+                        </span>
+                      )}
+                    </button>
+                  ) : (
+                    <div
+                      className="flex h-12 w-12 shrink-0 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-muted)] sm:h-14 sm:w-14"
+                      title="Belum ada foto sepatu"
+                    >
+                      <Camera className="h-4 w-4" />
+                    </div>
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {shoe?.queueCode && <StatusBadge label={shoe.queueCode} tone="gold" />}
@@ -288,6 +395,7 @@ export const WaitingListScreen: React.FC = () => {
                         deadlineMillis={shoe?.deadlineMillis ?? a.deadlineMillis}
                         queueStatus={shoe?.queueStatus}
                         warningHours={state.settings.deadlineWarningHours}
+                        nearHours={state.settings.deadlineNearHours}
                         criticalHours={state.settings.deadlineCriticalHours}
                         slaIncludeHoldTime={state.settings.slaIncludeHoldTime}
                         nowMillis={nowTick}
@@ -434,6 +542,17 @@ export const WaitingListScreen: React.FC = () => {
           </form>
         )}
       </ModalDialog>
+
+      <FullScreenPhotoModal
+        imageUrl={lightbox?.url ?? null}
+        photoId={lightbox?.photoId}
+        thumbnailUrl={lightbox?.thumbnailUrl}
+        mediumUrl={lightbox?.mediumUrl}
+        originalUrl={lightbox?.originalUrl}
+        driveFileId={lightbox?.driveFileId}
+        caption={lightbox?.caption}
+        onClose={() => setLightbox(null)}
+      />
     </div>
   );
 };
