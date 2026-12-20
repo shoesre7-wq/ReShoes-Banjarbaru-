@@ -264,6 +264,24 @@ export async function uploadThreeTierToFirebaseStorage(params: {
   }
 }
 
+const inFlightUrlResolutions = new Map<string, Promise<string | null>>();
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('storage/timeout')), timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function resolveFirebaseStorageDownloadUrl(storagePath?: string | null): Promise<string | null> {
   const clean = (storagePath || '').trim();
   if (!clean) return null;
@@ -272,6 +290,9 @@ export async function resolveFirebaseStorageDownloadUrl(storagePath?: string | n
   if (cached && cached.expiresAt > Date.now()) {
     return cached.url;
   }
+
+  const inFlight = inFlightUrlResolutions.get(clean);
+  if (inFlight) return inFlight;
 
   const blocked = isFirebaseStorageTemporarilyBlocked();
   if (blocked.blocked) return null;
@@ -282,16 +303,23 @@ export async function resolveFirebaseStorageDownloadUrl(storagePath?: string | n
   const storage = getFirebaseStorage();
   if (!storage) return null;
 
-  try {
-    const url = await getDownloadURL(ref(storage, clean));
-    downloadUrlCache.set(clean, { url, expiresAt: Date.now() + URL_CACHE_TTL_MS });
-    return url;
-  } catch (err) {
-    const classified = classifyStorageError(err);
-    if (classified.blockTemporarily) {
-      storageBlockedReason = classified.message;
-      storageBlockedUntil = Date.now() + STORAGE_BLOCK_COOLDOWN_MS;
+  const task = (async (): Promise<string | null> => {
+    try {
+      const url = await withTimeout(getDownloadURL(ref(storage, clean)), 3_000);
+      downloadUrlCache.set(clean, { url, expiresAt: Date.now() + URL_CACHE_TTL_MS });
+      return url;
+    } catch (err) {
+      const classified = classifyStorageError(err);
+      if (classified.blockTemporarily) {
+        storageBlockedReason = classified.message;
+        storageBlockedUntil = Date.now() + STORAGE_BLOCK_COOLDOWN_MS;
+      }
+      return null;
+    } finally {
+      inFlightUrlResolutions.delete(clean);
     }
-    return null;
-  }
+  })();
+
+  inFlightUrlResolutions.set(clean, task);
+  return task;
 }

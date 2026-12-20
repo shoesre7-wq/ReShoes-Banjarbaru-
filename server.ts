@@ -259,8 +259,9 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, x-actor-id, Authorization, X-Reshoes-Native-Apk, x-reshoes-keepalive, Cache-Control, Pragma, Accept, X-Requested-With, Idempotency-Key'
+    'Content-Type, x-actor-id, Authorization, X-Reshoes-Native-Apk, x-reshoes-keepalive, Cache-Control, Pragma, Accept, X-Requested-With, Idempotency-Key, If-None-Match'
   );
+  res.setHeader('Access-Control-Expose-Headers', 'ETag, X-Media-Variant');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '86400');
   const fwdProtoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || '').split(',')[0]?.trim().toLowerCase();
@@ -4198,14 +4199,23 @@ app.post('/api/media/:photoId/soft-delete', (req, res) => {
 
 function serveMediaVariant(req: Request, res: Response, variant: 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL') {
   try {
-    const binary = queueEngine.getMediaBinaryForMember(actorIdFromReq(req), String(req.params.photoId), variant);
+    const photoId = String(req.params.photoId);
+    const binary = queueEngine.getMediaBinaryForMember(actorIdFromReq(req), photoId, variant);
     if (!binary) {
       res.status(404).json({ error: 'File gambar tidak ditemukan.', code: 'MEDIA_NOT_FOUND' });
       return;
     }
-    res.setHeader('Content-Type', binary.mimeType);
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    const etag = `W/"${photoId.replace(/[^a-zA-Z0-9_-]/g, '')}-${binary.variantUsed}-${binary.buffer.length}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'private, max-age=604800, immutable');
     res.setHeader('X-Media-Variant', binary.variantUsed);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.setHeader('Content-Type', binary.mimeType);
+    res.setHeader('Content-Length', String(binary.buffer.length));
     res.send(binary.buffer);
   } catch (err) {
     handleRouteError(res, err);

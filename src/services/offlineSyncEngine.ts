@@ -74,11 +74,16 @@ export interface OfflineSyncEngineStatus {
   outboxItems: OfflineMutationRecord[];
 }
 
+let sharedSyncDbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openSyncDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !('indexedDB' in window)) {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
+  if (sharedSyncDbPromise) {
+    return sharedSyncDbPromise;
+  }
+  sharedSyncDbPromise = new Promise((resolve) => {
     try {
       const req = window.indexedDB.open(SYNC_DB_NAME, SYNC_DB_VERSION);
       req.onupgradeneeded = () => {
@@ -96,13 +101,35 @@ function openSyncDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_MEDIA_CACHE, { keyPath: 'cacheKey' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
+          sharedSyncDbPromise = null;
+        };
+        db.onclose = () => {
+          sharedSyncDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        sharedSyncDbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        sharedSyncDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      sharedSyncDbPromise = null;
       resolve(null);
     }
   });
+  return sharedSyncDbPromise;
 }
 
 function getOrCreateDeviceId(): string {
@@ -129,20 +156,14 @@ async function idbGetAll<T>(storeName: string): Promise<T[]> {
   const db = await openSyncDb();
   if (!db) return [];
   try {
-    const items = await new Promise<T[]>((resolve) => {
+    return await new Promise<T[]>((resolve) => {
       const tx = db.transaction(storeName, 'readonly');
       const req = tx.objectStore(storeName).getAll();
       req.onsuccess = () => resolve((req.result as T[]) ?? []);
       req.onerror = () => resolve([]);
     });
-    db.close();
-    return items;
   } catch {
-    try {
-      db.close();
-    } catch {
-      // Ignore close error
-    }
+    sharedSyncDbPromise = null;
     return [];
   }
 }
@@ -151,20 +172,14 @@ async function idbGetOne<T>(storeName: string, key: string): Promise<T | null> {
   const db = await openSyncDb();
   if (!db) return null;
   try {
-    const item = await new Promise<T | null>((resolve) => {
+    return await new Promise<T | null>((resolve) => {
       const tx = db.transaction(storeName, 'readonly');
       const req = tx.objectStore(storeName).get(key);
       req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
       req.onerror = () => resolve(null);
     });
-    db.close();
-    return item;
   } catch {
-    try {
-      db.close();
-    } catch {
-      // Ignore
-    }
+    sharedSyncDbPromise = null;
     return null;
   }
 }
@@ -179,14 +194,9 @@ async function idbPut<T>(storeName: string, value: T): Promise<boolean> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
     return true;
   } catch {
-    try {
-      db.close();
-    } catch {
-      // Ignore
-    }
+    sharedSyncDbPromise = null;
     return false;
   }
 }
@@ -201,14 +211,9 @@ async function idbDelete(storeName: string, key: string): Promise<boolean> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
     return true;
   } catch {
-    try {
-      db.close();
-    } catch {
-      // Ignore
-    }
+    sharedSyncDbPromise = null;
     return false;
   }
 }
@@ -975,8 +980,50 @@ export async function flushOfflineMutationOutbox(params: {
 // MODULE D: BOUNDED LRU MEDIA CACHE (THUMBNAIL & MEDIUM CACHING + CLEANUP)
 // ============================================================================
 
+const LRU_TOUCH_INTERVAL_MS = 10 * 60_000;
+const PRUNE_MIN_INTERVAL_MS = 30_000;
+const PRUNE_WRITE_BATCH = 16;
+let cacheWritesSincePrune = 0;
+let lastCachePruneAt = 0;
+let pruneTimerHandle: ReturnType<typeof setTimeout> | null = null;
+const inFlightMediaFetches = new Map<string, Promise<Blob | null>>();
+
+function scheduleMediaCachePrune(): void {
+  cacheWritesSincePrune += 1;
+  if (cacheWritesSincePrune < PRUNE_WRITE_BATCH) return;
+  if (Date.now() - lastCachePruneAt < PRUNE_MIN_INTERVAL_MS) return;
+  if (pruneTimerHandle) return;
+  pruneTimerHandle = setTimeout(() => {
+    pruneTimerHandle = null;
+    cacheWritesSincePrune = 0;
+    lastCachePruneAt = Date.now();
+    void pruneMediaCacheIfNeeded();
+  }, 1_500);
+}
+
+export function getMemoryCachedMediaObjectUrl(photoId: string, variant: MediaVariant): string | null {
+  return memoryObjectUrls.get(`${photoId}:${variant}`) ?? null;
+}
+
+export function fetchMediaBlobDeduped(key: string, loader: () => Promise<Blob | null>): Promise<Blob | null> {
+  const existing = inFlightMediaFetches.get(key);
+  if (existing) return existing;
+  const p = loader().finally(() => {
+    inFlightMediaFetches.delete(key);
+  });
+  inFlightMediaFetches.set(key, p);
+  return p;
+}
+
 export async function putCachedMediaBlob(photoId: string, variant: MediaVariant, blob: Blob): Promise<string> {
   const cacheKey = `${photoId}:${variant}`;
+  let objUrl = memoryObjectUrls.get(cacheKey);
+  if (!objUrl) {
+    objUrl = URL.createObjectURL(blob);
+    memoryObjectUrls.set(cacheKey, objUrl);
+  }
+
+  // Persist to IndexedDB asynchronously so Android displays the image immediately without waiting for flash I/O
   const entry: MediaCacheEntry = {
     cacheKey,
     photoId,
@@ -985,13 +1032,10 @@ export async function putCachedMediaBlob(photoId: string, variant: MediaVariant,
     sizeBytes: blob.size,
     lastAccessedAt: Date.now(),
   };
-  await idbPut(STORE_MEDIA_CACHE, entry);
-  void pruneMediaCacheIfNeeded();
+  void idbPut(STORE_MEDIA_CACHE, entry).then(() => {
+    scheduleMediaCachePrune();
+  });
 
-  const existingUrl = memoryObjectUrls.get(cacheKey);
-  if (existingUrl) return existingUrl;
-  const objUrl = URL.createObjectURL(blob);
-  memoryObjectUrls.set(cacheKey, objUrl);
   return objUrl;
 }
 
@@ -1002,8 +1046,11 @@ export async function getCachedMediaObjectUrl(photoId: string, variant: MediaVar
 
   const entry = await idbGetOne<MediaCacheEntry>(STORE_MEDIA_CACHE, cacheKey);
   if (!entry || !entry.blob) return null;
-  // Touch LRU timestamp
-  void idbPut(STORE_MEDIA_CACHE, { ...entry, lastAccessedAt: Date.now() });
+
+  const now = Date.now();
+  if (now - (entry.lastAccessedAt || 0) > LRU_TOUCH_INTERVAL_MS) {
+    void idbPut(STORE_MEDIA_CACHE, { ...entry, lastAccessedAt: now });
+  }
   const objUrl = URL.createObjectURL(entry.blob);
   memoryObjectUrls.set(cacheKey, objUrl);
   return objUrl;

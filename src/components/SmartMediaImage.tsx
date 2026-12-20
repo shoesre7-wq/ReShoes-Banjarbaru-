@@ -1,8 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ImageOff, Loader2, RefreshCw } from 'lucide-react';
 import type { MediaStorageProvider, MediaUploadStatus, MediaVariant } from '../types/models';
-import { getCachedMediaObjectUrl, putCachedMediaBlob } from '../services/offlineSyncEngine';
+import {
+  fetchMediaBlobDeduped,
+  getCachedMediaObjectUrl,
+  getMemoryCachedMediaObjectUrl,
+  putCachedMediaBlob,
+} from '../services/offlineSyncEngine';
 import { buildGoogleDriveAltMediaUrl, buildGoogleDriveImageUrl } from '../services/googleDriveMedia';
+
+const verifiedExternalUrls = new Set<string>();
+const failedExternalUrls = new Map<string, number>();
+const FAILED_EXTERNAL_TTL_MS = 60_000;
 
 interface SmartMediaAuthConfig {
   getAuthToken: () => string | null;
@@ -219,23 +228,45 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
     [photoId, originalUrl, mediumUrl, thumbnailUrl, src]
   );
 
+  const syncMemoryUrl = useMemo(() => {
+    if (primaryInlineUrl) return primaryInlineUrl;
+    if (!effectivePhotoId) return null;
+    return getMemoryCachedMediaObjectUrl(effectivePhotoId, variant);
+  }, [primaryInlineUrl, effectivePhotoId, variant]);
+
+  const syncPreviewUrl = useMemo(() => {
+    if (syncMemoryUrl || !effectivePhotoId) return null;
+    if (variant === 'ORIGINAL') {
+      return (
+        getMemoryCachedMediaObjectUrl(effectivePhotoId, 'MEDIUM') ||
+        getMemoryCachedMediaObjectUrl(effectivePhotoId, 'THUMBNAIL')
+      );
+    }
+    if (variant === 'MEDIUM') {
+      return getMemoryCachedMediaObjectUrl(effectivePhotoId, 'THUMBNAIL');
+    }
+    return null;
+  }, [syncMemoryUrl, effectivePhotoId, variant]);
+
   const requestKey = useMemo(
     () =>
       `${effectivePhotoId ?? ''}|${variant}|${orderedStoragePaths.join(',')}|${candidates.map((c) => c.url).join('||')}|${authToken ?? ''}|${authTick}|${retryNonce}`,
     [effectivePhotoId, variant, orderedStoragePaths, candidates, authToken, authTick, retryNonce]
   );
 
-  const [resolved, setResolved] = useState<ResolvedState>({
+  const [resolved, setResolved] = useState<ResolvedState>(() => ({
     key: requestKey,
-    url: primaryInlineUrl,
+    url: syncMemoryUrl || syncPreviewUrl,
     loading: false,
     errored: false,
-  });
+  }));
 
   const isCurrentKey = resolved.key === requestKey;
-  const resolvedUrl = isCurrentKey ? resolved.url : primaryInlineUrl;
+  const resolvedUrl = isCurrentKey ? (resolved.url || syncMemoryUrl || syncPreviewUrl) : (syncMemoryUrl || syncPreviewUrl);
   const loading =
-    isCurrentKey ? resolved.loading : !primaryInlineUrl && inView && (candidates.length > 0 || orderedStoragePaths.length > 0);
+    isCurrentKey
+      ? resolved.loading
+      : !syncMemoryUrl && !syncPreviewUrl && inView && (candidates.length > 0 || orderedStoragePaths.length > 0);
   const errored = isCurrentKey ? resolved.errored : false;
 
   // Automatically re-attempt loading if connectivity returns or server broadcasts fresh media
@@ -256,9 +287,9 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
     };
   }, [primaryInlineUrl, errored, effectivePhotoId]);
 
-  // Lazy load via IntersectionObserver for grids/lists; original modal loads immediately
+  // Lazy load with generous Android preload margin so images are already ready when scrolled into view
   useEffect(() => {
-    if (inView || primaryInlineUrl) return;
+    if (inView || syncMemoryUrl) return;
     const node = containerRef.current;
     if (!node || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver(
@@ -268,32 +299,51 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
           observer.disconnect();
         }
       },
-      { rootMargin: '120px' }
+      { rootMargin: '450px 0px' }
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [inView, primaryInlineUrl]);
+  }, [inView, syncMemoryUrl]);
 
   useEffect(() => {
-    if (primaryInlineUrl || !inView || (candidates.length === 0 && orderedStoragePaths.length === 0)) return;
+    if (syncMemoryUrl || !inView || (candidates.length === 0 && orderedStoragePaths.length === 0)) return;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    const abortController = new AbortController();
     const retryDelaysMs = [900, 2200, 4500];
 
-    const probeExternalImage = (url: string): Promise<boolean> =>
-      new Promise((resolve) => {
+    const probeExternalImage = (url: string): Promise<boolean> => {
+      if (verifiedExternalUrls.has(url)) return Promise.resolve(true);
+      const failedAt = failedExternalUrls.get(url);
+      if (failedAt && Date.now() - failedAt < FAILED_EXTERNAL_TTL_MS) return Promise.resolve(false);
+      return new Promise((resolve) => {
         const probe = new Image();
         probe.referrerPolicy = 'no-referrer';
-        probe.onload = () => resolve(true);
-        probe.onerror = () => resolve(false);
+        probe.decoding = 'async';
+        const timer = setTimeout(() => {
+          probe.onload = null;
+          probe.onerror = null;
+          failedExternalUrls.set(url, Date.now());
+          resolve(false);
+        }, 6_000);
+        probe.onload = () => {
+          clearTimeout(timer);
+          verifiedExternalUrls.add(url);
+          failedExternalUrls.delete(url);
+          resolve(true);
+        };
+        probe.onerror = () => {
+          clearTimeout(timer);
+          failedExternalUrls.set(url, Date.now());
+          resolve(false);
+        };
         probe.src = url;
       });
+    };
 
     const loadMedia = async (attempt = 0) => {
-      let previewUrl: string | null = null;
+      let previewUrl: string | null = syncPreviewUrl;
       if (attempt === 0) {
-        setResolved({ key: requestKey, url: null, loading: true, errored: false });
+        setResolved({ key: requestKey, url: previewUrl, loading: !previewUrl, errored: false });
       }
 
       // Priority 1: Local bounded IndexedDB LRU media cache
@@ -304,10 +354,14 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
             setResolved({ key: requestKey, url: cached, loading: false, errored: false });
             return;
           }
-          if (variant === 'ORIGINAL') {
-            previewUrl =
-              (await getCachedMediaObjectUrl(effectivePhotoId, 'MEDIUM')) ||
-              (await getCachedMediaObjectUrl(effectivePhotoId, 'THUMBNAIL'));
+          if (!previewUrl) {
+            if (variant === 'ORIGINAL') {
+              previewUrl =
+                (await getCachedMediaObjectUrl(effectivePhotoId, 'MEDIUM')) ||
+                (await getCachedMediaObjectUrl(effectivePhotoId, 'THUMBNAIL'));
+            } else if (variant === 'MEDIUM') {
+              previewUrl = await getCachedMediaObjectUrl(effectivePhotoId, 'THUMBNAIL');
+            }
             if (!cancelled && previewUrl) {
               setResolved({ key: requestKey, url: previewUrl, loading: true, errored: false });
             }
@@ -320,28 +374,36 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
       let loaded = false;
       let shouldRetry = false;
 
-      // Priority 2: Centralized Firebase Storage via canonical storagePath
+      // Priority 2: Centralized Firebase Storage via canonical storagePath (fast-cached & 3s timeout guarded)
       if (orderedStoragePaths.length > 0 && mediaStorageResolver?.resolveStorageUrl) {
         for (const storagePath of orderedStoragePaths) {
           if (cancelled) return;
           try {
             const downloadUrl = await mediaStorageResolver.resolveStorageUrl(storagePath);
             if (!downloadUrl || cancelled) continue;
-            const res = await fetch(downloadUrl, { signal: abortController.signal }).catch(() => null);
-            if (res && res.ok) {
-              const blob = await res.blob();
-              if (!cancelled && blob && blob.size > 0) {
-                if (effectivePhotoId) {
-                  const cachedObjUrl = await putCachedMediaBlob(effectivePhotoId, variant, blob);
-                  if (!cancelled) {
-                    setResolved({ key: requestKey, url: cachedObjUrl, loading: false, errored: false });
-                  }
-                } else if (!cancelled) {
-                  setResolved({ key: requestKey, url: downloadUrl, loading: false, errored: false });
+            if (verifiedExternalUrls.has(downloadUrl)) {
+              setResolved({ key: requestKey, url: downloadUrl, loading: false, errored: false });
+              loaded = true;
+              break;
+            }
+            const blob = await fetchMediaBlobDeduped(`ext:${downloadUrl}`, async () => {
+              const res = await fetch(downloadUrl).catch(() => null);
+              if (!res || !res.ok) return null;
+              const b = await res.blob();
+              return b && b.size > 0 ? b : null;
+            });
+            if (!cancelled && blob) {
+              if (effectivePhotoId) {
+                const cachedObjUrl = await putCachedMediaBlob(effectivePhotoId, variant, blob);
+                if (!cancelled) {
+                  setResolved({ key: requestKey, url: cachedObjUrl, loading: false, errored: false });
                 }
-                loaded = true;
-                break;
+              } else {
+                verifiedExternalUrls.add(downloadUrl);
+                setResolved({ key: requestKey, url: downloadUrl, loading: false, errored: false });
               }
+              loaded = true;
+              break;
             }
             const ok = await probeExternalImage(downloadUrl);
             if (cancelled) return;
@@ -389,21 +451,30 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
           }
 
           const apiUrl = mediaAuthConfig.buildApiUrl(candidate.url);
+          const dedupKey = effectivePhotoId ? `api:${effectivePhotoId}:${candidate.variant}` : `api:${apiUrl}`;
           try {
-            const res = await fetch(apiUrl, {
-              headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-              signal: abortController.signal,
-            });
-            if (!res.ok) {
-              if (res.status >= 500 || res.status === 404 || res.status === 429 || (res.status === 401 && !token)) {
-                shouldRetry = true;
+            let candidateShouldRetry = false;
+            const blob = await fetchMediaBlobDeduped(dedupKey, async () => {
+              const res = await fetch(apiUrl, {
+                headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+                cache: 'force-cache',
+              });
+              if (!res.ok) {
+                if (res.status >= 500 || res.status === 404 || res.status === 429 || (res.status === 401 && !token)) {
+                  candidateShouldRetry = true;
+                }
+                return null;
               }
-              continue;
-            }
-            const blob = await res.blob();
+              const b = await res.blob();
+              if (!b || b.size === 0) {
+                candidateShouldRetry = true;
+                return null;
+              }
+              return b;
+            });
             if (cancelled) return;
-            if (!blob || blob.size === 0) {
-              shouldRetry = true;
+            if (!blob) {
+              if (candidateShouldRetry) shouldRetry = true;
               continue;
             }
             if (effectivePhotoId) {
@@ -419,8 +490,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
             }
             loaded = true;
             break;
-          } catch (err) {
-            if ((err as { name?: string })?.name === 'AbortError') return;
+          } catch {
             shouldRetry = true;
           }
         }
@@ -482,13 +552,13 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
     void loadMedia(0);
     return () => {
       cancelled = true;
-      abortController.abort();
       if (retryTimer) clearTimeout(retryTimer);
     };
   }, [
     inView,
     requestKey,
-    primaryInlineUrl,
+    syncMemoryUrl,
+    syncPreviewUrl,
     orderedStoragePaths,
     candidates,
     effectivePhotoId,
@@ -497,7 +567,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
     anyInlineFallback,
   ]);
 
-  const effectiveUrl = primaryInlineUrl || resolvedUrl;
+  const effectiveUrl = syncMemoryUrl || resolvedUrl;
   const uploadLabel = uploadStatus ? ACTIVE_UPLOAD_LABELS[uploadStatus] : undefined;
 
   return (
@@ -513,6 +583,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
           alt={alt}
           loading={variant === 'ORIGINAL' ? 'eager' : 'lazy'}
           decoding="async"
+          fetchPriority={variant === 'ORIGINAL' ? 'high' : 'auto'}
           referrerPolicy="no-referrer"
           onError={() => {
             if (anyInlineFallback && effectiveUrl !== anyInlineFallback) {

@@ -771,6 +771,8 @@ public class MainActivity extends AppCompatActivity {
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setGeolocationEnabled(true);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setLoadsImagesAutomatically(true);
         settings.setAllowFileAccess(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
@@ -825,6 +827,16 @@ public class MainActivity extends AppCompatActivity {
                 String bridgeInit =
                     "window.__RESHOES_NATIVE_APK__ = true;" +
                     "window.__RESHOES_DEFAULT_SERVER_URL__ = " + safeDefaultUrl + ";" +
+                    "(function(){" +
+                    "  var hosts = [" + safeDefaultUrl + ", 'https://firebasestorage.googleapis.com'];" +
+                    "  for (var i = 0; i < hosts.length; i++) {" +
+                    "    var h = hosts[i]; if (!h) continue;" +
+                    "    if (!document.querySelector('link[rel=\"preconnect\"][href=\"' + h + '\"]')) {" +
+                    "      var l = document.createElement('link'); l.rel = 'preconnect'; l.href = h; l.crossOrigin = 'anonymous'; document.head.appendChild(l);" +
+                    "      var d = document.createElement('link'); d.rel = 'dns-prefetch'; d.href = h; document.head.appendChild(d);" +
+                    "    }" +
+                    "  }" +
+                    "})();" +
                     "if (window.__RESHOES_PRINT_BRIDGE__) {" +
                     "  window.print = function() {" +
                     "    window.__RESHOES_PRINT_BRIDGE__.printDocument(document.title || 'ReShoes Banjarbaru');" +
