@@ -4156,42 +4156,71 @@ app.post('/api/media/:photoId/retry-verify', (req, res) => {
   }
 });
 
-app.post('/api/media/:photoId/soft-delete', (req, res) => {
+app.post('/api/photos/delete', (req, res) => {
   try {
-    const session = (req as AuthenticatedRequest).authSession;
-    if (!session) {
+    const actorId = actorIdFromReq(req);
+    if (!actorId) {
       res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
       return;
     }
-    const asset = queueEngine.syncMedia.getMediaAsset(String(req.params.photoId));
-    if (!asset) {
-      res.status(404).json({ error: 'Media tidak ditemukan.', code: 'MEDIA_NOT_FOUND' });
-      return;
-    }
-    const isAdminOrOwner = session.role === 'OWNER' || session.role === 'ADMIN' || session.isOwnerSession;
-    if (!isAdminOrOwner && asset.createdBy !== session.memberId) {
-      res.status(403).json({ error: 'Hanya Owner, Admin, atau pengunggah foto yang dapat mengarsipkan media.', code: 'FORBIDDEN' });
-      return;
-    }
-    const actor = queueEngine.getFullSnapshot().members.find((m) => m.id === session.memberId);
-    if (!actor) {
-      res.status(401).json({ error: 'Anggota tidak ditemukan.', code: 'UNAUTHORIZED' });
-      return;
-    }
-    const deleted = queueEngine.syncMedia.softDeleteMediaAsset(asset.photoId, actor);
-    if (deleted) {
+    const body = (req.body || {}) as {
+      photoId?: string | null;
+      recordId?: string | null;
+      entityKind?: 'ORDER_PHOTO' | 'WORK_PHOTO' | null;
+    };
+    const result = queueEngine.deletePhotoForMember(actorId, {
+      photoId: body.photoId ?? null,
+      recordId: body.recordId ?? null,
+      entityKind: body.entityKind ?? null,
+    });
+    broadcastSnapshot('media:deleted', result.snapshot);
+    for (const pid of result.deletedPhotoIds) {
       broadcastMediaEvent({
         eventType: 'MEDIA_SOFT_DELETED',
-        photoId: asset.photoId,
-        orderId: asset.orderId,
-        entityId: asset.assignmentId ?? asset.shoeId ?? asset.orderId,
-        entityKind: asset.entityKind,
-        version: (asset.version ?? 1) + 1,
+        photoId: pid,
+        orderId: result.orderId,
+        entityId: result.deletedIds[0] ?? pid,
+        entityKind: result.entityKind ?? 'ORDER_PHOTO',
+        version: 999,
         uploadStatus: 'CANCELLED',
         updatedAt: Date.now(),
       });
     }
-    res.json({ ok: deleted, photoId: asset.photoId });
+    res.json({
+      ok: result.ok,
+      deletedCount: result.deletedCount,
+      deletedIds: result.deletedIds,
+      deletedPhotoIds: result.deletedPhotoIds,
+      snapshot: result.snapshot,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/:photoId/soft-delete', (req, res) => {
+  try {
+    const actorId = actorIdFromReq(req);
+    if (!actorId) {
+      res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const photoId = String(req.params.photoId);
+    const result = queueEngine.deletePhotoForMember(actorId, { photoId, recordId: photoId });
+    broadcastSnapshot('media:deleted', result.snapshot);
+    for (const pid of result.deletedPhotoIds) {
+      broadcastMediaEvent({
+        eventType: 'MEDIA_SOFT_DELETED',
+        photoId: pid,
+        orderId: result.orderId,
+        entityId: result.deletedIds[0] ?? pid,
+        entityKind: result.entityKind ?? 'ORDER_PHOTO',
+        version: 999,
+        uploadStatus: 'CANCELLED',
+        updatedAt: Date.now(),
+      });
+    }
+    res.json({ ok: result.ok, photoId, deletedIds: result.deletedIds, snapshot: result.snapshot });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -4262,28 +4291,27 @@ app.post('/api/media/:photoId/restore', (req, res) => {
 
 app.delete('/api/media/:photoId', (req, res) => {
   try {
-    const session = (req as AuthenticatedRequest).authSession;
-    if (!session) {
+    const actorId = actorIdFromReq(req);
+    if (!actorId) {
       res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
       return;
     }
-    const asset = queueEngine.syncMedia.getMediaAsset(req.params.photoId);
-    if (!asset) {
-      res.status(404).json({ error: 'Media tidak ditemukan.', code: 'MEDIA_NOT_FOUND' });
-      return;
+    const photoId = String(req.params.photoId);
+    const result = queueEngine.deletePhotoForMember(actorId, { photoId, recordId: photoId });
+    broadcastSnapshot('media:deleted', result.snapshot);
+    for (const pid of result.deletedPhotoIds) {
+      broadcastMediaEvent({
+        eventType: 'MEDIA_SOFT_DELETED',
+        photoId: pid,
+        orderId: result.orderId,
+        entityId: result.deletedIds[0] ?? pid,
+        entityKind: result.entityKind ?? 'ORDER_PHOTO',
+        version: 999,
+        uploadStatus: 'CANCELLED',
+        updatedAt: Date.now(),
+      });
     }
-    const isAdminOrOwner = session.role === 'OWNER' || session.role === 'ADMIN' || session.isOwnerSession;
-    if (!isAdminOrOwner && asset.createdBy !== session.memberId) {
-      res.status(403).json({ error: 'Hanya Owner, Admin, atau pengunggah foto yang dapat menghapus media.', code: 'FORBIDDEN' });
-      return;
-    }
-    const actor = queueEngine.getActiveMemberForSession(session.memberId).member;
-    if (!actor) {
-      res.status(403).json({ error: 'Akun tidak aktif.', code: 'FORBIDDEN' });
-      return;
-    }
-    const ok = queueEngine.syncMedia.softDeleteMediaAsset(req.params.photoId, actor);
-    res.json({ ok, photoId: req.params.photoId });
+    res.json({ ok: result.ok, photoId, deletedIds: result.deletedIds, snapshot: result.snapshot });
   } catch (err) {
     handleRouteError(res, err);
   }

@@ -1097,3 +1097,31 @@ export async function clearAllLocalMediaCache(): Promise<void> {
     }
   }
 }
+
+export async function removeCachedMediaBlob(photoId: string): Promise<void> {
+  const cleanId = (photoId || '').trim();
+  if (!cleanId) return;
+  const variants: MediaVariant[] = ['THUMBNAIL', 'MEDIUM', 'ORIGINAL'];
+  await Promise.all(
+    variants.map(async (variant) => {
+      const cacheKey = `${cleanId}:${variant}`;
+      const oldUrl = memoryObjectUrls.get(cacheKey);
+      if (oldUrl) {
+        try {
+          URL.revokeObjectURL(oldUrl);
+        } catch {
+          // Ignore revoke error
+        }
+        memoryObjectUrls.delete(cacheKey);
+      }
+      await idbDelete(STORE_MEDIA_CACHE, cacheKey);
+    }),
+  );
+}
+
+export async function removeQueuedMediaUpload(photoId: string): Promise<void> {
+  const cleanId = (photoId || '').trim();
+  if (!cleanId) return;
+  await idbDelete(STORE_MEDIA_QUEUE, cleanId);
+  void notifyEngineSubscribers();
+}

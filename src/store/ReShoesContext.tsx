@@ -215,6 +215,8 @@ import {
   getSyncCursorMeta,
   type OfflineSyncEngineStatus,
   processAsyncMediaUploadQueue,
+  removeCachedMediaBlob,
+  removeQueuedMediaUpload,
   retryFailedMediaUploads,
   stagePhotoForAsyncUpload,
   subscribeOfflineSyncEngine,
@@ -1372,6 +1374,11 @@ interface ReShoesContextValue {
   }) => Promise<ActionResult>;
   retryMediaUploads: () => Promise<number>;
   cancelQueuedMediaUpload: (photoId: string) => Promise<boolean>;
+  deletePhoto: (params: {
+    entityKind?: 'ORDER_PHOTO' | 'WORK_PHOTO';
+    recordId?: string;
+    photoId?: string;
+  }) => Promise<ActionResult>;
   clearLocalMediaCache: () => Promise<void>;
   triggerDeltaSync: (
     manual?: boolean,
@@ -2391,10 +2398,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               payload?: { photoId?: string; eventType?: string; orderId?: string | null; uploadStatus?: string };
             };
             if (msg.type === 'media:event' && msg.payload?.photoId) {
+              const targetPid = msg.payload.photoId;
+              if (msg.payload.eventType === 'MEDIA_SOFT_DELETED') {
+                setState((prev) => ({
+                  ...prev,
+                  orderPhotos: prev.orderPhotos.filter((p) => p.photoId !== targetPid && p.id !== targetPid),
+                  workPhotos: prev.workPhotos.filter((p) => p.photoId !== targetPid && p.id !== targetPid),
+                }));
+                void removeCachedMediaBlob(targetPid);
+                void removeQueuedMediaUpload(targetPid);
+              }
               if (typeof window !== 'undefined') {
                 window.dispatchEvent(
                   new CustomEvent('reshoes:media-synced', {
-                    detail: { photoId: msg.payload.photoId, event: msg.payload.eventType, source: 'ws' },
+                    detail: { photoId: targetPid, event: msg.payload.eventType, source: 'ws' },
                   })
                 );
               }
@@ -8269,6 +8286,73 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [activeMember, applyServerSnapshot, buildApiUrl, showToast]
   );
 
+  const deletePhoto = useCallback<ReShoesContextValue['deletePhoto']>(
+    async (params) => {
+      const cleanRecordId = (params.recordId || '').trim();
+      const cleanPhotoId = (params.photoId || '').trim();
+      if (!cleanRecordId && !cleanPhotoId) {
+        showToast('ID foto tidak valid.', 'error');
+        return { ok: false, error: 'ID foto tidak valid.' };
+      }
+      const idsToMatch = new Set([cleanRecordId, cleanPhotoId].filter(Boolean));
+      const matchesTarget = (p: { id: string; photoId?: string | null }) =>
+        idsToMatch.has(p.id) || Boolean(p.photoId && idsToMatch.has(p.photoId));
+
+      try {
+        const res = await fetch(buildApiUrl('/api/photos/delete'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+            'x-actor-id': activeMember?.id ?? '',
+          },
+          body: JSON.stringify({
+            entityKind: params.entityKind ?? null,
+            recordId: cleanRecordId || null,
+            photoId: cleanPhotoId || null,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          deletedPhotoIds?: string[];
+          snapshot?: DeltaSnapshotPayload;
+        };
+        if (!res.ok || !data.ok) {
+          const msg = data.error || 'Gagal menghapus foto.';
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+
+        if (data.snapshot) {
+          applyServerSnapshot(data.snapshot);
+        } else {
+          setState((prev) => ({
+            ...prev,
+            orderPhotos: params.entityKind === 'WORK_PHOTO' ? prev.orderPhotos : prev.orderPhotos.filter((p) => !matchesTarget(p)),
+            workPhotos: params.entityKind === 'ORDER_PHOTO' ? prev.workPhotos : prev.workPhotos.filter((p) => !matchesTarget(p)),
+          }));
+        }
+
+        const purgeIds = new Set<string>([...idsToMatch, ...(data.deletedPhotoIds ?? [])]);
+        await Promise.all(
+          Array.from(purgeIds).map(async (pid) => {
+            await removeCachedMediaBlob(pid);
+            await removeQueuedMediaUpload(pid);
+          })
+        );
+        firestoreDirtyRef.current = true;
+        showToast('Foto berhasil dihapus dari semua perangkat.', 'success');
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal menghubungi server saat menghapus foto.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [activeMember?.id, applyServerSnapshot, buildApiUrl, showToast]
+  );
+
   const retryMediaUploads = useCallback(async () => {
     const count = await retryFailedMediaUploads();
     void processAsyncMediaUploadQueue({
@@ -8914,6 +8998,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       stageAndUploadOrderPhotos,
       retryMediaUploads,
       cancelQueuedMediaUpload,
+      deletePhoto,
       clearLocalMediaCache,
       triggerDeltaSync,
       fetchSyncDashboard,
@@ -9134,6 +9219,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       stageAndUploadOrderPhotos,
       retryMediaUploads,
       cancelQueuedMediaUpload,
+      deletePhoto,
       clearLocalMediaCache,
       triggerDeltaSync,
       fetchSyncDashboard,

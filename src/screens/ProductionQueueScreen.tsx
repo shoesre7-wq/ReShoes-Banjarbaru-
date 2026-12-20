@@ -17,6 +17,7 @@ import {
   Search,
   ShieldAlert,
   Timer,
+  Trash2,
   Undo2,
   WifiOff,
   Wrench,
@@ -155,6 +156,7 @@ function stageStepVisual(status: AssignmentStatus, isHeld: boolean): {
 export const ProductionQueueScreen: React.FC = () => {
   const {
     state,
+    activeMember,
     activeTechnician,
     isManager,
     isOwner,
@@ -168,6 +170,7 @@ export const ProductionQueueScreen: React.FC = () => {
     submitToQc,
     stageAndUploadWorkPhoto,
     stageAndUploadOrderPhotos,
+    deletePhoto,
     requestHold,
     ownerUnlockQueueTask,
     addPairInventoryUsage,
@@ -215,16 +218,46 @@ export const ProductionQueueScreen: React.FC = () => {
   const [lightbox, setLightbox] = useState<{
     url: string;
     photoId?: string | null;
+    recordId?: string | null;
+    entityKind?: 'ORDER_PHOTO' | 'WORK_PHOTO' | null;
+    uploadedById?: string | null;
     thumbnailUrl?: string | null;
     mediumUrl?: string | null;
     originalUrl?: string | null;
     driveFileId?: string | null;
     caption?: string;
   } | null>(null);
+  const [confirmDeletePhoto, setConfirmDeletePhoto] = useState<{
+    entityKind: 'ORDER_PHOTO' | 'WORK_PHOTO';
+    recordId: string;
+    photoId?: string | null;
+    label: string;
+  } | null>(null);
+  const [deletingPhoto, setDeletingPhoto] = useState(false);
   const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
 
+  const canDeletePhoto = (uploadedById?: string | null) =>
+    isManager || !uploadedById || (Boolean(activeMember?.id) && uploadedById === activeMember?.id);
+
+  const handleConfirmDeletePhoto = async () => {
+    if (!confirmDeletePhoto || deletingPhoto) return;
+    setDeletingPhoto(true);
+    try {
+      const res = await deletePhoto({
+        entityKind: confirmDeletePhoto.entityKind,
+        recordId: confirmDeletePhoto.recordId,
+        photoId: confirmDeletePhoto.photoId ?? undefined,
+      });
+      if (res.ok) {
+        setConfirmDeletePhoto(null);
+      }
+    } finally {
+      setDeletingPhoto(false);
+    }
+  };
+
   const hasOpenModal = Boolean(
-    completeModalTask || holdTargetShoe || ownerUnlockTarget || usageTargetShoe || photoTargetShoe || qrShoe || lightbox
+    completeModalTask || holdTargetShoe || ownerUnlockTarget || usageTargetShoe || photoTargetShoe || qrShoe || lightbox || confirmDeletePhoto
   );
   useEffect(() => {
     if (hasOpenModal) return;
@@ -766,6 +799,9 @@ export const ProductionQueueScreen: React.FC = () => {
                               thumbPhotoObj.thumbnailUrl ||
                               thumbPhoto,
                             photoId: thumbPhotoObj.photoId ?? thumbPhotoObj.id,
+                            recordId: thumbPhotoObj.id,
+                            entityKind: 'docType' in thumbPhotoObj ? 'ORDER_PHOTO' : 'WORK_PHOTO',
+                            uploadedById: thumbPhotoObj.uploadedById,
                             thumbnailUrl: thumbPhotoObj.thumbnailUrl,
                             mediumUrl: thumbPhotoObj.mediumUrl,
                             originalUrl: thumbPhotoObj.originalUrl,
@@ -1202,66 +1238,118 @@ export const ProductionQueueScreen: React.FC = () => {
                           {totalCount > 0 && (
                             <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-6">
                               {shoePhotos.map((ph) => (
-                                <button
+                                <div
                                   key={`sop_${ph.id}`}
-                                  type="button"
-                                  onClick={() =>
-                                    setLightbox({
-                                      url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
-                                      photoId: ph.photoId ?? ph.id,
-                                      thumbnailUrl: ph.thumbnailUrl,
-                                      mediumUrl: ph.mediumUrl,
-                                      originalUrl: ph.originalUrl,
-                                      driveFileId: ph.driveFileId,
-                                      caption: `${shoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
-                                    })
-                                  }
-                                  className="relative aspect-square cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)]"
+                                  className="group relative aspect-square overflow-hidden rounded-lg border border-[var(--border-default)]"
                                 >
-                                  <SmartMediaImage
-                                    photoId={ph.photoId ?? ph.id}
-                                    src={ph.imageDataUrl}
-                                    thumbnailUrl={ph.thumbnailUrl}
-                                    mediumUrl={ph.mediumUrl}
-                                    originalUrl={ph.originalUrl}
-                                    driveFileId={ph.driveFileId}
-                                    variant="THUMBNAIL"
-                                    uploadStatus={ph.uploadStatus}
-                                    alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
-                                    className="h-full w-full object-cover"
-                                  />
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLightbox({
+                                        url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                                        photoId: ph.photoId ?? ph.id,
+                                        recordId: ph.id,
+                                        entityKind: 'ORDER_PHOTO',
+                                        uploadedById: ph.uploadedById,
+                                        thumbnailUrl: ph.thumbnailUrl,
+                                        mediumUrl: ph.mediumUrl,
+                                        originalUrl: ph.originalUrl,
+                                        driveFileId: ph.driveFileId,
+                                        caption: `${shoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                                      })
+                                    }
+                                    className="block h-full w-full cursor-zoom-in"
+                                  >
+                                    <SmartMediaImage
+                                      photoId={ph.photoId ?? ph.id}
+                                      src={ph.imageDataUrl}
+                                      thumbnailUrl={ph.thumbnailUrl}
+                                      mediumUrl={ph.mediumUrl}
+                                      originalUrl={ph.originalUrl}
+                                      driveFileId={ph.driveFileId}
+                                      variant="THUMBNAIL"
+                                      uploadStatus={ph.uploadStatus}
+                                      alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  </button>
+                                  {canDeletePhoto(ph.uploadedById) && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setConfirmDeletePhoto({
+                                          entityKind: 'ORDER_PHOTO',
+                                          recordId: ph.id,
+                                          photoId: ph.photoId ?? ph.id,
+                                          label: `${shoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}`,
+                                        });
+                                      }}
+                                      aria-label="Hapus foto"
+                                      title="Hapus foto"
+                                      className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-md bg-rose-600/90 text-white shadow-sm hover:bg-rose-600"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                                </div>
                               ))}
                               {shoeWp.map((wp) => (
-                                <button
+                                <div
                                   key={`swp_${wp.id}`}
-                                  type="button"
-                                  onClick={() =>
-                                    setLightbox({
-                                      url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
-                                      photoId: wp.photoId ?? wp.id,
-                                      thumbnailUrl: wp.thumbnailUrl,
-                                      mediumUrl: wp.mediumUrl,
-                                      originalUrl: wp.originalUrl,
-                                      driveFileId: wp.driveFileId,
-                                      caption: `${shoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
-                                    })
-                                  }
-                                  className="relative aspect-square cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)]"
+                                  className="group relative aspect-square overflow-hidden rounded-lg border border-[var(--border-default)]"
                                 >
-                                  <SmartMediaImage
-                                    photoId={wp.photoId ?? wp.id}
-                                    src={wp.imageDataUrl}
-                                    thumbnailUrl={wp.thumbnailUrl}
-                                    mediumUrl={wp.mediumUrl}
-                                    originalUrl={wp.originalUrl}
-                                    driveFileId={wp.driveFileId}
-                                    variant="THUMBNAIL"
-                                    uploadStatus={wp.uploadStatus}
-                                    alt={wp.photoType}
-                                    className="h-full w-full object-cover"
-                                  />
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLightbox({
+                                        url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
+                                        photoId: wp.photoId ?? wp.id,
+                                        recordId: wp.id,
+                                        entityKind: 'WORK_PHOTO',
+                                        uploadedById: wp.uploadedById,
+                                        thumbnailUrl: wp.thumbnailUrl,
+                                        mediumUrl: wp.mediumUrl,
+                                        originalUrl: wp.originalUrl,
+                                        driveFileId: wp.driveFileId,
+                                        caption: `${shoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
+                                      })
+                                    }
+                                    className="block h-full w-full cursor-zoom-in"
+                                  >
+                                    <SmartMediaImage
+                                      photoId={wp.photoId ?? wp.id}
+                                      src={wp.imageDataUrl}
+                                      thumbnailUrl={wp.thumbnailUrl}
+                                      mediumUrl={wp.mediumUrl}
+                                      originalUrl={wp.originalUrl}
+                                      driveFileId={wp.driveFileId}
+                                      variant="THUMBNAIL"
+                                      uploadStatus={wp.uploadStatus}
+                                      alt={wp.photoType}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  </button>
+                                  {canDeletePhoto(wp.uploadedById) && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setConfirmDeletePhoto({
+                                          entityKind: 'WORK_PHOTO',
+                                          recordId: wp.id,
+                                          photoId: wp.photoId ?? wp.id,
+                                          label: `${shoe.shoeCode} · ${wp.photoType}`,
+                                        });
+                                      }}
+                                      aria-label="Hapus foto"
+                                      title="Hapus foto"
+                                      className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-md bg-rose-600/90 text-white shadow-sm hover:bg-rose-600"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                                </div>
                               ))}
                             </div>
                           )}
@@ -1348,6 +1436,9 @@ export const ProductionQueueScreen: React.FC = () => {
                         setLightbox({
                           url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
                           photoId: ph.photoId ?? ph.id,
+                          recordId: ph.id,
+                          entityKind: 'WORK_PHOTO',
+                          uploadedById: ph.uploadedById,
                           thumbnailUrl: ph.thumbnailUrl,
                           mediumUrl: ph.mediumUrl,
                           originalUrl: ph.originalUrl,
@@ -1668,78 +1759,165 @@ export const ProductionQueueScreen: React.FC = () => {
               ) : (
                 <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                   {ordPhotos.map((ph) => (
-                    <button
+                    <div
                       key={`mop_${ph.id}`}
-                      type="button"
-                      onClick={() =>
-                        setLightbox({
-                          url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
-                          photoId: ph.photoId ?? ph.id,
-                          thumbnailUrl: ph.thumbnailUrl,
-                          mediumUrl: ph.mediumUrl,
-                          originalUrl: ph.originalUrl,
-                          driveFileId: ph.driveFileId,
-                          caption: `${photoTargetShoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
-                        })
-                      }
-                      className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
+                      className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                     >
-                      <SmartMediaImage
-                        photoId={ph.photoId ?? ph.id}
-                        src={ph.imageDataUrl}
-                        thumbnailUrl={ph.thumbnailUrl}
-                        mediumUrl={ph.mediumUrl}
-                        originalUrl={ph.originalUrl}
-                        driveFileId={ph.driveFileId}
-                        variant="MEDIUM"
-                        uploadStatus={ph.uploadStatus}
-                        alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
-                        className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
-                      />
-                      <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLightbox({
+                            url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                            photoId: ph.photoId ?? ph.id,
+                            recordId: ph.id,
+                            entityKind: 'ORDER_PHOTO',
+                            uploadedById: ph.uploadedById,
+                            thumbnailUrl: ph.thumbnailUrl,
+                            mediumUrl: ph.mediumUrl,
+                            originalUrl: ph.originalUrl,
+                            driveFileId: ph.driveFileId,
+                            caption: `${photoTargetShoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                          })
+                        }
+                        className="block h-full w-full cursor-zoom-in"
+                      >
+                        <SmartMediaImage
+                          photoId={ph.photoId ?? ph.id}
+                          src={ph.imageDataUrl}
+                          thumbnailUrl={ph.thumbnailUrl}
+                          mediumUrl={ph.mediumUrl}
+                          originalUrl={ph.originalUrl}
+                          driveFileId={ph.driveFileId}
+                          variant="MEDIUM"
+                          uploadStatus={ph.uploadStatus}
+                          alt={ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Foto Sepatu'}
+                          className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                        />
+                      </button>
+                      {canDeletePhoto(ph.uploadedById) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeletePhoto({
+                              entityKind: 'ORDER_PHOTO',
+                              recordId: ph.id,
+                              photoId: ph.photoId ?? ph.id,
+                              label: `${photoTargetShoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}`,
+                            });
+                          }}
+                          aria-label="Hapus foto"
+                          title="Hapus foto"
+                          className="absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-lg bg-rose-600/90 text-white shadow-sm hover:bg-rose-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <span className="pointer-events-none absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
                         {ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}
                       </span>
-                    </button>
+                    </div>
                   ))}
                   {wrkPhotos.map((wp) => (
-                    <button
+                    <div
                       key={`mwp_${wp.id}`}
-                      type="button"
-                      onClick={() =>
-                        setLightbox({
-                          url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
-                          photoId: wp.photoId ?? wp.id,
-                          thumbnailUrl: wp.thumbnailUrl,
-                          mediumUrl: wp.mediumUrl,
-                          originalUrl: wp.originalUrl,
-                          driveFileId: wp.driveFileId,
-                          caption: `${photoTargetShoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
-                        })
-                      }
-                      className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-default)]"
+                      className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                     >
-                      <SmartMediaImage
-                        photoId={wp.photoId ?? wp.id}
-                        src={wp.imageDataUrl}
-                        thumbnailUrl={wp.thumbnailUrl}
-                        mediumUrl={wp.mediumUrl}
-                        originalUrl={wp.originalUrl}
-                        driveFileId={wp.driveFileId}
-                        variant="MEDIUM"
-                        uploadStatus={wp.uploadStatus}
-                        alt={wp.photoType}
-                        className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
-                      />
-                      <span className="absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLightbox({
+                            url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
+                            photoId: wp.photoId ?? wp.id,
+                            recordId: wp.id,
+                            entityKind: 'WORK_PHOTO',
+                            uploadedById: wp.uploadedById,
+                            thumbnailUrl: wp.thumbnailUrl,
+                            mediumUrl: wp.mediumUrl,
+                            originalUrl: wp.originalUrl,
+                            driveFileId: wp.driveFileId,
+                            caption: `${photoTargetShoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
+                          })
+                        }
+                        className="block h-full w-full cursor-zoom-in"
+                      >
+                        <SmartMediaImage
+                          photoId={wp.photoId ?? wp.id}
+                          src={wp.imageDataUrl}
+                          thumbnailUrl={wp.thumbnailUrl}
+                          mediumUrl={wp.mediumUrl}
+                          originalUrl={wp.originalUrl}
+                          driveFileId={wp.driveFileId}
+                          variant="MEDIUM"
+                          uploadStatus={wp.uploadStatus}
+                          alt={wp.photoType}
+                          className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                        />
+                      </button>
+                      {canDeletePhoto(wp.uploadedById) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeletePhoto({
+                              entityKind: 'WORK_PHOTO',
+                              recordId: wp.id,
+                              photoId: wp.photoId ?? wp.id,
+                              label: `${photoTargetShoe.shoeCode} · ${wp.photoType}`,
+                            });
+                          }}
+                          aria-label="Hapus foto"
+                          title="Hapus foto"
+                          className="absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-lg bg-rose-600/90 text-white shadow-sm hover:bg-rose-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <span className="pointer-events-none absolute bottom-1 left-1 max-w-[90%] truncate rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-white">
                         {wp.photoType}
                       </span>
-                    </button>
+                    </div>
                   ))}
                 </div>
               )}
             </div>
           );
         })()}
+      </ModalDialog>
+
+      <ModalDialog
+        open={Boolean(confirmDeletePhoto)}
+        onClose={() => {
+          if (!deletingPhoto) setConfirmDeletePhoto(null);
+        }}
+        title="Hapus Foto?"
+        subtitle={confirmDeletePhoto?.label ?? ''}
+        maxWidthClass="max-w-sm"
+      >
+        <div className="space-y-4 text-xs">
+          <p className="text-[var(--text-secondary)]">
+            Foto ini akan dihapus dari Web, Android, dan semua perangkat terhubung. Tindakan ini tidak dapat dibatalkan.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={deletingPhoto}
+              onClick={() => setConfirmDeletePhoto(null)}
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2 font-semibold text-[var(--text-primary)] disabled:opacity-50"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={deletingPhoto}
+              onClick={() => void handleConfirmDeletePhoto()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 font-bold text-white hover:bg-rose-700 disabled:opacity-60"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {deletingPhoto ? 'Menghapus...' : 'Ya, Hapus'}
+            </button>
+          </div>
+        </div>
       </ModalDialog>
 
       <ShoeQrCodeModal shoe={qrShoe} onClose={() => setQrShoe(null)} printerSettings={state.printerSettings} />
@@ -1751,6 +1929,19 @@ export const ProductionQueueScreen: React.FC = () => {
         originalUrl={lightbox?.originalUrl}
         driveFileId={lightbox?.driveFileId}
         caption={lightbox?.caption}
+        canDelete={Boolean(lightbox && (lightbox.recordId || lightbox.photoId) && canDeletePhoto(lightbox.uploadedById))}
+        onDelete={
+          lightbox && (lightbox.recordId || lightbox.photoId)
+            ? async () => {
+                const res = await deletePhoto({
+                  entityKind: lightbox.entityKind ?? undefined,
+                  recordId: lightbox.recordId ?? undefined,
+                  photoId: lightbox.photoId ?? undefined,
+                });
+                return res.ok;
+              }
+            : undefined
+        }
         onClose={() => setLightbox(null)}
       />
 

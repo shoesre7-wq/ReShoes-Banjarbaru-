@@ -17,6 +17,7 @@ import {
   ZoomIn,
   ZoomOut,
   RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import {
   ARCHIVE_STATUS_LABELS,
@@ -590,11 +591,28 @@ const FullScreenPhotoViewer: React.FC<{
   originalUrl?: string | null;
   driveFileId?: string | null;
   caption?: string;
+  canDelete?: boolean;
+  deleting?: boolean;
+  onDelete?: () => Promise<boolean | void> | boolean | void;
   onClose: () => void;
-}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, driveFileId, caption, onClose }) => {
+}> = ({
+  imageUrl,
+  photoId,
+  thumbnailUrl,
+  mediumUrl,
+  originalUrl,
+  driveFileId,
+  caption,
+  canDelete,
+  deleting,
+  onDelete,
+  onClose,
+}) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletingLocal, setDeletingLocal] = useState(false);
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
@@ -714,6 +732,19 @@ const FullScreenPhotoViewer: React.FC<{
               {isNativeFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
             </button>
           )}
+          {onDelete && canDelete !== false && (
+            <button
+              type="button"
+              disabled={deleting || deletingLocal}
+              onClick={() => setConfirmDelete(true)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-rose-600/90 px-2.5 text-xs font-bold text-white hover:bg-rose-600 disabled:opacity-50"
+              aria-label="Hapus foto"
+              title="Hapus foto"
+            >
+              <Trash2 className="h-4 w-4" />
+              <span className="hidden sm:inline">Hapus</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -729,6 +760,47 @@ const FullScreenPhotoViewer: React.FC<{
           </button>
         </div>
       </div>
+
+      {confirmDelete && onDelete && (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/90 px-3 py-2.5 text-xs text-rose-100 sm:px-5"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span className="font-semibold">
+            Hapus foto ini dari semua perangkat? Tindakan ini tidak dapat dibatalkan.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={deleting || deletingLocal}
+              onClick={() => setConfirmDelete(false)}
+              className="rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 font-semibold text-white hover:bg-white/20 disabled:opacity-50"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={deleting || deletingLocal}
+              onClick={async () => {
+                setDeletingLocal(true);
+                try {
+                  const res = await onDelete();
+                  if (res !== false) {
+                    setConfirmDelete(false);
+                    onClose();
+                  }
+                } finally {
+                  setDeletingLocal(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 font-bold text-white hover:bg-rose-500 disabled:opacity-50"
+            >
+              {deleting || deletingLocal ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              <span>{deleting || deletingLocal ? 'Menghapus...' : 'Ya, Hapus'}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Scrollable Fullscreen Image Stage */}
       <div
@@ -788,8 +860,11 @@ export const FullScreenPhotoModal: React.FC<{
   originalUrl?: string | null;
   driveFileId?: string | null;
   caption?: string;
+  canDelete?: boolean;
+  deleting?: boolean;
+  onDelete?: () => Promise<boolean | void> | boolean | void;
   onClose: () => void;
-}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, driveFileId, caption, onClose }) => {
+}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, driveFileId, caption, canDelete, deleting, onDelete, onClose }) => {
   const hasMedia = Boolean(imageUrl || photoId || originalUrl || mediumUrl || thumbnailUrl || driveFileId);
   if (!hasMedia) return null;
 
@@ -804,6 +879,9 @@ export const FullScreenPhotoModal: React.FC<{
       originalUrl={originalUrl}
       driveFileId={driveFileId}
       caption={caption}
+      canDelete={canDelete}
+      deleting={deleting}
+      onDelete={onDelete}
       onClose={onClose}
     />
   );

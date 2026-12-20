@@ -12788,6 +12788,118 @@ export class ProductionQueueEngine {
     return { asset, snapshot };
   }
 
+  deletePhotoForMember(
+    actorId: string | undefined,
+    params: { photoId?: string | null; recordId?: string | null; entityKind?: 'ORDER_PHOTO' | 'WORK_PHOTO' | null }
+  ): {
+    ok: boolean;
+    deletedCount: number;
+    deletedIds: string[];
+    deletedPhotoIds: string[];
+    orderId: string | null;
+    entityKind: 'ORDER_PHOTO' | 'WORK_PHOTO' | null;
+    snapshot: ServerStateSnapshot;
+  } {
+    const actor = this.requireActor(actorId);
+    const cleanPhotoId = (params.photoId || '').trim();
+    const cleanRecordId = (params.recordId || '').trim();
+    if (!cleanPhotoId && !cleanRecordId) {
+      throw new QueueEngineError(400, 'INVALID_REQUEST', 'ID foto wajib disertakan untuk menghapus foto.');
+    }
+
+    const isAdminOrOwner = actor.role === 'OWNER' || actor.role === 'ADMIN';
+    const orderPhotos = this.getKv<OrderPhoto[]>('orderPhotos', []);
+    const workPhotos = this.getKv<WorkPhoto[]>('workPhotos', []);
+
+    const matchOrder = (op: OrderPhoto) =>
+      (cleanRecordId && op.id === cleanRecordId) ||
+      (cleanPhotoId && (op.photoId === cleanPhotoId || op.id === cleanPhotoId));
+    const matchWork = (wp: WorkPhoto) =>
+      (cleanRecordId && wp.id === cleanRecordId) ||
+      (cleanPhotoId && (wp.photoId === cleanPhotoId || wp.id === cleanPhotoId));
+
+    const matchedOrderPhotos = params.entityKind === 'WORK_PHOTO' ? [] : orderPhotos.filter(matchOrder);
+    const matchedWorkPhotos = params.entityKind === 'ORDER_PHOTO' ? [] : workPhotos.filter(matchWork);
+    const existingAsset = cleanPhotoId ? this.syncMedia.getMediaAsset(cleanPhotoId) : null;
+
+    if (matchedOrderPhotos.length === 0 && matchedWorkPhotos.length === 0 && !existingAsset) {
+      throw new QueueEngineError(404, 'MEDIA_NOT_FOUND', 'Foto tidak ditemukan.');
+    }
+
+    const allowedToDelete =
+      isAdminOrOwner ||
+      matchedOrderPhotos.every((op) => !op.uploadedById || op.uploadedById === actor.id) &&
+        matchedWorkPhotos.every((wp) => !wp.uploadedById || wp.uploadedById === actor.id) &&
+        (!existingAsset || existingAsset.createdBy === actor.id);
+
+    if (!allowedToDelete) {
+      throw new QueueEngineError(
+        403,
+        'FORBIDDEN',
+        'Hanya Owner, Admin, atau pengunggah foto yang dapat menghapus foto ini.'
+      );
+    }
+
+    const now = Date.now();
+    const deletedOrderIds = new Set(matchedOrderPhotos.map((p) => p.id));
+    const deletedWorkIds = new Set(matchedWorkPhotos.map((p) => p.id));
+    const deletedPhotoIds = Array.from(
+      new Set(
+        [
+          cleanPhotoId,
+          ...matchedOrderPhotos.map((p) => p.photoId ?? p.id),
+          ...matchedWorkPhotos.map((p) => p.photoId ?? p.id),
+          existingAsset?.photoId ?? '',
+        ].filter(Boolean)
+      )
+    );
+    const deletedIds = Array.from(new Set([...deletedOrderIds, ...deletedWorkIds, ...deletedPhotoIds]));
+
+    const nextOrderPhotos = deletedOrderIds.size > 0 ? orderPhotos.filter((p) => !deletedOrderIds.has(p.id)) : orderPhotos;
+    const nextWorkPhotos = deletedWorkIds.size > 0 ? workPhotos.filter((p) => !deletedWorkIds.has(p.id)) : workPhotos;
+
+    if (deletedOrderIds.size > 0) {
+      this.setKv('orderPhotos', nextOrderPhotos, now);
+    }
+    if (deletedWorkIds.size > 0) {
+      this.setKv('workPhotos', nextWorkPhotos, now);
+    }
+
+    for (const pid of deletedPhotoIds) {
+      this.syncMedia.softDeleteMediaAsset(pid, actor);
+    }
+
+    const primaryOrderId =
+      matchedOrderPhotos[0]?.orderId ?? existingAsset?.orderId ?? null;
+    const primaryKind: 'ORDER_PHOTO' | 'WORK_PHOTO' | null =
+      matchedWorkPhotos.length > 0
+        ? 'WORK_PHOTO'
+        : matchedOrderPhotos.length > 0
+          ? 'ORDER_PHOTO'
+          : existingAsset?.entityKind === 'WORK_PHOTO' || existingAsset?.entityKind === 'ORDER_PHOTO'
+            ? existingAsset.entityKind
+            : null;
+
+    this.insertAuditLog(
+      actor,
+      'PHOTO_DELETED',
+      primaryKind === 'WORK_PHOTO' ? 'WorkPhoto' : 'OrderPhoto',
+      deletedIds[0] || cleanPhotoId || cleanRecordId,
+      `${actor.displayName} menghapus foto (${deletedIds[0] || cleanPhotoId || cleanRecordId}).`
+    );
+
+    const snapshot = this.getFullSnapshot();
+    return {
+      ok: true,
+      deletedCount: deletedOrderIds.size + deletedWorkIds.size + (existingAsset && deletedOrderIds.size === 0 && deletedWorkIds.size === 0 ? 1 : 0),
+      deletedIds,
+      deletedPhotoIds,
+      orderId: primaryOrderId,
+      entityKind: primaryKind,
+      snapshot,
+    };
+  }
+
   getSyncDashboardForOwner(actorId: string | undefined) {
     this.requireOwner(actorId);
     const ordersCount = (this.db.prepare('SELECT COUNT(*) AS c FROM orders').get() as { c: number }).c;

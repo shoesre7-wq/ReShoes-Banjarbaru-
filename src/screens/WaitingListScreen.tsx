@@ -18,7 +18,7 @@ import { OrderPhoto, SERVICE_CODE_LABELS, ServiceCode, Shoe, WorkPhoto } from '.
 import { formatDate, formatLiveCountdown, formatRupiah, getDeadlineCardTheme } from '../utils/formatters';
 
 export const WaitingListScreen: React.FC = () => {
-  const { state, activeTechnician, isManager, claimAssignment, requestHold, showToast } = useReShoes();
+  const { state, activeMember, activeTechnician, isManager, claimAssignment, requestHold, deletePhoto, showToast } = useReShoes();
   const [skillFilter, setSkillFilter] = useState<'ALL' | ServiceCode>('ALL');
   const [search, setSearch] = useState('');
   const [holdTargetShoe, setHoldTargetShoe] = useState<Shoe | null>(null);
@@ -29,12 +29,17 @@ export const WaitingListScreen: React.FC = () => {
   const [lightbox, setLightbox] = useState<{
     url: string;
     photoId?: string | null;
+    recordId?: string | null;
+    entityKind?: 'ORDER_PHOTO' | 'WORK_PHOTO' | null;
+    uploadedById?: string | null;
     thumbnailUrl?: string | null;
     mediumUrl?: string | null;
     originalUrl?: string | null;
     driveFileId?: string | null;
     caption?: string;
   } | null>(null);
+  const canDeletePhoto = (uploadedById?: string | null) =>
+    isManager || !uploadedById || (Boolean(activeMember?.id) && uploadedById === activeMember?.id);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -347,6 +352,9 @@ export const WaitingListScreen: React.FC = () => {
                             thumbPhotoObj.thumbnailUrl ||
                             thumbPhoto,
                           photoId: thumbPhotoObj.photoId ?? thumbPhotoObj.id,
+                          recordId: thumbPhotoObj.id,
+                          entityKind: 'docType' in thumbPhotoObj ? 'ORDER_PHOTO' : 'WORK_PHOTO',
+                          uploadedById: thumbPhotoObj.uploadedById,
                           thumbnailUrl: thumbPhotoObj.thumbnailUrl,
                           mediumUrl: thumbPhotoObj.mediumUrl,
                           originalUrl: thumbPhotoObj.originalUrl,
@@ -551,6 +559,19 @@ export const WaitingListScreen: React.FC = () => {
         originalUrl={lightbox?.originalUrl}
         driveFileId={lightbox?.driveFileId}
         caption={lightbox?.caption}
+        canDelete={Boolean(lightbox && (lightbox.recordId || lightbox.photoId) && canDeletePhoto(lightbox.uploadedById))}
+        onDelete={
+          lightbox && (lightbox.recordId || lightbox.photoId)
+            ? async () => {
+                const res = await deletePhoto({
+                  entityKind: lightbox.entityKind ?? undefined,
+                  recordId: lightbox.recordId ?? undefined,
+                  photoId: lightbox.photoId ?? undefined,
+                });
+                return res.ok;
+              }
+            : undefined
+        }
         onClose={() => setLightbox(null)}
       />
     </div>

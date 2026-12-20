@@ -23,7 +23,7 @@ import {
 import { formatDateTime, formatRupiah } from '../utils/formatters';
 
 export const QualityControlScreen: React.FC = () => {
-  const { state, isManager, processQcInspection, stageAndUploadWorkPhoto, showToast } = useReShoes();
+  const { state, activeMember, isManager, processQcInspection, stageAndUploadWorkPhoto, deletePhoto, showToast } = useReShoes();
   const [inspectTarget, setInspectTarget] = useState<WorkAssignment | null>(null);
   const [qcNotes, setQcNotes] = useState('');
   const [rejectReason, setRejectReason] = useState('');
@@ -35,11 +35,16 @@ export const QualityControlScreen: React.FC = () => {
   const [lightbox, setLightbox] = useState<{
     url: string;
     photoId?: string | null;
+    recordId?: string | null;
+    entityKind?: 'ORDER_PHOTO' | 'WORK_PHOTO' | null;
+    uploadedById?: string | null;
     thumbnailUrl?: string | null;
     mediumUrl?: string | null;
     originalUrl?: string | null;
     caption?: string;
   } | null>(null);
+  const canDeletePhoto = (uploadedById?: string | null) =>
+    isManager || !uploadedById || (Boolean(activeMember?.id) && uploadedById === activeMember?.id);
 
   const shoesById = useMemo(() => {
     const map = new Map<string, Shoe>();
@@ -139,6 +144,9 @@ export const QualityControlScreen: React.FC = () => {
                           setLightbox({
                             url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
                             photoId: ph.photoId ?? ph.id,
+                            recordId: ph.id,
+                            entityKind: 'WORK_PHOTO',
+                            uploadedById: ph.uploadedById,
                             thumbnailUrl: ph.thumbnailUrl,
                             mediumUrl: ph.mediumUrl,
                             originalUrl: ph.originalUrl,
@@ -432,6 +440,19 @@ export const QualityControlScreen: React.FC = () => {
         mediumUrl={lightbox?.mediumUrl}
         originalUrl={lightbox?.originalUrl}
         caption={lightbox?.caption}
+        canDelete={Boolean(lightbox && (lightbox.recordId || lightbox.photoId) && canDeletePhoto(lightbox.uploadedById))}
+        onDelete={
+          lightbox && (lightbox.recordId || lightbox.photoId)
+            ? async () => {
+                const res = await deletePhoto({
+                  entityKind: lightbox.entityKind ?? undefined,
+                  recordId: lightbox.recordId ?? undefined,
+                  photoId: lightbox.photoId ?? undefined,
+                });
+                return res.ok;
+              }
+            : undefined
+        }
         onClose={() => setLightbox(null)}
       />
     </div>
