@@ -1,0 +1,67 @@
+rules_version = '2';
+
+// ReShoes Enterprise Centralized Media Storage Security Rules
+// Path layout: workshops/{workshopId}/photos/{photoId}/{variantFile}
+// Variants: thumbnail.{webp|jpg|jpeg|png}, medium.{webp|jpg|jpeg|png}, original.{webp|jpg|jpeg|png}
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwnerEmail() {
+      return isSignedIn()
+        && request.auth.token.email.lower() == 'shoesre7@gmail.com';
+    }
+
+    function isWorkshopMember(workshopId) {
+      return isOwnerEmail() || (
+        isSignedIn()
+        && firestore.exists(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid))
+        && firestore.get(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.role in ['OWNER', 'ADMIN', 'QC_INSPECTOR', 'TECHNICIAN']
+      );
+    }
+
+    function isAdminOrOwner(workshopId) {
+      return isOwnerEmail() || (
+        isSignedIn()
+        && firestore.exists(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid))
+        && firestore.get(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.role in ['OWNER', 'ADMIN']
+      );
+    }
+
+    function isAllowedImageMime() {
+      return request.resource.contentType.matches('image/(webp|jpeg|jpg|png)');
+    }
+
+    function isSafePhotoId(photoId) {
+      return photoId.matches('^[a-zA-Z0-9_-]{3,128}$');
+    }
+
+    function isValidVariantSize(fileName) {
+      return (fileName.matches('^thumbnail\\.(webp|jpg|jpeg|png)$') && request.resource.size > 0 && request.resource.size <= 250 * 1024)
+        || (fileName.matches('^medium\\.(webp|jpg|jpeg|png)$') && request.resource.size > 0 && request.resource.size <= 2 * 1024 * 1024)
+        || (fileName.matches('^original\\.(webp|jpg|jpeg|png)$') && request.resource.size > 0 && request.resource.size <= 15 * 1024 * 1024);
+    }
+
+    match /workshops/{workshopId}/photos/{photoId}/{fileName} {
+      allow read: if isWorkshopMember(workshopId)
+        && isSafePhotoId(photoId)
+        && fileName.matches('^(thumbnail|medium|original)\\.(webp|jpg|jpeg|png)$');
+
+      allow create, update: if isWorkshopMember(workshopId)
+        && isSafePhotoId(photoId)
+        && isAllowedImageMime()
+        && isValidVariantSize(fileName)
+        && request.resource.metadata.photoId == photoId
+        && request.resource.metadata.workshopId == workshopId;
+
+      allow delete: if isAdminOrOwner(workshopId);
+    }
+
+    // Default deny everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

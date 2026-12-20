@@ -11,7 +11,15 @@ import {
   ShieldAlert,
   Clock,
   Send,
+  Settings,
 } from 'lucide-react';
+import {
+  captureDeviceGpsPosition,
+  hasAndroidLocationSettingsShortcut,
+  openAndroidLocationSettings,
+  requestAndroidLocationPermissions,
+  type LiveGpsCaptureResult,
+} from '../services/deviceGps';
 import { useReShoes } from '../store/ReShoesContext';
 import {
   ReShoesCard,
@@ -43,15 +51,7 @@ import {
 } from '../domain/hrisAttendanceEngine';
 import { formatDateTime, formatRupiah } from '../utils/formatters';
 
-interface LiveGpsState {
-  status: 'IDLE' | 'LOCATING' | 'READY' | 'ERROR';
-  latitude: number | null;
-  longitude: number | null;
-  accuracyMeters: number | null;
-  isMockFlag: boolean;
-  errorMessage: string | null;
-  capturedAt: number | null;
-}
+type LiveGpsState = LiveGpsCaptureResult;
 
 const DAY_COLOR_CLASSES: Record<CalendarDayColor, string> = {
   GREEN: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40',
@@ -134,72 +134,25 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
   const todayStr = formatDateYmd(nowMs);
 
   const captureLiveGps = useCallback(() => {
-    const win = window as unknown as {
-      __RESHOES_MOCK_GPS__?: { latitude: number; longitude: number; accuracyMeters?: number; isMockFlag?: boolean };
-    };
-    if (win.__RESHOES_MOCK_GPS__) {
-      setGps({
-        status: 'READY',
-        latitude: win.__RESHOES_MOCK_GPS__.latitude,
-        longitude: win.__RESHOES_MOCK_GPS__.longitude,
-        accuracyMeters: win.__RESHOES_MOCK_GPS__.accuracyMeters ?? 12,
-        isMockFlag: Boolean(win.__RESHOES_MOCK_GPS__.isMockFlag),
-        errorMessage: null,
-        capturedAt: Date.now(),
-      });
-      return;
-    }
-
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGps({
-        status: 'ERROR',
-        latitude: null,
-        longitude: null,
-        accuracyMeters: null,
-        isMockFlag: false,
-        errorMessage: 'Perangkat/browser tidak mendukung Geolocation API.',
-        capturedAt: Date.now(),
-      });
-      return;
-    }
-
     setGps((prev) => ({ ...prev, status: 'LOCATING', errorMessage: null }));
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setGps({
-          status: 'READY',
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-          accuracyMeters: pos.coords.accuracy,
-          isMockFlag: false,
-          errorMessage: null,
-          capturedAt: Date.now(),
-        });
-      },
-      (err) => {
-        setGps({
-          status: 'ERROR',
-          latitude: null,
-          longitude: null,
-          accuracyMeters: null,
-          isMockFlag: false,
-          errorMessage:
-            err.code === 1
-              ? 'Izin lokasi ditolak. Aktifkan GPS/izin lokasi browser agar absen tervalidasi.'
-              : err.message || 'Gagal mendapatkan sinyal GPS.',
-          capturedAt: Date.now(),
-        });
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 },
-    );
+    void captureDeviceGpsPosition(12_000).then((res) => {
+      setGps(res);
+    });
   }, []);
+
+  const canOpenAndroidGpsSettings = hasAndroidLocationSettingsShortcut();
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       captureLiveGps();
     }, 0);
+    const onResume = () => captureLiveGps();
+    window.addEventListener('reshoes:app-resume', onResume);
     void fetchHrisKasOverview(monthKey);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('reshoes:app-resume', onResume);
+    };
   }, [captureLiveGps, fetchHrisKasOverview, monthKey]);
 
   const gpsPreview = useMemo(
@@ -531,9 +484,40 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
                   </div>
                 </div>
               ) : (
-                <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                  {gps.errorMessage || 'Menunggu pembacaan koordinat GPS perangkat...'}
-                </p>
+                <div className="space-y-2">
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                    {gps.errorMessage || 'Menunggu pembacaan koordinat GPS perangkat...'}
+                  </p>
+                  {gps.status !== 'LOCATING' && (
+                    <div className="flex flex-wrap gap-2">
+                      {canOpenAndroidGpsSettings && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!openAndroidLocationSettings()) captureLiveGps();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700"
+                        >
+                          <Settings className="h-3.5 w-3.5" />
+                          Buka Pengaturan GPS
+                        </button>
+                      )}
+                      {gps.status === 'PERMISSION_DENIED' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            requestAndroidLocationPermissions();
+                            captureLiveGps();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-primary)]"
+                        >
+                          <MapPin className="h-3.5 w-3.5" />
+                          Izinkan Lokasi
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
               {gpsPreview.suspicionReasons.length > 0 && (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
@@ -558,14 +542,23 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  disabled={busyAction || gpsPreview.isBlocked}
+                  disabled={busyAction || gps.status !== 'READY' || gpsPreview.isBlocked}
                   onClick={handleCheckIn}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <LogIn className="h-4 w-4" />
-                  {busyAction ? 'Memproses Absen Masuk...' : 'ABSEN MASUK SEKARANG'}
+                  {busyAction
+                    ? 'Memproses Absen Masuk...'
+                    : gps.status !== 'READY'
+                      ? 'Aktifkan GPS untuk Absen Masuk'
+                      : 'ABSEN MASUK SEKARANG'}
                 </button>
-                {gpsPreview.isBlocked && (
+                {gps.status !== 'READY' && gps.status !== 'LOCATING' && (
+                  <p className="text-xs font-semibold text-amber-600 dark:text-amber-400">
+                    GPS wajib aktif dan terbaca sebelum tombol Absen Masuk dapat digunakan.
+                  </p>
+                )}
+                {gps.status === 'READY' && gpsPreview.isBlocked && (
                   <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
                     Check-in di luar radius diblokir oleh kebijakan Owner. Dekati lokasi workshop lalu Refresh GPS.
                   </p>

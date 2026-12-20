@@ -187,9 +187,11 @@ import {
   PinRecordEntry,
   pushPhotoToFirestoreImmediately,
   splitBackupPayloadIntoHttpChunks,
+  subscribeWorkshopMediaMetadata,
   syncWorkshopStateToFirestore,
   WorkshopCloudPreview,
 } from '../services/firestoreSync';
+import { resolveFirebaseStorageDownloadUrl } from '../services/firebaseStorageMedia';
 import {
   buildEmptyDriveStagingRecord,
   type DriveStagingRecord,
@@ -218,7 +220,11 @@ import {
   subscribeOfflineSyncEngine,
   updateSyncCursorMeta,
 } from '../services/offlineSyncEngine';
-import { setSmartMediaAuthConfig, setSmartMediaFirestoreConfig } from '../components/SmartMediaImage';
+import {
+  setSmartMediaAuthConfig,
+  setSmartMediaFirestoreConfig,
+  setSmartMediaStorageResolver,
+} from '../components/SmartMediaImage';
 import type { SyncChangeRecord, SyncDashboardSummary } from '../types/models';
 
 interface SsotBackupPayloadShape {
@@ -1771,6 +1777,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       getAuthToken: () => authTokenRef.current,
       buildApiUrl,
     });
+    setSmartMediaStorageResolver({
+      resolveStorageUrl: (storagePath) => resolveFirebaseStorageDownloadUrl(storagePath),
+    });
     setSmartMediaFirestoreConfig({
       fetchPhotoFromFirestore: (photoId) => fetchPhotoDataUrlFromFirestore(photoId),
       healServerMedia: async (photoId, dataUrl) => {
@@ -1786,6 +1795,16 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
       },
     });
+    if (!authToken) return;
+    const unsubMediaMeta = subscribeWorkshopMediaMetadata((changedIds) => {
+      if (typeof window === 'undefined') return;
+      for (const pid of changedIds) {
+        window.dispatchEvent(new CustomEvent('reshoes:media-synced', { detail: { photoId: pid, source: 'firestore' } }));
+      }
+    });
+    return () => {
+      unsubMediaMeta();
+    };
   }, [buildApiUrl, authToken]);
 
   const buildWsUrl = useCallback(() => {
@@ -2369,7 +2388,18 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
               stateVersion?: number;
               latestCursor?: number;
               snapshot?: DeltaSnapshotPayload;
+              payload?: { photoId?: string; eventType?: string; orderId?: string | null; uploadStatus?: string };
             };
+            if (msg.type === 'media:event' && msg.payload?.photoId) {
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('reshoes:media-synced', {
+                    detail: { photoId: msg.payload.photoId, event: msg.payload.eventType, source: 'ws' },
+                  })
+                );
+              }
+              return;
+            }
             if (msg.type === 'container:pre_expiry_save') {
               containerExpiringSoonRef.current = true;
               void runEmergencyFullSaveRef.current?.(msg.reason || 'container_pre_expiry', {
@@ -2528,6 +2558,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('reshoes:app-resume', handleOnline);
     document.addEventListener('visibilitychange', handleVisibilityCheck);
 
     return () => {
@@ -2538,6 +2569,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('reshoes:app-resume', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibilityCheck);
       ws?.close();
     };
@@ -8070,23 +8102,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           workPhotos: mergeById(prev.workPhotos, [optimisticPhoto], { prepend: true }),
         }));
 
-        // Immediately back up real compressed bytes to Firestore so every role sees it across restarts/devices
-        void pushPhotoToFirestoreImmediately({ kind: 'WORK', item: optimisticPhoto });
-
-        // Background non-blocking upload
+        // Single consolidated background upload + verification + cloud metadata commit (no duplicate Base64 Firestore write)
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
-          onPhotoReadyForCloud: ({ item, mediumDataUrl, thumbnailDataUrl }) => {
+          onPhotoReadyForCloud: async ({ item, mediumDataUrl, thumbnailDataUrl, firebaseUrls, storagePaths, storageProvider }) => {
+            const httpsMed = firebaseUrls?.mediumUrl ?? null;
             const bestDataUrl =
-              mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
-                ? mediumDataUrl
-                : thumbnailDataUrl.startsWith('data:image/')
-                  ? thumbnailDataUrl
-                  : mediumDataUrl;
-            if (!bestDataUrl.startsWith('data:image/')) return;
+              httpsMed && /^https:\/\//i.test(httpsMed)
+                ? httpsMed
+                : mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
+                  ? mediumDataUrl
+                  : thumbnailDataUrl.startsWith('data:image/')
+                    ? thumbnailDataUrl
+                    : mediumDataUrl;
+            if (!bestDataUrl) return;
             if (item.entityKind === 'WORK_PHOTO') {
-              void pushPhotoToFirestoreImmediately({
+              await pushPhotoToFirestoreImmediately({
                 kind: 'WORK',
                 item: {
                   ...optimisticPhoto,
@@ -8096,6 +8128,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   shoeId: item.shoeId ?? optimisticPhoto.shoeId,
                   photoType: (item.stageType as PhotoType) || optimisticPhoto.photoType,
                   imageDataUrl: bestDataUrl,
+                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? optimisticPhoto.thumbnailUrl,
+                  mediumUrl: firebaseUrls?.mediumUrl ?? optimisticPhoto.mediumUrl,
+                  originalUrl: firebaseUrls?.originalUrl ?? optimisticPhoto.originalUrl,
+                  thumbnailPath: storagePaths?.thumbnailPath ?? null,
+                  mediumPath: storagePaths?.mediumPath ?? null,
+                  originalPath: storagePaths?.originalPath ?? null,
+                  storageProvider: storageProvider ?? null,
                 },
               });
             }
@@ -8169,24 +8208,23 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           orderPhotos: mergeById(prev.orderPhotos, optimisticList, { prepend: true }),
         }));
 
-        // Immediately back up every compressed order photo to Firestore for all workshop roles
-        for (const opItem of optimisticList) {
-          void pushPhotoToFirestoreImmediately({ kind: 'ORDER', item: opItem });
-        }
-
+        // Single consolidated background upload + verification + cloud metadata commit (no duplicate Base64 Firestore write)
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
-          onPhotoReadyForCloud: ({ item, mediumDataUrl, thumbnailDataUrl }) => {
+          onPhotoReadyForCloud: async ({ item, mediumDataUrl, thumbnailDataUrl, firebaseUrls, storagePaths, storageProvider }) => {
+            const httpsMed = firebaseUrls?.mediumUrl ?? null;
             const bestDataUrl =
-              mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
-                ? mediumDataUrl
-                : thumbnailDataUrl.startsWith('data:image/')
-                  ? thumbnailDataUrl
-                  : mediumDataUrl;
-            if (!bestDataUrl.startsWith('data:image/')) return;
+              httpsMed && /^https:\/\//i.test(httpsMed)
+                ? httpsMed
+                : mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
+                  ? mediumDataUrl
+                  : thumbnailDataUrl.startsWith('data:image/')
+                    ? thumbnailDataUrl
+                    : mediumDataUrl;
+            if (!bestDataUrl) return;
             if (item.entityKind === 'ORDER_PHOTO') {
-              void pushPhotoToFirestoreImmediately({
+              await pushPhotoToFirestoreImmediately({
                 kind: 'ORDER',
                 item: {
                   id: item.photoId,
@@ -8195,6 +8233,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   shoeId: item.shoeId ?? null,
                   docType: (item.stageType as OrderPhotoDocType) || 'INITIAL_CONDITION',
                   imageDataUrl: bestDataUrl,
+                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? null,
+                  mediumUrl: firebaseUrls?.mediumUrl ?? null,
+                  originalUrl: firebaseUrls?.originalUrl ?? null,
+                  thumbnailPath: storagePaths?.thumbnailPath ?? null,
+                  mediumPath: storagePaths?.mediumPath ?? null,
+                  originalPath: storagePaths?.originalPath ?? null,
+                  storageProvider: storageProvider ?? null,
                   isPrimary: optimisticList.find((x) => x.id === item.photoId)?.isPrimary ?? false,
                   caption: item.caption ?? 'Dokumentasi Order',
                   uploadedById: activeMember?.id ?? 'system',

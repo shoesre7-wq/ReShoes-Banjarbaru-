@@ -12,10 +12,32 @@ export interface ThreeTierOptimizedImage {
   imageHeight: number;
   mimeType: string;
   checksumSha256: string;
+  checksumThumbSha256: string;
+  checksumMediumSha256: string;
+  outputExt: 'webp' | 'jpg';
 }
 
 const THUMB_TARGET_MAX_BYTES = 50 * 1024; // 20-50 KB target
 const MEDIUM_TARGET_MAX_BYTES = 300 * 1024; // 100-300 KB target
+const ORIGINAL_TARGET_MAX_BYTES = 1_800 * 1024; // 1.8 MB target max for optimal archive
+const ALREADY_OPTIMAL_ORIGINAL_MAX_BYTES = 750 * 1024;
+
+let cachedPreferredMime: 'image/webp' | 'image/jpeg' | null = null;
+
+function detectPreferredMimeType(): 'image/webp' | 'image/jpeg' {
+  if (cachedPreferredMime) return cachedPreferredMime;
+  if (typeof document === 'undefined') return 'image/jpeg';
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 4;
+    canvas.height = 4;
+    const data = canvas.toDataURL('image/webp', 0.8);
+    cachedPreferredMime = data.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg';
+  } catch {
+    cachedPreferredMime = 'image/jpeg';
+  }
+  return cachedPreferredMime;
+}
 
 export function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -39,7 +61,7 @@ export async function computeBlobSha256(blob: Blob): Promise<string> {
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
   }
-  // Fallback deterministic FNV-1a 128-bit style hex if WebCrypto subtle unavailable
+  // Fallback deterministic hash only if WebCrypto subtle is unavailable (e.g. non-secure HTTP LAN)
   const view = new Uint8Array(buf);
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
@@ -52,12 +74,33 @@ export async function computeBlobSha256(blob: Blob): Promise<string> {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}${view.length.toString(16).padStart(8, '0')}`;
 }
 
-function loadBitmapOrImage(file: Blob): Promise<{
+async function loadBitmapOrImage(file: Blob): Promise<{
   width: number;
   height: number;
   draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void;
   cleanup: () => void;
 }> {
+  // Prefer createImageBitmap with EXIF orientation preservation for mobile camera photos
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      return {
+        width: bitmap.width || 1,
+        height: bitmap.height || 1,
+        draw: (ctx, w, h) => ctx.drawImage(bitmap, 0, 0, w, h),
+        cleanup: () => {
+          try {
+            bitmap.close();
+          } catch {
+            // Ignore close errors
+          }
+        },
+      };
+    } catch {
+      // Fallback to HTMLImageElement below
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -125,7 +168,7 @@ async function encodeScaledTier(params: {
   let quality = params.initialQuality;
   let blob = await canvasToBlob(canvas, params.mimeType, quality);
   while (blob.size > params.targetMaxBytes && quality > params.minQuality) {
-    quality = Math.max(params.minQuality, Number((quality - 0.12).toFixed(2)));
+    quality = Math.max(params.minQuality, Number((quality - 0.1).toFixed(2)));
     blob = await canvasToBlob(canvas, params.mimeType, quality);
     if (quality <= params.minQuality) break;
   }
@@ -133,13 +176,18 @@ async function encodeScaledTier(params: {
 }
 
 /**
- * Generates THUMBNAIL (20-50 KB), MEDIUM (100-300 KB), and OPTIMAL ORIGINAL tiers
- * plus SHA-256 checksum for duplicate image detection without losing shoe damage detail.
+ * Generates THUMBNAIL (280px, 20-50 KB), MEDIUM (1080px, 100-300 KB), and OPTIMAL ORIGINAL (<= 2048px)
+ * tiers preferring WebP with automatic JPEG fallback, EXIF orientation preservation, and per-variant SHA-256 checksums.
  */
 export async function optimizeImageIntoThreeTiers(file: File | Blob): Promise<ThreeTierOptimizedImage> {
-  const checksumSha256 = await computeBlobSha256(file);
   const loaded = await loadBitmapOrImage(file);
-  const mimeType = 'image/jpeg';
+  const preferredMime = detectPreferredMimeType();
+  const isAlreadyCompactWebpOrJpeg =
+    (file.type === 'image/webp' || file.type === 'image/jpeg') &&
+    file.size > 0 &&
+    file.size <= ALREADY_OPTIMAL_ORIGINAL_MAX_BYTES &&
+    loaded.width <= 2048 &&
+    loaded.height <= 2048;
 
   try {
     const [thumbnailBlob, mediumBlob, originalBlob] = await Promise.all([
@@ -147,11 +195,11 @@ export async function optimizeImageIntoThreeTiers(file: File | Blob): Promise<Th
         srcWidth: loaded.width,
         srcHeight: loaded.height,
         draw: loaded.draw,
-        maxDimension: 360,
+        maxDimension: 280,
         targetMaxBytes: THUMB_TARGET_MAX_BYTES,
-        initialQuality: 0.72,
-        minQuality: 0.42,
-        mimeType,
+        initialQuality: preferredMime === 'image/webp' ? 0.74 : 0.72,
+        minQuality: 0.44,
+        mimeType: preferredMime,
       }),
       encodeScaledTier({
         srcWidth: loaded.width,
@@ -159,26 +207,41 @@ export async function optimizeImageIntoThreeTiers(file: File | Blob): Promise<Th
         draw: loaded.draw,
         maxDimension: 1080,
         targetMaxBytes: MEDIUM_TARGET_MAX_BYTES,
-        initialQuality: 0.82,
+        initialQuality: preferredMime === 'image/webp' ? 0.82 : 0.8,
         minQuality: 0.52,
-        mimeType,
+        mimeType: preferredMime,
       }),
-      encodeScaledTier({
-        srcWidth: loaded.width,
-        srcHeight: loaded.height,
-        draw: loaded.draw,
-        maxDimension: 2048,
-        targetMaxBytes: 1_500 * 1024,
-        initialQuality: 0.9,
-        minQuality: 0.75,
-        mimeType,
-      }),
+      isAlreadyCompactWebpOrJpeg
+        ? Promise.resolve(file.slice(0, file.size, file.type))
+        : encodeScaledTier({
+            srcWidth: loaded.width,
+            srcHeight: loaded.height,
+            draw: loaded.draw,
+            maxDimension: 2048,
+            targetMaxBytes: ORIGINAL_TARGET_MAX_BYTES,
+            initialQuality: preferredMime === 'image/webp' ? 0.88 : 0.86,
+            minQuality: 0.72,
+            mimeType: preferredMime,
+          }),
     ]);
 
-    const [thumbnailDataUrl, mediumDataUrl, originalDataUrl] = await Promise.all([
+    const effectiveMime = originalBlob.type || preferredMime;
+    const outputExt: 'webp' | 'jpg' = effectiveMime.includes('webp') ? 'webp' : 'jpg';
+
+    const [
+      thumbnailDataUrl,
+      mediumDataUrl,
+      originalDataUrl,
+      checksumSha256,
+      checksumThumbSha256,
+      checksumMediumSha256,
+    ] = await Promise.all([
       blobToDataUrl(thumbnailBlob),
       blobToDataUrl(mediumBlob),
       blobToDataUrl(originalBlob),
+      computeBlobSha256(originalBlob),
+      computeBlobSha256(thumbnailBlob),
+      computeBlobSha256(mediumBlob),
     ]);
 
     return {
@@ -193,8 +256,11 @@ export async function optimizeImageIntoThreeTiers(file: File | Blob): Promise<Th
       originalSizeBytes: originalBlob.size,
       imageWidth: loaded.width,
       imageHeight: loaded.height,
-      mimeType,
+      mimeType: effectiveMime,
       checksumSha256,
+      checksumThumbSha256,
+      checksumMediumSha256,
+      outputExt,
     };
   } finally {
     loaded.cleanup();

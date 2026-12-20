@@ -32,6 +32,7 @@ import {
   type SaveMediaResult,
 } from './syncAndMediaEngine.ts';
 import { HrisAndKasDapurEngine, HrisKasError } from './hrisAndKasDapurEngine.ts';
+import { MediaGovernanceEngine } from './mediaGovernanceEngine.ts';
 import type {
   AiShoeAssessment,
   AnomalyAlert,
@@ -356,6 +357,7 @@ export class ProductionQueueEngine {
   private kvCache = new Map<string, unknown>();
   private txDelta: TxDeltaBucket | null = null;
   public readonly syncMedia: EnterpriseSyncMediaEngine;
+  public readonly mediaGovernance: MediaGovernanceEngine;
   public hrisKas!: HrisAndKasDapurEngine;
   public readonly freshDatabaseOnBoot: boolean;
   public readonly upgradedOnBoot: boolean;
@@ -434,6 +436,7 @@ export class ProductionQueueEngine {
     this.dbFilePath = activePath;
     this.db = openedDb;
     this.syncMedia = new EnterpriseSyncMediaEngine(this.db, this.dbFilePath);
+    this.mediaGovernance = new MediaGovernanceEngine(this.db, this.syncMedia);
     const persistedVersionRaw = Number(this.getKv<number>('state_version', 1));
     this.stateVersion = Number.isFinite(persistedVersionRaw) && persistedVersionRaw >= 1 ? Math.floor(persistedVersionRaw) : 1;
     const persistedEpoch = this.getKv<string>('storage_epoch', '');
@@ -12299,6 +12302,7 @@ export class ProductionQueueEngine {
   uploadAsyncMediaAndAttach(params: {
     actorId?: string;
     photoId?: string;
+    workshopId?: string | null;
     entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO';
     transactionId?: string;
     orderId: string;
@@ -12314,11 +12318,20 @@ export class ProductionQueueEngine {
     thumbnailDataUrl?: string;
     mediumDataUrl?: string;
     checksumSha256?: string;
+    checksumThumbSha256?: string | null;
+    checksumMediumSha256?: string | null;
     idempotencyKey?: string;
     originalFileId?: string | null;
     thumbnailFileId?: string | null;
     mediumFileId?: string | null;
     driveWebViewLink?: string | null;
+    thumbnailPath?: string | null;
+    mediumPath?: string | null;
+    originalPath?: string | null;
+    storageProvider?: MediaAsset['storageProvider'];
+    sourcePlatform?: MediaAsset['sourcePlatform'];
+    deviceId?: string | null;
+    uploadDurationMs?: number | null;
     snapshotMode?: SnapshotResponseMode;
   }): { media: SaveMediaResult; snapshot: ServerStateSnapshot } {
     const actor = this.requireActor(params.actorId);
@@ -12352,6 +12365,7 @@ export class ProductionQueueEngine {
 
       const mediaResult = this.syncMedia.saveMediaUpload({
         photoId: params.photoId,
+        workshopId: params.workshopId ?? 'reshoes-banjarbaru',
         actor,
         transactionId: resolvedTxId,
         orderId: resolvedOrderId,
@@ -12367,11 +12381,20 @@ export class ProductionQueueEngine {
         thumbnailDataUrl: params.thumbnailDataUrl,
         mediumDataUrl: params.mediumDataUrl,
         checksumSha256: params.checksumSha256,
+        checksumThumbSha256: params.checksumThumbSha256 ?? null,
+        checksumMediumSha256: params.checksumMediumSha256 ?? null,
         idempotencyKey: params.idempotencyKey,
         originalFileId: params.originalFileId,
         thumbnailFileId: params.thumbnailFileId,
         mediumFileId: params.mediumFileId,
         driveWebViewLink: params.driveWebViewLink,
+        thumbnailPath: params.thumbnailPath ?? null,
+        mediumPath: params.mediumPath ?? null,
+        originalPath: params.originalPath ?? null,
+        storageProvider: params.storageProvider,
+        sourcePlatform: params.sourcePlatform,
+        deviceId: params.deviceId ?? null,
+        uploadDurationMs: params.uploadDurationMs ?? null,
       });
 
       const asset = mediaResult.asset;
@@ -12385,17 +12408,26 @@ export class ProductionQueueEngine {
           addedWorkPhoto = {
             id: asset.photoId,
             photoId: asset.photoId,
+            workshopId: asset.workshopId ?? 'reshoes-banjarbaru',
             assignmentId: params.assignmentId,
+            orderId: resolvedOrderId,
             shoeId: resolvedShoeId,
             shoeCode: resolvedShoeCode,
             photoType: params.stageType as PhotoType,
             imageDataUrl: asset.mediumUrl,
+            thumbnailPath: asset.thumbnailPath ?? null,
+            mediumPath: asset.mediumPath ?? null,
+            originalPath: asset.originalPath ?? null,
             thumbnailUrl: asset.thumbnailUrl,
             mediumUrl: asset.mediumUrl,
             originalUrl: asset.originalUrl,
+            storageProvider: asset.storageProvider ?? 'SERVER_DURABLE',
+            sourcePlatform: asset.sourcePlatform ?? 'WEB',
+            deviceId: asset.deviceId ?? null,
             uploadStatus: asset.uploadStatus,
             driveFileId: asset.originalFileId,
             checksumSha256: asset.checksumSha256,
+            verifiedAt: asset.verifiedAt ?? null,
             caption: params.caption ?? null,
             uploadedById: actor.id,
             uploadedByName: actor.displayName,
@@ -12427,12 +12459,20 @@ export class ProductionQueueEngine {
           addedWorkPhoto = {
             ...prev,
             photoId: asset.photoId,
+            orderId: resolvedOrderId,
             imageDataUrl: asset.mediumUrl,
+            thumbnailPath: asset.thumbnailPath ?? prev.thumbnailPath ?? null,
+            mediumPath: asset.mediumPath ?? prev.mediumPath ?? null,
+            originalPath: asset.originalPath ?? prev.originalPath ?? null,
             thumbnailUrl: asset.thumbnailUrl,
             mediumUrl: asset.mediumUrl,
             originalUrl: asset.originalUrl,
+            storageProvider: asset.storageProvider ?? prev.storageProvider ?? 'SERVER_DURABLE',
+            sourcePlatform: asset.sourcePlatform ?? prev.sourcePlatform ?? 'WEB',
             uploadStatus: asset.uploadStatus,
             driveFileId: asset.originalFileId ?? prev.driveFileId,
+            verifiedAt: asset.verifiedAt ?? prev.verifiedAt ?? null,
+            version: (prev.version ?? 1) + 1,
             updatedAt: now,
           };
           const updatedList = [...workPhotos];
@@ -12442,7 +12482,7 @@ export class ProductionQueueEngine {
             entityType: 'WORK_PHOTO',
             recordId: addedWorkPhoto.id,
             operation: 'UPDATE',
-            version: (prev.version ?? 1) + 1,
+            version: addedWorkPhoto.version ?? 1,
             updatedBy: actor.id,
             actorName: actor.displayName,
             payload: addedWorkPhoto as unknown as Record<string, unknown>,
@@ -12464,16 +12504,25 @@ export class ProductionQueueEngine {
         const orderPhoto: OrderPhoto = {
           id: asset.photoId,
           photoId: asset.photoId,
+          workshopId: asset.workshopId ?? 'reshoes-banjarbaru',
           orderId: resolvedOrderId,
           shoeId: resolvedShoeId,
+          assignmentId: params.assignmentId ?? null,
           docType: (params.stageType as OrderPhotoDocType) || 'INITIAL_CONDITION',
           imageDataUrl: asset.mediumUrl,
+          thumbnailPath: asset.thumbnailPath ?? null,
+          mediumPath: asset.mediumPath ?? null,
+          originalPath: asset.originalPath ?? null,
           thumbnailUrl: asset.thumbnailUrl,
           mediumUrl: asset.mediumUrl,
           originalUrl: asset.originalUrl,
+          storageProvider: asset.storageProvider ?? 'SERVER_DURABLE',
+          sourcePlatform: asset.sourcePlatform ?? 'WEB',
+          deviceId: asset.deviceId ?? null,
           uploadStatus: asset.uploadStatus,
           driveFileId: asset.originalFileId,
           checksumSha256: asset.checksumSha256,
+          verifiedAt: asset.verifiedAt ?? null,
           isPrimary: !orderPhotos.some((o) => o.orderId === resolvedOrderId),
           caption: params.caption ?? 'Dokumentasi Order',
           uploadedById: actor.id,
@@ -12501,11 +12550,18 @@ export class ProductionQueueEngine {
           ...prev,
           photoId: asset.photoId,
           imageDataUrl: asset.mediumUrl,
+          thumbnailPath: asset.thumbnailPath ?? prev.thumbnailPath ?? null,
+          mediumPath: asset.mediumPath ?? prev.mediumPath ?? null,
+          originalPath: asset.originalPath ?? prev.originalPath ?? null,
           thumbnailUrl: asset.thumbnailUrl,
           mediumUrl: asset.mediumUrl,
           originalUrl: asset.originalUrl,
+          storageProvider: asset.storageProvider ?? prev.storageProvider ?? 'SERVER_DURABLE',
+          sourcePlatform: asset.sourcePlatform ?? prev.sourcePlatform ?? 'WEB',
           uploadStatus: asset.uploadStatus,
           driveFileId: asset.originalFileId ?? prev.driveFileId,
+          verifiedAt: asset.verifiedAt ?? prev.verifiedAt ?? null,
+          version: (prev.version ?? 1) + 1,
           updatedAt: now,
         };
         const updatedList = [...orderPhotos];
@@ -12515,7 +12571,7 @@ export class ProductionQueueEngine {
           entityType: 'ORDER_PHOTO',
           recordId: healed.id,
           operation: 'UPDATE',
-          version: (prev.version ?? 1) + 1,
+          version: healed.version ?? 1,
           updatedBy: actor.id,
           actorName: actor.displayName,
           payload: healed as unknown as Record<string, unknown>,
@@ -12528,6 +12584,50 @@ export class ProductionQueueEngine {
         snapshot: this.resolveSnapshotForMode(params.snapshotMode, { addedOrderPhotos }),
       };
     });
+  }
+
+  private requireOwnerOrAdmin(actorId: string | undefined): WorkshopMember {
+    const actor = this.requireActor(actorId);
+    if (actor.role !== 'OWNER' && actor.role !== 'ADMIN') {
+      throw new QueueEngineError(403, 'FORBIDDEN', 'Hanya Owner atau Admin yang memiliki akses ke pusat kontrol media.');
+    }
+    return actor;
+  }
+
+  getMediaControlCenterForAdmin(actorId: string | undefined) {
+    this.requireOwnerOrAdmin(actorId);
+    return this.mediaGovernance.buildControlCenterSummary();
+  }
+
+  runMediaReconciliationForAdmin(actorId: string | undefined) {
+    this.requireOwnerOrAdmin(actorId);
+    return this.mediaGovernance.runReconciliation();
+  }
+
+  runMediaMigrationForAdmin(actorId: string | undefined, opts?: { dryRun?: boolean; batchSize?: number }) {
+    const actor = this.requireOwnerOrAdmin(actorId);
+    return this.mediaGovernance.runLegacyMigration({ actor, dryRun: opts?.dryRun, batchSize: opts?.batchSize });
+  }
+
+  repairMediaMetadataForAdmin(actorId: string | undefined) {
+    this.requireOwnerOrAdmin(actorId);
+    return this.mediaGovernance.repairMetadata();
+  }
+
+  verifyMediaAssetForAdmin(actorId: string | undefined, photoIds?: string[]) {
+    this.requireActor(actorId);
+    const ids =
+      photoIds && photoIds.length > 0
+        ? photoIds
+        : (
+            this.db.prepare('SELECT photo_id FROM media_assets WHERE deleted_at IS NULL LIMIT 250').all() as Array<{
+              photo_id: string;
+            }>
+          ).map((r) => r.photo_id);
+    return ids.map((photoId) => ({
+      photoId,
+      ...this.syncMedia.verifyMediaVariantPresence(photoId),
+    }));
   }
 
   linkMediaDriveLinks(params: {

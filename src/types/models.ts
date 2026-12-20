@@ -712,27 +712,42 @@ export type MediaUploadStatus =
   | 'LOCAL_PENDING'
   | 'WAITING_UPLOAD'
   | 'UPLOADING'
+  | 'SERVER_RECEIVED'
+  | 'STORAGE_VERIFIED'
+  | 'METADATA_COMMITTED'
   | 'COMPLETED'
   | 'FAILED'
   | 'RETRYING'
   | 'CANCELLED';
 
 export type MediaVariant = 'THUMBNAIL' | 'MEDIUM' | 'ORIGINAL';
+export type MediaStorageProvider = 'FIREBASE_STORAGE' | 'SERVER_DURABLE' | 'GOOGLE_DRIVE' | 'LEGACY_INLINE' | 'MISSING';
+export type MediaSourcePlatform = 'ANDROID_APK' | 'WEB' | 'SERVER';
+export type MediaMigrationStatus = 'PENDING' | 'MIGRATED' | 'MISSING_SOURCE' | 'FAILED' | 'NOT_NEEDED';
 
 export interface WorkPhoto {
   id: string;
   photoId?: string;
+  workshopId?: string | null;
   assignmentId: string;
+  orderId?: string | null;
   shoeId?: string | null;
   shoeCode?: string | null;
   photoType: PhotoType;
   imageDataUrl: string;
+  thumbnailPath?: string | null;
+  mediumPath?: string | null;
+  originalPath?: string | null;
   thumbnailUrl?: string | null;
   mediumUrl?: string | null;
   originalUrl?: string | null;
+  storageProvider?: MediaStorageProvider | null;
+  sourcePlatform?: MediaSourcePlatform | null;
+  deviceId?: string | null;
   uploadStatus?: MediaUploadStatus;
   driveFileId?: string | null;
   checksumSha256?: string | null;
+  verifiedAt?: number | null;
   caption?: string | null;
   uploadedById: string;
   uploadedByName: string;
@@ -740,21 +755,31 @@ export interface WorkPhoto {
   version?: number;
   updatedAt?: number;
   createdAt: number;
+  deletedAt?: number | null;
 }
 
 export interface OrderPhoto {
   id: string;
   photoId?: string;
+  workshopId?: string | null;
   orderId: string;
   shoeId?: string | null;
+  assignmentId?: string | null;
   docType: OrderPhotoDocType;
   imageDataUrl: string;
+  thumbnailPath?: string | null;
+  mediumPath?: string | null;
+  originalPath?: string | null;
   thumbnailUrl?: string | null;
   mediumUrl?: string | null;
   originalUrl?: string | null;
+  storageProvider?: MediaStorageProvider | null;
+  sourcePlatform?: MediaSourcePlatform | null;
+  deviceId?: string | null;
   uploadStatus?: MediaUploadStatus;
   driveFileId?: string | null;
   checksumSha256?: string | null;
+  verifiedAt?: number | null;
   isPrimary: boolean;
   caption?: string | null;
   uploadedById: string;
@@ -763,6 +788,7 @@ export interface OrderPhoto {
   version?: number;
   updatedAt?: number;
   createdAt: number;
+  deletedAt?: number | null;
 }
 
 export interface QcInspection {
@@ -2539,6 +2565,7 @@ export type SyncEntityType =
 
 export interface MediaAsset {
   photoId: string;
+  workshopId?: string | null;
   transactionId: string;
   orderId: string;
   shoeId?: string | null;
@@ -2547,18 +2574,33 @@ export interface MediaAsset {
   stageType: string;
   ownerId: string;
   ownerName: string;
+  uploadedById?: string | null;
+  uploadedByName?: string | null;
   fileName: string;
   checksumSha256: string;
+  checksumThumbSha256?: string | null;
+  checksumMediumSha256?: string | null;
   originalFileId: string | null;
   thumbnailFileId: string | null;
   mediumFileId: string | null;
+  thumbnailPath?: string | null;
+  mediumPath?: string | null;
+  originalPath?: string | null;
   mimeType: string;
   fileSize: number;
+  originalSizeBytes?: number;
   thumbnailSize: number;
+  thumbnailSizeBytes?: number;
   mediumSize: number;
+  mediumSizeBytes?: number;
   imageWidth: number;
   imageHeight: number;
   uploadStatus: MediaUploadStatus;
+  storageProvider?: MediaStorageProvider | null;
+  sourcePlatform?: MediaSourcePlatform | null;
+  deviceId?: string | null;
+  migrationStatus?: MediaMigrationStatus | null;
+  uploadDurationMs?: number | null;
   idempotencyKey?: string | null;
   retryCount: number;
   lastError?: string | null;
@@ -2566,10 +2608,134 @@ export interface MediaAsset {
   mediumUrl: string;
   originalUrl: string;
   driveWebViewLink?: string | null;
+  verifiedAt?: number | null;
+  version?: number;
   createdBy: string;
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
+}
+
+export interface RealtimeMediaEventPayload {
+  eventType:
+    | 'MEDIA_UPLOADED'
+    | 'MEDIA_VERIFIED'
+    | 'MEDIA_DRIVE_LINKED'
+    | 'MEDIA_METADATA_REPAIRED'
+    | 'MEDIA_RESTORED'
+    | 'MEDIA_SOFT_DELETED';
+  photoId: string;
+  orderId: string | null;
+  entityId: string | null;
+  entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO' | 'GENERAL';
+  version: number;
+  uploadStatus: MediaUploadStatus;
+  updatedAt: number;
+}
+
+export interface MediaReconciliationIssue {
+  issueType:
+    | 'MISSING_FILE'
+    | 'MISSING_VARIANT'
+    | 'ORPHAN_FILE'
+    | 'BROKEN_REFERENCE'
+    | 'DUPLICATE_CHECKSUM'
+    | 'STUCK_UPLOAD'
+    | 'WRONG_ORDER_LINK'
+    | 'CHECKSUM_MISMATCH'
+    | 'MISSING_METADATA';
+  severity: 'HIGH' | 'MEDIUM' | 'LOW';
+  photoId: string;
+  orderId?: string | null;
+  entityKind?: 'WORK_PHOTO' | 'ORDER_PHOTO' | 'GENERAL';
+  detail: string;
+  detectedAt: number;
+  recommendedAction: string;
+}
+
+export interface MediaReconciliationReport {
+  checkedAt: number;
+  totalReferencesChecked: number;
+  totalAssetsChecked: number;
+  totalBlobKeysChecked: number;
+  healthyAssetsCount: number;
+  missingFilesCount: number;
+  missingVariantsCount: number;
+  orphanFilesCount: number;
+  brokenReferencesCount: number;
+  duplicateChecksumsCount: number;
+  stuckUploadsCount: number;
+  wrongOrderLinksCount: number;
+  checksumMismatchesCount: number;
+  missingMetadataCount: number;
+  issues: MediaReconciliationIssue[];
+}
+
+export interface MediaMigrationReport {
+  runAt: number;
+  dryRun: boolean;
+  totalScanned: number;
+  migratedCount: number;
+  alreadyMigratedCount: number;
+  pendingCount: number;
+  failedCount: number;
+  missingSourceCount: number;
+  deduplicatedCount: number;
+  bytesMigrated: number;
+  items: Array<{
+    photoId: string;
+    entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO';
+    orderId: string;
+    status: MediaMigrationStatus;
+    storageProvider: MediaStorageProvider;
+    reason: string;
+  }>;
+}
+
+export interface MediaControlCenterSummary {
+  generatedAt: number;
+  totalImages: number;
+  totalCompleted: number;
+  totalPending: number;
+  totalFailed: number;
+  totalRetrying: number;
+  totalStuck: number;
+  totalCorrupt: number;
+  totalMissingMetadata: number;
+  totalOrphanFiles: number;
+  totalMissingFromCloud: number;
+  totalBrokenReferences: number;
+  totalDuplicateChecksums: number;
+  storageUsageBytes: {
+    original: number;
+    medium: number;
+    thumbnail: number;
+    total: number;
+    mediaBlobsTableBytes: number;
+  };
+  averageUploadDurationMs: number;
+  uploadSuccessRatePct: number;
+  failureRatePct: number;
+  lastSuccessfulSyncAt: number | null;
+  activeDevicesCount: number;
+  providerBreakdown: Array<{ provider: string; count: number }>;
+  platformBreakdown: Array<{ platform: string; count: number }>;
+  statusBreakdown: Array<{ status: string; count: number }>;
+  dailyUploadSeries: Array<{ label: string; count: number; failed: number; bytesKb: number }>;
+  sizeDistribution: Array<{ label: string; count: number }>;
+  recentFailures: Array<{
+    photoId: string;
+    orderId: string;
+    stageType: string;
+    status: MediaUploadStatus;
+    retryCount: number;
+    lastError: string | null;
+    updatedAt: number;
+    sourcePlatform: string;
+  }>;
+  assets: MediaAsset[];
+  lastReconciliation: MediaReconciliationReport | null;
+  lastMigration: MediaMigrationReport | null;
 }
 
 export interface SyncChangeRecord {
@@ -2740,6 +2906,23 @@ export interface MediaUploadQueueItem {
   thumbnailFileId?: string | null;
   mediumFileId?: string | null;
   driveWebViewLink?: string | null;
+  workshopId?: string | null;
+  thumbnailPath?: string | null;
+  mediumPath?: string | null;
+  originalPath?: string | null;
+  thumbnailUrl?: string | null;
+  mediumUrl?: string | null;
+  originalUrl?: string | null;
+  storageProvider?: MediaStorageProvider | null;
+  sourcePlatform?: MediaSourcePlatform | null;
+  deviceId?: string | null;
+  checksumThumbSha256?: string | null;
+  checksumMediumSha256?: string | null;
+  verifiedAt?: number | null;
+  uploadDurationMs?: number | null;
+  serverReceived?: boolean;
+  storageVerified?: boolean;
+  metadataCommitted?: boolean;
   createdBy: string;
   createdAt: number;
   updatedAt: number;

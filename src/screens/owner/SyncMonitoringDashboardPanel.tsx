@@ -31,6 +31,7 @@ import { useReShoes } from '../../store/ReShoesContext';
 import { shareAllReshoesMediaWithAnyone } from '../../services/googleDriveMedia';
 import type { MediaUploadStatus, SyncDashboardSummary, SyncHealthColor } from '../../types/models';
 import { formatDateTime } from '../../utils/formatters';
+import { MediaControlCenterPanel } from './MediaControlCenterPanel';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -51,6 +52,9 @@ function getUploadStatusTone(status: MediaUploadStatus): BadgeTone {
       return 'success';
     case 'UPLOADING':
     case 'WAITING_UPLOAD':
+    case 'SERVER_RECEIVED':
+    case 'STORAGE_VERIFIED':
+    case 'METADATA_COMMITTED':
       return 'info';
     case 'RETRYING':
     case 'LOCAL_PENDING':
@@ -787,6 +791,9 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
           </div>
         )}
       </ReShoesCard>
+
+      {/* 9. Enterprise Media Synchronization Control Center */}
+      <MediaControlCenterPanel />
     </div>
   );
 };

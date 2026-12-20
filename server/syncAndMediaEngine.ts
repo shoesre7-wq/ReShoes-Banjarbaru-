@@ -48,6 +48,16 @@ export interface SaveMediaInput {
   thumbnailFileId?: string | null;
   mediumFileId?: string | null;
   driveWebViewLink?: string | null;
+  workshopId?: string | null;
+  thumbnailPath?: string | null;
+  mediumPath?: string | null;
+  originalPath?: string | null;
+  checksumThumbSha256?: string | null;
+  checksumMediumSha256?: string | null;
+  storageProvider?: MediaAsset['storageProvider'];
+  sourcePlatform?: MediaAsset['sourcePlatform'];
+  deviceId?: string | null;
+  uploadDurationMs?: number | null;
   uploadStatus?: MediaUploadStatus;
 }
 
@@ -56,6 +66,12 @@ export interface SaveMediaResult {
   deduplicated: boolean;
   dedupReason: 'IDEMPOTENCY_KEY' | 'SHA256_DUPLICATE' | null;
   reusedStorageFromPhotoId: string | null;
+  serverVerified: boolean;
+  variantsPresent: {
+    thumbnail: boolean;
+    medium: boolean;
+    original: boolean;
+  };
 }
 
 export interface MediaBinaryResult {
@@ -331,6 +347,21 @@ export class EnterpriseSyncMediaEngine {
       CREATE INDEX IF NOT EXISTS idx_sync_metrics_created
         ON sync_metrics_log(created_at DESC);
     `);
+
+    // 7. Additive enterprise media metadata columns (non-destructive migration)
+    this.ensureColumnExists('media_assets', 'workshop_id', "TEXT DEFAULT 'reshoes-banjarbaru'");
+    this.ensureColumnExists('media_assets', 'thumbnail_path', 'TEXT');
+    this.ensureColumnExists('media_assets', 'medium_path', 'TEXT');
+    this.ensureColumnExists('media_assets', 'original_path', 'TEXT');
+    this.ensureColumnExists('media_assets', 'checksum_thumb_sha256', 'TEXT');
+    this.ensureColumnExists('media_assets', 'checksum_medium_sha256', 'TEXT');
+    this.ensureColumnExists('media_assets', 'storage_provider', "TEXT DEFAULT 'SERVER_DURABLE'");
+    this.ensureColumnExists('media_assets', 'source_platform', "TEXT DEFAULT 'WEB'");
+    this.ensureColumnExists('media_assets', 'device_id', 'TEXT');
+    this.ensureColumnExists('media_assets', 'migration_status', "TEXT DEFAULT 'NOT_NEEDED'");
+    this.ensureColumnExists('media_assets', 'upload_duration_ms', 'INTEGER DEFAULT 0');
+    this.ensureColumnExists('media_assets', 'verified_at', 'INTEGER');
+    this.ensureColumnExists('media_assets', 'version', 'INTEGER NOT NULL DEFAULT 1');
   }
 
   private resolveSafeMediaPath(relPath: string): string | null {
@@ -900,28 +931,49 @@ export class EnterpriseSyncMediaEngine {
 
   private rowToMediaAsset(r: Record<string, unknown>): MediaAsset {
     const photoId = String(r.photo_id);
+    const fileSize = Number(r.file_size ?? 0);
+    const thumbnailSize = Number(r.thumbnail_size ?? 0);
+    const mediumSize = Number(r.medium_size ?? 0);
+    const ownerId = String(r.owner_id);
+    const ownerName = String(r.owner_name);
     return {
       photoId,
+      workshopId: (r.workshop_id as string | null) ?? 'reshoes-banjarbaru',
       transactionId: String(r.transaction_id),
       orderId: String(r.order_id),
       shoeId: (r.shoe_id as string | null) ?? null,
       assignmentId: (r.assignment_id as string | null) ?? null,
       entityKind: (r.entity_kind as MediaAsset['entityKind']) ?? 'WORK_PHOTO',
       stageType: String(r.stage_type),
-      ownerId: String(r.owner_id),
-      ownerName: String(r.owner_name),
+      ownerId,
+      ownerName,
+      uploadedById: String(r.created_by || ownerId),
+      uploadedByName: ownerName,
       fileName: String(r.file_name),
       checksumSha256: String(r.checksum_sha256),
+      checksumThumbSha256: (r.checksum_thumb_sha256 as string | null) ?? null,
+      checksumMediumSha256: (r.checksum_medium_sha256 as string | null) ?? null,
       originalFileId: (r.original_file_id as string | null) ?? null,
       thumbnailFileId: (r.thumbnail_file_id as string | null) ?? null,
       mediumFileId: (r.medium_file_id as string | null) ?? null,
+      thumbnailPath: (r.thumbnail_path as string | null) ?? null,
+      mediumPath: (r.medium_path as string | null) ?? null,
+      originalPath: (r.original_path as string | null) ?? null,
       mimeType: String(r.mime_type || 'image/jpeg'),
-      fileSize: Number(r.file_size ?? 0),
-      thumbnailSize: Number(r.thumbnail_size ?? 0),
-      mediumSize: Number(r.medium_size ?? 0),
+      fileSize,
+      originalSizeBytes: fileSize,
+      thumbnailSize,
+      thumbnailSizeBytes: thumbnailSize,
+      mediumSize,
+      mediumSizeBytes: mediumSize,
       imageWidth: Number(r.image_width ?? 0),
       imageHeight: Number(r.image_height ?? 0),
       uploadStatus: (r.upload_status as MediaUploadStatus) ?? 'COMPLETED',
+      storageProvider: (r.storage_provider as MediaAsset['storageProvider']) ?? 'SERVER_DURABLE',
+      sourcePlatform: (r.source_platform as MediaAsset['sourcePlatform']) ?? 'WEB',
+      deviceId: (r.device_id as string | null) ?? null,
+      migrationStatus: (r.migration_status as MediaAsset['migrationStatus']) ?? 'NOT_NEEDED',
+      uploadDurationMs: r.upload_duration_ms ? Number(r.upload_duration_ms) : null,
       idempotencyKey: (r.idempotency_key as string | null) ?? null,
       retryCount: Number(r.retry_count ?? 0),
       lastError: (r.last_error as string | null) ?? null,
@@ -929,10 +981,43 @@ export class EnterpriseSyncMediaEngine {
       mediumUrl: `/api/media/${encodeURIComponent(photoId)}/medium`,
       originalUrl: `/api/media/${encodeURIComponent(photoId)}/original`,
       driveWebViewLink: (r.drive_web_view_link as string | null) ?? null,
+      verifiedAt: r.verified_at ? Number(r.verified_at) : null,
+      version: Math.max(1, Number(r.version ?? 1)),
       createdBy: String(r.created_by),
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
       deletedAt: r.deleted_at ? Number(r.deleted_at) : null,
+    };
+  }
+
+  verifyMediaVariantPresence(photoId: string): {
+    exists: boolean;
+    thumbnail: boolean;
+    medium: boolean;
+    original: boolean;
+    originalChecksumMatch: boolean | null;
+  } {
+    const row = this.db
+      .prepare('SELECT * FROM media_assets WHERE photo_id = ? AND deleted_at IS NULL')
+      .get(photoId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return { exists: false, thumbnail: false, medium: false, original: false, originalChecksumMatch: null };
+    }
+    const origBuf = this.readMediaBuffer((row.local_original_path as string | null) ?? null);
+    const medBuf = this.readMediaBuffer((row.local_medium_path as string | null) ?? null);
+    const thumbBuf = this.readMediaBuffer((row.local_thumbnail_path as string | null) ?? null);
+    const expectedHash = String(row.checksum_sha256 || '').trim().toLowerCase();
+    let originalChecksumMatch: boolean | null = null;
+    if (origBuf && expectedHash && expectedHash.length === 64) {
+      const actualHash = createHash('sha256').update(origBuf).digest('hex').toLowerCase();
+      originalChecksumMatch = actualHash === expectedHash;
+    }
+    return {
+      exists: true,
+      thumbnail: Boolean(thumbBuf && thumbBuf.length > 0),
+      medium: Boolean(medBuf && medBuf.length > 0),
+      original: Boolean(origBuf && origBuf.length > 0),
+      originalChecksumMatch,
     };
   }
 
@@ -992,11 +1077,14 @@ export class EnterpriseSyncMediaEngine {
         .get(idempotencyKey) as Record<string, unknown> | undefined;
       if (existingByIdem) {
         ensureExistingRowFiles(existingByIdem);
+        const vp = this.verifyMediaVariantPresence(String(existingByIdem.photo_id));
         return {
           asset: this.rowToMediaAsset(existingByIdem),
           deduplicated: true,
           dedupReason: 'IDEMPOTENCY_KEY',
           reusedStorageFromPhotoId: String(existingByIdem.photo_id),
+          serverVerified: vp.thumbnail && vp.medium && vp.original,
+          variantsPresent: { thumbnail: vp.thumbnail, medium: vp.medium, original: vp.original },
         };
       }
     }
@@ -1015,11 +1103,14 @@ export class EnterpriseSyncMediaEngine {
       .get(checksumSha256, input.transactionId, input.stageType) as Record<string, unknown> | undefined;
     if (existingSameTx) {
       ensureExistingRowFiles(existingSameTx);
+      const vp = this.verifyMediaVariantPresence(String(existingSameTx.photo_id));
       return {
         asset: this.rowToMediaAsset(existingSameTx),
         deduplicated: true,
         dedupReason: 'SHA256_DUPLICATE',
         reusedStorageFromPhotoId: String(existingSameTx.photo_id),
+        serverVerified: vp.thumbnail && vp.medium && vp.original,
+        variantsPresent: { thumbnail: vp.thumbnail, medium: vp.medium, original: vp.original },
       };
     }
 
@@ -1067,26 +1158,38 @@ export class EnterpriseSyncMediaEngine {
       localMedPath = this.writeMediaBuffer(path.join('MEDIUM', `${photoId}_medium.${ext}`), mediumDecoded.buffer);
     }
 
-    const finalUploadStatus: MediaUploadStatus = input.uploadStatus ?? 'COMPLETED';
+    // Strict post-write verification across all 3 variants before marking COMPLETED
+    const hasOrig = Boolean(this.readMediaBuffer(localOrigPath));
+    const hasThumb = Boolean(this.readMediaBuffer(localThumbPath));
+    const hasMed = Boolean(this.readMediaBuffer(localMedPath));
+    const serverVerified = hasOrig && hasThumb && hasMed;
+
+    const finalUploadStatus: MediaUploadStatus = serverVerified
+      ? (input.uploadStatus ?? 'COMPLETED')
+      : 'RETRYING';
     const finalOriginalFileId = input.originalFileId ?? (reusableAny?.original_file_id as string | null) ?? null;
     const finalThumbFileId = input.thumbnailFileId ?? (reusableAny?.thumbnail_file_id as string | null) ?? null;
     const finalMedFileId = input.mediumFileId ?? (reusableAny?.medium_file_id as string | null) ?? null;
     const finalWebViewLink = input.driveWebViewLink ?? (reusableAny?.drive_web_view_link as string | null) ?? null;
+    const resolvedProvider = input.storageProvider || (input.originalPath ? 'FIREBASE_STORAGE' : 'SERVER_DURABLE');
 
     this.db
       .prepare(
         `INSERT INTO media_assets (
-          photo_id, transaction_id, order_id, shoe_id, assignment_id, entity_kind, stage_type,
-          owner_id, owner_name, file_name, checksum_sha256,
+          photo_id, workshop_id, transaction_id, order_id, shoe_id, assignment_id, entity_kind, stage_type,
+          owner_id, owner_name, file_name, checksum_sha256, checksum_thumb_sha256, checksum_medium_sha256,
           original_file_id, thumbnail_file_id, medium_file_id,
           local_original_path, local_thumbnail_path, local_medium_path,
+          thumbnail_path, medium_path, original_path,
           mime_type, file_size, thumbnail_size, medium_size, image_width, image_height,
-          upload_status, idempotency_key, retry_count, last_error, drive_web_view_link,
-          created_by, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+          upload_status, storage_provider, source_platform, device_id, migration_status, upload_duration_ms,
+          idempotency_key, retry_count, last_error, drive_web_view_link,
+          verified_at, version, created_by, created_at, updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
       )
       .run(
         photoId,
+        input.workshopId || 'reshoes-banjarbaru',
         input.transactionId,
         input.orderId,
         input.shoeId ?? null,
@@ -1097,12 +1200,17 @@ export class EnterpriseSyncMediaEngine {
         input.ownerName || input.actor.displayName,
         fileName,
         checksumSha256,
+        input.checksumThumbSha256 ?? null,
+        input.checksumMediumSha256 ?? null,
         finalOriginalFileId,
         finalThumbFileId,
         finalMedFileId,
         localOrigPath,
         localThumbPath,
         localMedPath,
+        input.thumbnailPath ?? null,
+        input.mediumPath ?? null,
+        input.originalPath ?? null,
         originalDecoded.mimeType,
         originalDecoded.buffer.length,
         thumbDecoded.buffer.length,
@@ -1110,10 +1218,17 @@ export class EnterpriseSyncMediaEngine {
         Math.max(0, Number(input.imageWidth ?? 0) || 0),
         Math.max(0, Number(input.imageHeight ?? 0) || 0),
         finalUploadStatus,
+        resolvedProvider,
+        input.sourcePlatform || 'WEB',
+        input.deviceId ?? null,
+        'NOT_NEEDED',
+        Math.max(0, Number(input.uploadDurationMs ?? 0) || 0),
         idempotencyKey,
         0,
-        null,
+        serverVerified ? null : 'Verifikasi varian penyimpanan server gagal.',
         finalWebViewLink,
+        serverVerified ? now : null,
+        1,
         input.actor.id,
         now,
         now
@@ -1140,6 +1255,12 @@ export class EnterpriseSyncMediaEngine {
       deduplicated: Boolean(reusedFrom),
       dedupReason: reusedFrom ? 'SHA256_DUPLICATE' : null,
       reusedStorageFromPhotoId: reusedFrom,
+      serverVerified,
+      variantsPresent: {
+        thumbnail: hasThumb,
+        medium: hasMed,
+        original: hasOrig,
+      },
     };
   }
 

@@ -1268,9 +1268,23 @@ export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown
   for (const bucket of shardBuckets.values()) {
     const orderedIndices = Array.from(bucket.parts.keys()).sort((a, b) => a - b);
     if (orderedIndices.length === 0) continue;
-    const head = bucket.parts.get(0) ?? bucket.parts.get(orderedIndices[0])!;
-    const fullDataUrl = orderedIndices.map((idx) => String(bucket.parts.get(idx)?.imageDataUrl ?? '')).join('');
-    if (!fullDataUrl) continue;
+    // Strict integrity validation: reject incomplete/corrupted legacy shard sets
+    if (bucket.parts.size < bucket.totalShards) continue;
+    let contiguous = true;
+    for (let i = 0; i < bucket.totalShards; i += 1) {
+      const part = bucket.parts.get(i);
+      if (!part || !String(part.imageDataUrl ?? '').length) {
+        contiguous = false;
+        break;
+      }
+    }
+    if (!contiguous) continue;
+
+    const head = bucket.parts.get(0)!;
+    const fullDataUrl = Array.from({ length: bucket.totalShards }, (_, i) =>
+      String(bucket.parts.get(i)?.imageDataUrl ?? '')
+    ).join('');
+    if (!fullDataUrl || !isCloudRenderablePhotoUrl(fullDataUrl)) continue;
     const derived = deriveServerMediaUrls(fullDataUrl);
 
     if (bucket.kind === 'WORK') {
@@ -4549,12 +4563,24 @@ export async function pushPhotoToFirestoreImmediately(
   if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
     return false;
   }
-  const dataUrl = String(photo.item.imageDataUrl ?? '');
-  if (!isCloudRenderablePhotoUrl(dataUrl)) {
+  const preferredUrl =
+    /^https:\/\//i.test(String(photo.item.mediumUrl ?? ''))
+      ? String(photo.item.mediumUrl)
+      : String(photo.item.imageDataUrl ?? '');
+  if (!isCloudRenderablePhotoUrl(preferredUrl)) {
     return false;
   }
 
-  const shards = buildPhotoRecordShards(photo, workshopId, user.uid);
+  // When a centralized HTTPS Object Storage URL is present, NEVER shard Base64 into Firestore!
+  const normalizedPhoto =
+    /^https:\/\//i.test(preferredUrl)
+      ? {
+          kind: photo.kind,
+          item: { ...photo.item, imageDataUrl: preferredUrl },
+        } as typeof photo
+      : photo;
+
+  const shards = buildPhotoRecordShards(normalizedPhoto, workshopId, user.uid);
   if (shards.length === 0) {
     return false;
   }
@@ -4566,7 +4592,9 @@ export async function pushPhotoToFirestoreImmediately(
       const existing = await getDoc(ref);
       if (existing.exists()) {
         const prevUrl = String(existing.data()?.imageDataUrl ?? '');
-        if (isCloudRenderablePhotoUrl(prevUrl)) {
+        const incomingIsHttps = /^https:\/\//i.test(String(shard.imageDataUrl ?? ''));
+        const prevIsHttps = /^https:\/\//i.test(prevUrl);
+        if (isCloudRenderablePhotoUrl(prevUrl) && !(incomingIsHttps && !prevIsHttps)) {
           continue;
         }
       }
@@ -4589,8 +4617,7 @@ export async function pushPhotoToFirestoreImmediately(
 
 /**
  * Looks up a photo by ID from workshops/{workshopId}/photos (trying both wp_ and op_ doc IDs)
- * and reassembles sharded image documents when present. Returns null if missing or not a
- * real cloud-renderable image URL.
+ * and strictly validates sharded legacy image documents before returning.
  */
 export async function fetchPhotoDataUrlFromFirestore(
   photoId: string,
@@ -4627,11 +4654,23 @@ export async function fetchPhotoDataUrlFromFirestore(
       if (shardMatch) {
         const total = Number.parseInt(shardMatch[1], 10);
         const parts: string[] = [String(data.imageDataUrl ?? '')];
+        let allPresent = Boolean(parts[0]);
         for (let i = 1; i < total; i += 1) {
           const partSnap = await getDoc(doc(db, 'workshops', workshopId, 'photos', `${docId}__s${i}`));
-          if (partSnap.exists()) {
-            parts.push(String(partSnap.data()?.imageDataUrl ?? ''));
+          if (!partSnap.exists()) {
+            allPresent = false;
+            break;
           }
+          const slice = String(partSnap.data()?.imageDataUrl ?? '');
+          if (!slice) {
+            allPresent = false;
+            break;
+          }
+          parts.push(slice);
+        }
+        if (!allPresent || parts.length !== total) {
+          // Reject incomplete shard set rather than showing a corrupted image
+          continue;
         }
         const joined = parts.join('');
         if (isCloudRenderablePhotoUrl(joined)) {
@@ -4655,5 +4694,48 @@ export async function fetchPhotoDataUrlFromFirestore(
 
   photoMissCache.set(cleanId, Date.now());
   return null;
+}
+
+/**
+ * Quota-safe bounded realtime listener for workshop photo metadata updates.
+ * Fires only lightweight photo references (no binary blobs).
+ */
+export function subscribeWorkshopMediaMetadata(
+  onUpdate: (photoIds: string[]) => void,
+  workshopId: string = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): () => void {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'workshops', workshopId, 'photos'),
+    orderBy('updatedAt', 'desc'),
+    limit(25)
+  );
+  const unsub = onSnapshot(
+    q,
+    (snap) => {
+      if (snap.empty) return;
+      const changedIds: string[] = [];
+      for (const change of snap.docChanges()) {
+        if (change.type === 'removed') continue;
+        const rawId = change.doc.id.replace(/^(wp|op)_/, '').replace(/__s\d+$/, '');
+        if (rawId) {
+          photoMissCache.delete(rawId);
+          changedIds.push(rawId);
+        }
+      }
+      if (changedIds.length > 0) {
+        onUpdate(Array.from(new Set(changedIds)));
+      }
+    },
+    (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaExceeded(err);
+      }
+    }
+  );
+  return unsub;
 }
 

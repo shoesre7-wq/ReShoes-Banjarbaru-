@@ -641,6 +641,33 @@ function broadcastSnapshot(event: string, snapshot: PartialStateSnapshot | Serve
   scheduleSupabaseAutoBackup(snapshot, event);
 }
 
+function broadcastMediaEvent(payload: {
+  eventType:
+    | 'MEDIA_UPLOADED'
+    | 'MEDIA_VERIFIED'
+    | 'MEDIA_DRIVE_LINKED'
+    | 'MEDIA_METADATA_REPAIRED'
+    | 'MEDIA_RESTORED'
+    | 'MEDIA_SOFT_DELETED';
+  photoId: string;
+  orderId: string | null;
+  entityId: string | null;
+  entityKind: 'WORK_PHOTO' | 'ORDER_PHOTO' | 'GENERAL';
+  version: number;
+  uploadStatus: string;
+  updatedAt: number;
+}): void {
+  const raw = JSON.stringify({
+    type: 'media:event',
+    payload,
+  });
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(raw);
+    }
+  }
+}
+
 httpServer.on('upgrade', (req, socket, head) => {
   const reqUrl = req.url ?? '';
   if (reqUrl.startsWith('/ws')) {
@@ -3896,6 +3923,7 @@ app.post('/api/media/upload', (req, res) => {
   try {
     const body = (req.body || {}) as {
       photoId?: string;
+      workshopId?: string | null;
       entityKind?: 'WORK_PHOTO' | 'ORDER_PHOTO';
       transactionId?: string;
       orderId?: string;
@@ -3911,11 +3939,20 @@ app.post('/api/media/upload', (req, res) => {
       thumbnailDataUrl?: string;
       mediumDataUrl?: string;
       checksumSha256?: string;
+      checksumThumbSha256?: string | null;
+      checksumMediumSha256?: string | null;
       idempotencyKey?: string;
       originalFileId?: string | null;
       thumbnailFileId?: string | null;
       mediumFileId?: string | null;
       driveWebViewLink?: string | null;
+      thumbnailPath?: string | null;
+      mediumPath?: string | null;
+      originalPath?: string | null;
+      storageProvider?: 'FIREBASE_STORAGE' | 'SERVER_DURABLE' | 'GOOGLE_DRIVE' | 'LEGACY_INLINE' | 'MISSING';
+      sourcePlatform?: 'ANDROID_APK' | 'WEB' | 'SERVER';
+      deviceId?: string | null;
+      uploadDurationMs?: number | null;
     };
     if (!body.originalDataUrl || !body.orderId) {
       res.status(400).json({ error: 'orderId dan originalDataUrl wajib diisi.', code: 'INVALID_MEDIA_PAYLOAD' });
@@ -3924,6 +3961,7 @@ app.post('/api/media/upload', (req, res) => {
     const result = queueEngine.uploadAsyncMediaAndAttach({
       actorId: actorIdFromReq(req),
       photoId: body.photoId,
+      workshopId: body.workshopId ?? null,
       entityKind: body.entityKind === 'ORDER_PHOTO' ? 'ORDER_PHOTO' : 'WORK_PHOTO',
       transactionId: body.transactionId,
       orderId: body.orderId,
@@ -3939,20 +3977,101 @@ app.post('/api/media/upload', (req, res) => {
       thumbnailDataUrl: body.thumbnailDataUrl,
       mediumDataUrl: body.mediumDataUrl,
       checksumSha256: body.checksumSha256,
+      checksumThumbSha256: body.checksumThumbSha256 ?? null,
+      checksumMediumSha256: body.checksumMediumSha256 ?? null,
       idempotencyKey: body.idempotencyKey,
       originalFileId: body.originalFileId ?? null,
       thumbnailFileId: body.thumbnailFileId ?? null,
       mediumFileId: body.mediumFileId ?? null,
       driveWebViewLink: body.driveWebViewLink ?? null,
+      thumbnailPath: body.thumbnailPath ?? null,
+      mediumPath: body.mediumPath ?? null,
+      originalPath: body.originalPath ?? null,
+      storageProvider: body.storageProvider,
+      sourcePlatform: body.sourcePlatform,
+      deviceId: body.deviceId ?? null,
+      uploadDurationMs: body.uploadDurationMs ?? null,
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('media:uploaded', result.snapshot);
+    broadcastMediaEvent({
+      eventType: 'MEDIA_UPLOADED',
+      photoId: result.media.asset.photoId,
+      orderId: result.media.asset.orderId,
+      entityId: result.media.asset.assignmentId ?? result.media.asset.shoeId ?? result.media.asset.orderId,
+      entityKind: result.media.asset.entityKind,
+      version: result.media.asset.version ?? 1,
+      uploadStatus: result.media.asset.uploadStatus,
+      updatedAt: result.media.asset.updatedAt,
+    });
     res.json({
       asset: result.media.asset,
       deduplicated: result.media.deduplicated,
       dedupReason: result.media.dedupReason,
+      serverVerified: result.media.serverVerified,
+      variantsPresent: result.media.variantsPresent,
       snapshot: result.snapshot,
     });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// Static media governance endpoints (MUST be registered before /api/media/:photoId)
+app.get('/api/media/control-center', (req, res) => {
+  try {
+    const summary = queueEngine.getMediaControlCenterForAdmin(actorIdFromReq(req));
+    res.json(summary);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/verify', (req, res) => {
+  try {
+    const body = (req.body || {}) as { photoIds?: string[] };
+    const results = queueEngine.verifyMediaAssetForAdmin(actorIdFromReq(req), body.photoIds);
+    res.json({ results, checkedAt: Date.now() });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/reconcile', (req, res) => {
+  try {
+    const report = queueEngine.runMediaReconciliationForAdmin(actorIdFromReq(req));
+    res.json({ report });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/repair-metadata', (req, res) => {
+  try {
+    const result = queueEngine.repairMediaMetadataForAdmin(actorIdFromReq(req));
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/migrate-legacy', (req, res) => {
+  try {
+    const body = (req.body || {}) as { dryRun?: boolean; batchSize?: number };
+    const report = queueEngine.runMediaMigrationForAdmin(actorIdFromReq(req), {
+      dryRun: Boolean(body.dryRun),
+      batchSize: body.batchSize,
+    });
+    res.json({ report });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/media/migration-report', (req, res) => {
+  try {
+    const summary = queueEngine.getMediaControlCenterForAdmin(actorIdFromReq(req));
+    res.json({ report: summary.lastMigration, reconciliation: summary.lastReconciliation });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -3965,7 +4084,7 @@ app.patch('/api/media/:photoId/drive-links', (req, res) => {
       thumbnailFileId?: string | null;
       mediumFileId?: string | null;
       driveWebViewLink?: string | null;
-      uploadStatus?: 'LOCAL_PENDING' | 'WAITING_UPLOAD' | 'UPLOADING' | 'COMPLETED' | 'FAILED' | 'RETRYING' | 'CANCELLED';
+      uploadStatus?: 'LOCAL_PENDING' | 'WAITING_UPLOAD' | 'UPLOADING' | 'SERVER_RECEIVED' | 'STORAGE_VERIFIED' | 'METADATA_COMMITTED' | 'COMPLETED' | 'FAILED' | 'RETRYING' | 'CANCELLED';
       lastError?: string | null;
     };
     const result = queueEngine.linkMediaDriveLinks({
@@ -3979,6 +4098,16 @@ app.patch('/api/media/:photoId/drive-links', (req, res) => {
       lastError: body.lastError,
     });
     broadcastSnapshot('media:drive_linked', result.snapshot);
+    broadcastMediaEvent({
+      eventType: 'MEDIA_DRIVE_LINKED',
+      photoId: result.asset.photoId,
+      orderId: result.asset.orderId,
+      entityId: result.asset.assignmentId ?? result.asset.shoeId ?? result.asset.orderId,
+      entityKind: result.asset.entityKind,
+      version: result.asset.version ?? 1,
+      uploadStatus: result.asset.uploadStatus,
+      updatedAt: result.asset.updatedAt,
+    });
     res.json(result);
   } catch (err) {
     handleRouteError(res, err);
@@ -4012,6 +4141,56 @@ app.get('/api/media/:photoId', (req, res) => {
       return;
     }
     res.json({ asset });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/:photoId/retry-verify', (req, res) => {
+  try {
+    const results = queueEngine.verifyMediaAssetForAdmin(actorIdFromReq(req), [String(req.params.photoId)]);
+    res.json({ result: results[0] ?? null, checkedAt: Date.now() });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/media/:photoId/soft-delete', (req, res) => {
+  try {
+    const session = (req as AuthenticatedRequest).authSession;
+    if (!session) {
+      res.status(401).json({ error: 'Sesi login diperlukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const asset = queueEngine.syncMedia.getMediaAsset(String(req.params.photoId));
+    if (!asset) {
+      res.status(404).json({ error: 'Media tidak ditemukan.', code: 'MEDIA_NOT_FOUND' });
+      return;
+    }
+    const isAdminOrOwner = session.role === 'OWNER' || session.role === 'ADMIN' || session.isOwnerSession;
+    if (!isAdminOrOwner && asset.createdBy !== session.memberId) {
+      res.status(403).json({ error: 'Hanya Owner, Admin, atau pengunggah foto yang dapat mengarsipkan media.', code: 'FORBIDDEN' });
+      return;
+    }
+    const actor = queueEngine.getFullSnapshot().members.find((m) => m.id === session.memberId);
+    if (!actor) {
+      res.status(401).json({ error: 'Anggota tidak ditemukan.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const deleted = queueEngine.syncMedia.softDeleteMediaAsset(asset.photoId, actor);
+    if (deleted) {
+      broadcastMediaEvent({
+        eventType: 'MEDIA_SOFT_DELETED',
+        photoId: asset.photoId,
+        orderId: asset.orderId,
+        entityId: asset.assignmentId ?? asset.shoeId ?? asset.orderId,
+        entityKind: asset.entityKind,
+        version: (asset.version ?? 1) + 1,
+        uploadStatus: 'CANCELLED',
+        updatedAt: Date.now(),
+      });
+    }
+    res.json({ ok: deleted, photoId: asset.photoId });
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -4055,6 +4234,16 @@ app.post('/api/media/:photoId/restore', (req, res) => {
       return;
     }
     broadcastSnapshot('media:uploaded', result.snapshot);
+    broadcastMediaEvent({
+      eventType: 'MEDIA_RESTORED',
+      photoId: result.asset.photoId,
+      orderId: result.asset.orderId,
+      entityId: result.asset.assignmentId ?? result.asset.shoeId ?? result.asset.orderId,
+      entityKind: result.asset.entityKind,
+      version: result.asset.version ?? 1,
+      uploadStatus: result.asset.uploadStatus,
+      updatedAt: result.asset.updatedAt,
+    });
     res.json({ ok: true, asset: result.asset });
   } catch (err) {
     handleRouteError(res, err);

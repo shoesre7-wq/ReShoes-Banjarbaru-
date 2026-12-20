@@ -48,6 +48,7 @@ import {
 } from '../types/models';
 import { formatCompactNotificationTime } from '../utils/formatters';
 import { PWAInstallButton } from './PWAInstall';
+import { QuickAttendanceFab } from './QuickAttendanceFab';
 import { ModuleSystemInfoBanner } from './VisionMissionSystemShowcase';
 
 interface NavEntry {
@@ -867,7 +868,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </div>
           )}
 
-          <main className="mx-auto w-full max-w-7xl flex-1 px-2.5 pb-20 pt-2.5 sm:px-4 sm:pt-4 lg:px-6 lg:pb-8 lg:pt-5">
+          <main
+            className={`mx-auto w-full max-w-7xl flex-1 px-2.5 pt-2.5 sm:px-4 sm:pt-4 lg:px-6 lg:pt-5 ${
+              currentScreen === 'dashboard' ? 'pb-36 lg:pb-24' : 'pb-20 lg:pb-8'
+            }`}
+          >
             {currentScreen !== 'company_vision_mission' && (
               <ModuleSystemInfoBanner
                 screenId={currentScreen}
@@ -876,6 +881,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             )}
             {children}
           </main>
+
+          <QuickAttendanceFab />
 
           <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-[var(--border-default)] bg-[var(--surface-primary)] py-0.5 pb-[max(0.2rem,env(safe-area-inset-bottom))] lg:hidden">
             {primaryBottomTabs.map((tab) => {

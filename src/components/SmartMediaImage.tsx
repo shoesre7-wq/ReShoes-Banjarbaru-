@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ImageOff, Loader2 } from 'lucide-react';
-import type { MediaUploadStatus, MediaVariant } from '../types/models';
+import { ImageOff, Loader2, RefreshCw } from 'lucide-react';
+import type { MediaStorageProvider, MediaUploadStatus, MediaVariant } from '../types/models';
 import { getCachedMediaObjectUrl, putCachedMediaBlob } from '../services/offlineSyncEngine';
 import { buildGoogleDriveAltMediaUrl, buildGoogleDriveImageUrl } from '../services/googleDriveMedia';
 
@@ -14,16 +14,25 @@ interface SmartMediaFirestoreConfig {
   healServerMedia?: (photoId: string, dataUrl: string) => Promise<void>;
 }
 
+interface SmartMediaStorageResolver {
+  resolveStorageUrl: (storagePath: string) => Promise<string | null>;
+}
+
 let mediaAuthConfig: SmartMediaAuthConfig = {
   getAuthToken: () => null,
   buildApiUrl: (path: string) => path,
 };
 
 let mediaFirestoreConfig: SmartMediaFirestoreConfig | null = null;
+let mediaStorageResolver: SmartMediaStorageResolver | null = null;
 const healedPhotoIds = new Set<string>();
 
 export function setSmartMediaFirestoreConfig(config: SmartMediaFirestoreConfig | null): void {
   mediaFirestoreConfig = config;
+}
+
+export function setSmartMediaStorageResolver(resolver: SmartMediaStorageResolver | null): void {
+  mediaStorageResolver = resolver;
 }
 
 let mediaAuthVersion = 0;
@@ -55,7 +64,11 @@ function extractPhotoIdFromUrl(url?: string | null): string | null {
 }
 
 function isInlineUrl(url?: string | null): boolean {
-  return Boolean(url && (url.startsWith('data:') || url.startsWith('blob:')));
+  return Boolean(url && (url.startsWith('data:image/') || url.startsWith('blob:')));
+}
+
+function isExternalHttpsUrl(url?: string | null): boolean {
+  return Boolean(url && /^https:\/\//i.test(url.trim()));
 }
 
 function buildVariantCandidates(
@@ -110,10 +123,14 @@ function buildVariantCandidates(
 export interface SmartMediaImageProps {
   photoId?: string | null;
   src: string;
+  thumbnailPath?: string | null;
+  mediumPath?: string | null;
+  originalPath?: string | null;
   thumbnailUrl?: string | null;
   mediumUrl?: string | null;
   originalUrl?: string | null;
   driveFileId?: string | null;
+  storageProvider?: MediaStorageProvider | null;
   variant?: MediaVariant;
   alt: string;
   className?: string;
@@ -126,6 +143,9 @@ const ACTIVE_UPLOAD_LABELS: Partial<Record<MediaUploadStatus, string>> = {
   LOCAL_PENDING: 'Lokal',
   WAITING_UPLOAD: 'Antre Upload',
   UPLOADING: 'Mengunggah...',
+  SERVER_RECEIVED: 'Memverifikasi...',
+  STORAGE_VERIFIED: 'Menyimpan Meta...',
+  METADATA_COMMITTED: 'Finalisasi...',
   RETRYING: 'Coba Ulang...',
   FAILED: 'Gagal Upload',
 };
@@ -140,6 +160,9 @@ interface ResolvedState {
 export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
   photoId,
   src,
+  thumbnailPath,
+  mediumPath,
+  originalPath,
   thumbnailUrl,
   mediumUrl,
   originalUrl,
@@ -163,6 +186,16 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
       setAuthTick(mediaAuthVersion);
     });
   }, []);
+
+  const orderedStoragePaths = useMemo(() => {
+    const raw =
+      variant === 'THUMBNAIL'
+        ? [thumbnailPath, mediumPath, originalPath]
+        : variant === 'MEDIUM'
+          ? [mediumPath, originalPath, thumbnailPath]
+          : [originalPath, mediumPath, thumbnailPath];
+    return Array.from(new Set(raw.filter((p): p is string => Boolean(p && p.trim()))));
+  }, [variant, thumbnailPath, mediumPath, originalPath]);
 
   const candidates = useMemo(
     () => buildVariantCandidates(variant, { src, thumbnailUrl, mediumUrl, originalUrl, driveFileId }),
@@ -188,8 +221,8 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
 
   const requestKey = useMemo(
     () =>
-      `${effectivePhotoId ?? ''}|${variant}|${candidates.map((c) => c.url).join('||')}|${authToken ?? ''}|${authTick}|${retryNonce}`,
-    [effectivePhotoId, variant, candidates, authToken, authTick, retryNonce]
+      `${effectivePhotoId ?? ''}|${variant}|${orderedStoragePaths.join(',')}|${candidates.map((c) => c.url).join('||')}|${authToken ?? ''}|${authTick}|${retryNonce}`,
+    [effectivePhotoId, variant, orderedStoragePaths, candidates, authToken, authTick, retryNonce]
   );
 
   const [resolved, setResolved] = useState<ResolvedState>({
@@ -201,7 +234,8 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
 
   const isCurrentKey = resolved.key === requestKey;
   const resolvedUrl = isCurrentKey ? resolved.url : primaryInlineUrl;
-  const loading = isCurrentKey ? resolved.loading : !primaryInlineUrl && inView && candidates.length > 0;
+  const loading =
+    isCurrentKey ? resolved.loading : !primaryInlineUrl && inView && (candidates.length > 0 || orderedStoragePaths.length > 0);
   const errored = isCurrentKey ? resolved.errored : false;
 
   // Automatically re-attempt loading if connectivity returns or server broadcasts fresh media
@@ -214,9 +248,11 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
     };
     window.addEventListener('online', triggerRetry);
     window.addEventListener('reshoes:media-synced', triggerRetry);
+    window.addEventListener('reshoes:app-resume', triggerRetry);
     return () => {
       window.removeEventListener('online', triggerRetry);
       window.removeEventListener('reshoes:media-synced', triggerRetry);
+      window.removeEventListener('reshoes:app-resume', triggerRetry);
     };
   }, [primaryInlineUrl, errored, effectivePhotoId]);
 
@@ -239,10 +275,20 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
   }, [inView, primaryInlineUrl]);
 
   useEffect(() => {
-    if (primaryInlineUrl || !inView || candidates.length === 0) return;
+    if (primaryInlineUrl || !inView || (candidates.length === 0 && orderedStoragePaths.length === 0)) return;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const abortController = new AbortController();
     const retryDelaysMs = [900, 2200, 4500];
+
+    const probeExternalImage = (url: string): Promise<boolean> =>
+      new Promise((resolve) => {
+        const probe = new Image();
+        probe.referrerPolicy = 'no-referrer';
+        probe.onload = () => resolve(true);
+        probe.onerror = () => resolve(false);
+        probe.src = url;
+      });
 
     const loadMedia = async (attempt = 0) => {
       let previewUrl: string | null = null;
@@ -250,7 +296,7 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
         setResolved({ key: requestKey, url: null, loading: true, errored: false });
       }
 
-      // 1. Check local bounded IndexedDB LRU media cache first
+      // Priority 1: Local bounded IndexedDB LRU media cache
       if (effectivePhotoId) {
         try {
           const cached = await getCachedMediaObjectUrl(effectivePhotoId, variant);
@@ -258,7 +304,6 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
             setResolved({ key: requestKey, url: cached, loading: false, errored: false });
             return;
           }
-          // For ORIGINAL modal, show medium/thumbnail cached preview immediately while original fetches
           if (variant === 'ORIGINAL') {
             previewUrl =
               (await getCachedMediaObjectUrl(effectivePhotoId, 'MEDIUM')) ||
@@ -268,81 +313,120 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
             }
           }
         } catch {
-          // Continue to network fetch
+          // Continue to centralized object storage
         }
       }
 
-      // 2. Fetch private authenticated endpoint across ordered variant fallbacks
-      const token = authToken ?? mediaAuthConfig.getAuthToken();
       let loaded = false;
       let shouldRetry = false;
 
-      for (const candidate of candidates) {
-        if (cancelled) return;
-        if (isInlineUrl(candidate.url)) {
-          setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
-          loaded = true;
-          break;
-        }
-
-        const isExternalDrive = /^https:\/\/(drive\.google\.com|lh3\.googleusercontent\.com)\//i.test(candidate.url);
-        if (isExternalDrive) {
-          // Cross-origin Drive image URLs work best directly in <img> without Bearer headers
+      // Priority 2: Centralized Firebase Storage via canonical storagePath
+      if (orderedStoragePaths.length > 0 && mediaStorageResolver?.resolveStorageUrl) {
+        for (const storagePath of orderedStoragePaths) {
+          if (cancelled) return;
           try {
-            const imgOk = await new Promise<boolean>((resolve) => {
-              const probe = new Image();
-              probe.referrerPolicy = 'no-referrer';
-              probe.onload = () => resolve(true);
-              probe.onerror = () => resolve(false);
-              probe.src = candidate.url;
-            });
+            const downloadUrl = await mediaStorageResolver.resolveStorageUrl(storagePath);
+            if (!downloadUrl || cancelled) continue;
+            const res = await fetch(downloadUrl, { signal: abortController.signal }).catch(() => null);
+            if (res && res.ok) {
+              const blob = await res.blob();
+              if (!cancelled && blob && blob.size > 0) {
+                if (effectivePhotoId) {
+                  const cachedObjUrl = await putCachedMediaBlob(effectivePhotoId, variant, blob);
+                  if (!cancelled) {
+                    setResolved({ key: requestKey, url: cachedObjUrl, loading: false, errored: false });
+                  }
+                } else if (!cancelled) {
+                  setResolved({ key: requestKey, url: downloadUrl, loading: false, errored: false });
+                }
+                loaded = true;
+                break;
+              }
+            }
+            const ok = await probeExternalImage(downloadUrl);
             if (cancelled) return;
-            if (imgOk) {
-              setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
+            if (ok) {
+              setResolved({ key: requestKey, url: downloadUrl, loading: false, errored: false });
               loaded = true;
               break;
             }
           } catch {
-            // Try next fallback candidate
+            // Fall through to server compatibility API
           }
-          continue;
-        }
-
-        const apiUrl = mediaAuthConfig.buildApiUrl(candidate.url);
-        try {
-          const res = await fetch(apiUrl, {
-            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-          });
-          if (!res.ok) {
-            if (res.status >= 500 || res.status === 404 || res.status === 429 || (res.status === 401 && !token)) {
-              shouldRetry = true;
-            }
-            continue;
-          }
-          const blob = await res.blob();
-          if (cancelled) return;
-          if (!blob || blob.size === 0) {
-            shouldRetry = true;
-            continue;
-          }
-          if (effectivePhotoId) {
-            const cachedObjUrl = await putCachedMediaBlob(effectivePhotoId, candidate.variant, blob);
-            if (!cancelled) {
-              setResolved({ key: requestKey, url: cachedObjUrl, loading: false, errored: false });
-            }
-          } else {
-            const objUrl = URL.createObjectURL(blob);
-            if (!cancelled) {
-              setResolved({ key: requestKey, url: objUrl, loading: false, errored: false });
-            }
-          }
-          loaded = true;
-          break;
-        } catch {
-          shouldRetry = true;
         }
       }
 
+      // Priority 3: Ordered URL candidates (Firebase HTTPS URL, authenticated /api/media/* server API, Google Drive backup)
+      if (!loaded) {
+        const token = authToken ?? mediaAuthConfig.getAuthToken();
+        for (const candidate of candidates) {
+          if (cancelled) return;
+          if (isInlineUrl(candidate.url)) {
+            setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
+            loaded = true;
+            break;
+          }
+
+          if (isExternalHttpsUrl(candidate.url)) {
+            const isFirebaseOrExternal =
+              /^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com|drive\.google\.com|lh3\.googleusercontent\.com)\//i.test(
+                candidate.url
+              );
+            if (isFirebaseOrExternal) {
+              try {
+                const imgOk = await probeExternalImage(candidate.url);
+                if (cancelled) return;
+                if (imgOk) {
+                  setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
+                  loaded = true;
+                  break;
+                }
+              } catch {
+                // Try next fallback candidate
+              }
+              continue;
+            }
+          }
+
+          const apiUrl = mediaAuthConfig.buildApiUrl(candidate.url);
+          try {
+            const res = await fetch(apiUrl, {
+              headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+              signal: abortController.signal,
+            });
+            if (!res.ok) {
+              if (res.status >= 500 || res.status === 404 || res.status === 429 || (res.status === 401 && !token)) {
+                shouldRetry = true;
+              }
+              continue;
+            }
+            const blob = await res.blob();
+            if (cancelled) return;
+            if (!blob || blob.size === 0) {
+              shouldRetry = true;
+              continue;
+            }
+            if (effectivePhotoId) {
+              const cachedObjUrl = await putCachedMediaBlob(effectivePhotoId, candidate.variant, blob);
+              if (!cancelled) {
+                setResolved({ key: requestKey, url: cachedObjUrl, loading: false, errored: false });
+              }
+            } else {
+              const objUrl = URL.createObjectURL(blob);
+              if (!cancelled) {
+                setResolved({ key: requestKey, url: objUrl, loading: false, errored: false });
+              }
+            }
+            loaded = true;
+            break;
+          } catch (err) {
+            if ((err as { name?: string })?.name === 'AbortError') return;
+            shouldRetry = true;
+          }
+        }
+      }
+
+      // Priority 4: Legacy Firestore recovery (for pre-migration sharded/inline records)
       if (!loaded && !cancelled && effectivePhotoId && mediaFirestoreConfig?.fetchPhotoFromFirestore) {
         try {
           const recoveredUrl = await mediaFirestoreConfig.fetchPhotoFromFirestore(effectivePhotoId);
@@ -398,9 +482,20 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
     void loadMedia(0);
     return () => {
       cancelled = true;
+      abortController.abort();
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [inView, requestKey, primaryInlineUrl, candidates, effectivePhotoId, variant, authToken, anyInlineFallback]);
+  }, [
+    inView,
+    requestKey,
+    primaryInlineUrl,
+    orderedStoragePaths,
+    candidates,
+    effectivePhotoId,
+    variant,
+    authToken,
+    anyInlineFallback,
+  ]);
 
   const effectiveUrl = primaryInlineUrl || resolvedUrl;
   const uploadLabel = uploadStatus ? ACTIVE_UPLOAD_LABELS[uploadStatus] : undefined;
@@ -436,6 +531,17 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
         <div className="flex h-full w-full flex-col items-center justify-center gap-1 p-2 text-center text-[10px] text-[var(--text-muted)]">
           <ImageOff className="h-4 w-4" />
           <span>Foto belum tersedia</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setRetryNonce((n) => n + 1);
+            }}
+            className="mt-0.5 inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--surface-primary)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <RefreshCw className="h-2.5 w-2.5" />
+            Muat Ulang
+          </button>
         </div>
       )}
 

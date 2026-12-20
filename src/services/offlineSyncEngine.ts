@@ -1,4 +1,6 @@
 import type {
+  MediaSourcePlatform,
+  MediaStorageProvider,
   MediaUploadQueueItem,
   MediaUploadStatus,
   MediaVariant,
@@ -6,6 +8,7 @@ import type {
 } from '../types/models';
 import { blobToDataUrl, optimizeImageIntoThreeTiers } from '../utils/imageOptimizer';
 import { buildDriveMediaFileName, uploadThreeTierMediaToGoogleDrive } from './googleDriveMedia';
+import { DEFAULT_WORKSHOP_ID, uploadThreeTierToFirebaseStorage } from './firebaseStorageMedia';
 
 const SYNC_DB_NAME = 'reshoes_enterprise_sync_v1';
 const SYNC_DB_VERSION = 1;
@@ -17,7 +20,22 @@ const STORE_MEDIA_CACHE = 'media_cache';
 const MAX_MEDIA_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB bounded local cache
 const MAX_MEDIA_CACHE_ENTRIES = 280;
 const BASE_RETRY_DELAY_MS = 2_000;
-const MAX_RETRY_DELAY_MS = 60_000;
+const MAX_RETRY_DELAY_MS = 90_000;
+const DEFAULT_MAX_UPLOAD_RETRIES = 6;
+
+export function detectSourcePlatform(): MediaSourcePlatform {
+  if (typeof window !== 'undefined' && window.__RESHOES_NATIVE_APK__) {
+    return 'ANDROID_APK';
+  }
+  return 'WEB';
+}
+
+export function computeRetryBackoffWithJitter(attempt: number, baseMs = BASE_RETRY_DELAY_MS, maxMs = MAX_RETRY_DELAY_MS): number {
+  const safeAttempt = Math.max(1, attempt);
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt - 1));
+  const jitter = Math.round(exp * (0.2 * Math.random()));
+  return Math.min(maxMs, exp + jitter);
+}
 
 export interface SyncCursorStateMeta {
   id: 'cursor_state';
@@ -352,6 +370,8 @@ export async function stagePhotoForAsyncUpload(params: {
     fileName,
     mimeType: optimized.mimeType,
     checksumSha256: optimized.checksumSha256,
+    checksumThumbSha256: optimized.checksumThumbSha256,
+    checksumMediumSha256: optimized.checksumMediumSha256,
     imageWidth: optimized.imageWidth,
     imageHeight: optimized.imageHeight,
     fileSize: optimized.originalSizeBytes,
@@ -371,6 +391,14 @@ export async function stagePhotoForAsyncUpload(params: {
     thumbnailFileId: null,
     mediumFileId: null,
     driveWebViewLink: null,
+    workshopId: DEFAULT_WORKSHOP_ID,
+    sourcePlatform: detectSourcePlatform(),
+    storageProvider: null,
+    serverReceived: false,
+    storageVerified: false,
+    metadataCommitted: false,
+    verifiedAt: null,
+    uploadDurationMs: null,
     createdBy: params.createdBy,
     createdAt: now,
     updatedAt: now,
@@ -395,12 +423,17 @@ export async function stagePhotoForAsyncUpload(params: {
 export async function processAsyncMediaUploadQueue(params: {
   getAuthToken: () => string | null;
   buildApiUrl: (path: string) => string;
+  maxRetries?: number;
+  deviceId?: string | null;
   onAssetCompleted?: (payload: { photoId: string; snapshot?: unknown }) => void;
   onPhotoReadyForCloud?: (payload: {
     item: MediaUploadQueueItem;
     mediumDataUrl: string;
     thumbnailDataUrl: string;
-  }) => void;
+    firebaseUrls?: { thumbnailUrl: string | null; mediumUrl: string | null; originalUrl: string | null };
+    storagePaths?: { thumbnailPath: string; mediumPath: string; originalPath: string };
+    storageProvider?: MediaStorageProvider;
+  }) => void | Promise<void>;
 }): Promise<void> {
   if (uploadWorkerInFlight) {
     uploadWorkerRerunRequested = true;
@@ -409,6 +442,7 @@ export async function processAsyncMediaUploadQueue(params: {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   const authToken = params.getAuthToken();
   if (!authToken) return;
+  const maxRetries = Math.max(1, params.maxRetries ?? DEFAULT_MAX_UPLOAD_RETRIES);
 
   uploadWorkerInFlight = (async () => {
     try {
@@ -421,8 +455,11 @@ export async function processAsyncMediaUploadQueue(params: {
             (i) =>
               (i.status === 'LOCAL_PENDING' ||
                 i.status === 'WAITING_UPLOAD' ||
+                i.status === 'SERVER_RECEIVED' ||
+                i.status === 'STORAGE_VERIFIED' ||
+                i.status === 'METADATA_COMMITTED' ||
                 i.status === 'RETRYING' ||
-                (i.status === 'FAILED' && i.retryCount < 6)) &&
+                (i.status === 'FAILED' && i.retryCount < maxRetries)) &&
               (i.nextRetryAt || 0) <= now
           )
           .sort((a, b) => a.createdAt - b.createdAt);
@@ -431,161 +468,299 @@ export async function processAsyncMediaUploadQueue(params: {
           if (typeof navigator !== 'undefined' && !navigator.onLine) break;
           const freshToken = params.getAuthToken();
           if (!freshToken) break;
+          const uploadStartedAt = Date.now();
 
-        try {
-          const uploadingState: MediaUploadQueueItem = {
-            ...item,
-            status: 'UPLOADING',
-            progressPct: 35,
-            updatedAt: Date.now(),
-          };
-          await idbPut(STORE_MEDIA_QUEUE, uploadingState);
-          void notifyEngineSubscribers();
-
-          const [originalDataUrl, thumbnailDataUrl, mediumDataUrl] = await Promise.all([
-            item.originalBlob ? blobToDataUrl(item.originalBlob) : Promise.resolve(item.localPreviewUrl || ''),
-            item.thumbnailBlob ? blobToDataUrl(item.thumbnailBlob) : Promise.resolve(item.localPreviewUrl || ''),
-            item.mediumBlob ? blobToDataUrl(item.mediumBlob) : Promise.resolve(item.localPreviewUrl || ''),
-          ]);
-
-          // 0. Fire immediate cloud backup with real compressed bytes so every role can recover photos even after server restarts
           try {
-            params.onPhotoReadyForCloud?.({ item, mediumDataUrl, thumbnailDataUrl });
-          } catch {
-            // Non-fatal
-          }
+            const uploadingState: MediaUploadQueueItem = {
+              ...item,
+              status: 'UPLOADING',
+              progressPct: 30,
+              updatedAt: Date.now(),
+            };
+            await idbPut(STORE_MEDIA_QUEUE, uploadingState);
+            void notifyEngineSubscribers();
 
-          // 1. Always upload to shared workshop server FIRST so Owner, Admin, QC, and Technician can view immediately
-          const res = await fetch(params.buildApiUrl('/api/media/upload'), {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${freshToken}`,
-            },
-            body: JSON.stringify({
-              photoId: item.photoId,
-              entityKind: item.entityKind,
-              transactionId: item.transactionId,
-              orderId: item.orderId,
-              shoeId: item.shoeId,
-              assignmentId: item.assignmentId,
-              stageType: item.stageType,
-              caption: item.caption,
-              fileName: item.fileName,
-              mimeType: item.mimeType,
-              imageWidth: item.imageWidth,
-              imageHeight: item.imageHeight,
-              originalDataUrl,
-              thumbnailDataUrl,
-              mediumDataUrl,
-              checksumSha256: item.checksumSha256,
-              idempotencyKey: item.idempotencyKey,
-              originalFileId: item.originalFileId ?? null,
-              thumbnailFileId: item.thumbnailFileId ?? null,
-              mediumFileId: item.mediumFileId ?? null,
-              driveWebViewLink: item.driveWebViewLink ?? null,
-            }),
-          });
+            const [originalDataUrl, thumbnailDataUrl, mediumDataUrl] = await Promise.all([
+              item.originalBlob ? blobToDataUrl(item.originalBlob) : Promise.resolve(item.localPreviewUrl || ''),
+              item.thumbnailBlob ? blobToDataUrl(item.thumbnailBlob) : Promise.resolve(item.localPreviewUrl || ''),
+              item.mediumBlob ? blobToDataUrl(item.mediumBlob) : Promise.resolve(item.localPreviewUrl || ''),
+            ]);
 
-          if (!res.ok) {
-            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-            throw new Error(errJson.error || `Server upload failed HTTP ${res.status}`);
-          }
-          const data = (await res.json()) as { snapshot?: unknown };
+            if (!originalDataUrl || !originalDataUrl.startsWith('data:image/')) {
+              throw new Error('Blob gambar lokal tidak lengkap atau rusak. Silakan unggah ulang foto.');
+            }
 
-          // 2. Notify UI right away with the shared server snapshot before optional Google Drive mirroring
-          params.onAssetCompleted?.({ photoId: item.photoId, snapshot: data.snapshot });
-
-          let driveRes: {
-            uploaded: boolean;
-            originalFileId: string | null;
-            thumbnailFileId: string | null;
-            mediumFileId: string | null;
-            driveWebViewLink: string | null;
-          } = {
-            uploaded: Boolean(item.driveUploaded),
-            originalFileId: item.originalFileId ?? null,
-            thumbnailFileId: item.thumbnailFileId ?? null,
-            mediumFileId: item.mediumFileId ?? null,
-            driveWebViewLink: item.driveWebViewLink ?? null,
-          };
-
-          // 3. Optionally mirror 3-tier copy to connected Google Drive (Owner's backup) and link IDs back to server
-          if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.driveUploaded) {
-            try {
-              driveRes = await uploadThreeTierMediaToGoogleDrive({
+            // 1. Upload to centralized Firebase Storage first (if enabled/available) & strictly verify all 3 variants
+            let fbStorageRes = {
+              uploaded: false,
+              verified: false,
+              storagePaths: {
+                thumbnailPath: item.thumbnailPath || '',
+                mediumPath: item.mediumPath || '',
+                originalPath: item.originalPath || '',
+              },
+              downloadUrls: {
+                thumbnailUrl: item.thumbnailUrl || null,
+                mediumUrl: item.mediumUrl || null,
+                originalUrl: item.originalUrl || null,
+              },
+              verifiedAt: item.verifiedAt || null,
+            };
+            if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.storageVerified) {
+              const attempted = await uploadThreeTierToFirebaseStorage({
+                workshopId: item.workshopId || DEFAULT_WORKSHOP_ID,
                 photoId: item.photoId,
-                transactionId: item.transactionId,
-                stageType: item.stageType,
-                createdAt: item.createdAt,
+                orderId: item.orderId,
+                mimeType: item.mimeType || 'image/webp',
                 checksumSha256: item.checksumSha256,
+                checksumThumbSha256: item.checksumThumbSha256,
+                checksumMediumSha256: item.checksumMediumSha256,
+                sourcePlatform: item.sourcePlatform || detectSourcePlatform(),
                 thumbnailBlob: item.thumbnailBlob,
                 mediumBlob: item.mediumBlob,
                 originalBlob: item.originalBlob,
               });
-              if (driveRes.uploaded && (driveRes.originalFileId || driveRes.driveWebViewLink)) {
-                const linkRes = await fetch(
-                  params.buildApiUrl(`/api/media/${encodeURIComponent(item.photoId)}/drive-links`),
-                  {
-                    method: 'PATCH',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${freshToken}`,
-                    },
-                    body: JSON.stringify({
-                      originalFileId: driveRes.originalFileId,
-                      thumbnailFileId: driveRes.thumbnailFileId,
-                      mediumFileId: driveRes.mediumFileId,
-                      driveWebViewLink: driveRes.driveWebViewLink,
-                      uploadStatus: 'COMPLETED',
-                    }),
-                  }
-                );
-                if (linkRes.ok) {
-                  const linkJson = (await linkRes.json().catch(() => ({}))) as { snapshot?: unknown };
-                  if (linkJson.snapshot) {
-                    params.onAssetCompleted?.({ photoId: item.photoId, snapshot: linkJson.snapshot });
+              fbStorageRes = attempted;
+            } else if (item.storageVerified) {
+              fbStorageRes = {
+                ...fbStorageRes,
+                uploaded: true,
+                verified: true,
+              };
+            }
+
+            const uploadDurationMs = Math.max(1, Date.now() - uploadStartedAt);
+            const resolvedProvider: MediaStorageProvider = fbStorageRes.verified
+              ? 'FIREBASE_STORAGE'
+              : 'SERVER_DURABLE';
+
+            // 2. Upload & commit to ReShoes Central Server API (SQLite durable media_blobs + relational reference)
+            const res = await fetch(params.buildApiUrl('/api/media/upload'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${freshToken}`,
+              },
+              body: JSON.stringify({
+                photoId: item.photoId,
+                workshopId: item.workshopId || DEFAULT_WORKSHOP_ID,
+                entityKind: item.entityKind,
+                transactionId: item.transactionId,
+                orderId: item.orderId,
+                shoeId: item.shoeId,
+                assignmentId: item.assignmentId,
+                stageType: item.stageType,
+                caption: item.caption,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+                imageWidth: item.imageWidth,
+                imageHeight: item.imageHeight,
+                originalDataUrl,
+                thumbnailDataUrl,
+                mediumDataUrl,
+                checksumSha256: item.checksumSha256,
+                checksumThumbSha256: item.checksumThumbSha256 ?? null,
+                checksumMediumSha256: item.checksumMediumSha256 ?? null,
+                idempotencyKey: item.idempotencyKey,
+                originalFileId: item.originalFileId ?? null,
+                thumbnailFileId: item.thumbnailFileId ?? null,
+                mediumFileId: item.mediumFileId ?? null,
+                driveWebViewLink: item.driveWebViewLink ?? null,
+                thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
+                mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
+                originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
+                storageProvider: resolvedProvider,
+                sourcePlatform: item.sourcePlatform || detectSourcePlatform(),
+                deviceId: params.deviceId ?? item.deviceId ?? null,
+                uploadDurationMs,
+              }),
+            });
+
+            if (!res.ok) {
+              const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errJson.error || `Server upload failed HTTP ${res.status}`);
+            }
+            const data = (await res.json()) as {
+              asset?: { photoId?: string; checksumSha256?: string; verifiedAt?: number | null };
+              serverVerified?: boolean;
+              variantsPresent?: { thumbnail?: boolean; medium?: boolean; original?: boolean };
+              snapshot?: unknown;
+            };
+
+            // Never mark COMPLETED purely from HTTP 200 — verify server really persisted variants!
+            const variants = data.variantsPresent;
+            const serverReallyVerified =
+              Boolean(data.asset?.photoId) &&
+              (data.serverVerified !== false) &&
+              (!variants || (variants.thumbnail !== false && variants.medium !== false && variants.original !== false));
+
+            if (!serverReallyVerified) {
+              throw new Error('Server menerima HTTP 200 namun verifikasi 3 varian gambar belum lengkap.');
+            }
+
+            await idbPut(STORE_MEDIA_QUEUE, {
+              ...uploadingState,
+              status: 'SERVER_RECEIVED',
+              serverReceived: true,
+              progressPct: 60,
+              updatedAt: Date.now(),
+            });
+            void notifyEngineSubscribers();
+
+            const verifiedAt = fbStorageRes.verifiedAt || data.asset?.verifiedAt || Date.now();
+            await idbPut(STORE_MEDIA_QUEUE, {
+              ...uploadingState,
+              status: 'STORAGE_VERIFIED',
+              serverReceived: true,
+              storageVerified: true,
+              storageProvider: resolvedProvider,
+              thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
+              mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
+              originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
+              verifiedAt,
+              progressPct: 78,
+              updatedAt: Date.now(),
+            });
+            void notifyEngineSubscribers();
+
+            // 3. Commit metadata to Firestore (prefers clean storage paths/URLs, falls back to Base64 recovery only when Storage is unavailable)
+            try {
+              await params.onPhotoReadyForCloud?.({
+                item: {
+                  ...item,
+                  storageProvider: resolvedProvider,
+                  thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
+                  mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
+                  originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
+                  verifiedAt,
+                },
+                mediumDataUrl,
+                thumbnailDataUrl,
+                firebaseUrls: fbStorageRes.verified ? fbStorageRes.downloadUrls : undefined,
+                storagePaths: fbStorageRes.verified ? fbStorageRes.storagePaths : undefined,
+                storageProvider: resolvedProvider,
+              });
+            } catch {
+              // Non-fatal: central server durable mirror is already verified
+            }
+
+            await idbPut(STORE_MEDIA_QUEUE, {
+              ...uploadingState,
+              status: 'METADATA_COMMITTED',
+              serverReceived: true,
+              storageVerified: true,
+              metadataCommitted: true,
+              storageProvider: resolvedProvider,
+              progressPct: 90,
+              updatedAt: Date.now(),
+            });
+            void notifyEngineSubscribers();
+
+            // 4. Notify UI right away with the shared server snapshot before optional Google Drive backup
+            params.onAssetCompleted?.({ photoId: item.photoId, snapshot: data.snapshot });
+
+            let driveRes: {
+              uploaded: boolean;
+              originalFileId: string | null;
+              thumbnailFileId: string | null;
+              mediumFileId: string | null;
+              driveWebViewLink: string | null;
+            } = {
+              uploaded: Boolean(item.driveUploaded),
+              originalFileId: item.originalFileId ?? null,
+              thumbnailFileId: item.thumbnailFileId ?? null,
+              mediumFileId: item.mediumFileId ?? null,
+              driveWebViewLink: item.driveWebViewLink ?? null,
+            };
+
+            // 5. Optional Google Drive extra backup mirror
+            if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.driveUploaded) {
+              try {
+                driveRes = await uploadThreeTierMediaToGoogleDrive({
+                  photoId: item.photoId,
+                  transactionId: item.transactionId,
+                  stageType: item.stageType,
+                  createdAt: item.createdAt,
+                  checksumSha256: item.checksumSha256,
+                  thumbnailBlob: item.thumbnailBlob,
+                  mediumBlob: item.mediumBlob,
+                  originalBlob: item.originalBlob,
+                });
+                if (driveRes.uploaded && (driveRes.originalFileId || driveRes.driveWebViewLink)) {
+                  const linkRes = await fetch(
+                    params.buildApiUrl(`/api/media/${encodeURIComponent(item.photoId)}/drive-links`),
+                    {
+                      method: 'PATCH',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${freshToken}`,
+                      },
+                      body: JSON.stringify({
+                        originalFileId: driveRes.originalFileId,
+                        thumbnailFileId: driveRes.thumbnailFileId,
+                        mediumFileId: driveRes.mediumFileId,
+                        driveWebViewLink: driveRes.driveWebViewLink,
+                        uploadStatus: 'COMPLETED',
+                      }),
+                    }
+                  );
+                  if (linkRes.ok) {
+                    const linkJson = (await linkRes.json().catch(() => ({}))) as { snapshot?: unknown };
+                    if (linkJson.snapshot) {
+                      params.onAssetCompleted?.({ photoId: item.photoId, snapshot: linkJson.snapshot });
+                    }
                   }
                 }
+              } catch {
+                // Non-fatal: central storage/server already verified all 3 tiers
               }
-            } catch {
-              // Non-fatal: shared server already holds all 3 tiers for every workshop role
             }
-          }
 
-          // Purge heavy raw blobs ONLY after server confirms metadata + file receipt!
-          const completedItem: MediaUploadQueueItem = {
-            ...item,
-            status: 'COMPLETED',
-            progressPct: 100,
-            driveUploaded: driveRes.uploaded,
-            originalFileId: driveRes.originalFileId,
-            thumbnailFileId: driveRes.thumbnailFileId,
-            mediumFileId: driveRes.mediumFileId,
-            driveWebViewLink: driveRes.driveWebViewLink,
-            thumbnailBlob: null,
-            mediumBlob: null,
-            originalBlob: null,
-            lastError: null,
-            updatedAt: Date.now(),
-          };
-          await idbPut(STORE_MEDIA_QUEUE, completedItem);
-          void notifyEngineSubscribers();
-        } catch (err) {
-          const nextRetry = item.retryCount + 1;
-          const backoffMs = Math.min(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS * Math.pow(2, nextRetry - 1));
-          const status: MediaUploadStatus = nextRetry >= 6 ? 'FAILED' : 'RETRYING';
-          await idbPut(STORE_MEDIA_QUEUE, {
-            ...item,
-            status,
-            retryCount: nextRetry,
-            nextRetryAt: Date.now() + backoffMs,
-            lastError: err instanceof Error ? err.message : 'Gagal mengunggah foto.',
-            updatedAt: Date.now(),
-          });
-          void notifyEngineSubscribers();
+            // 6. Purge heavy raw blobs ONLY after storage & metadata verification succeeded!
+            const completedItem: MediaUploadQueueItem = {
+              ...item,
+              status: 'COMPLETED',
+              progressPct: 100,
+              storageProvider: resolvedProvider,
+              thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
+              mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
+              originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
+              thumbnailUrl: fbStorageRes.verified ? fbStorageRes.downloadUrls.thumbnailUrl : `/api/media/${encodeURIComponent(item.photoId)}/thumbnail`,
+              mediumUrl: fbStorageRes.verified ? fbStorageRes.downloadUrls.mediumUrl : `/api/media/${encodeURIComponent(item.photoId)}/medium`,
+              originalUrl: fbStorageRes.verified ? fbStorageRes.downloadUrls.originalUrl : `/api/media/${encodeURIComponent(item.photoId)}/original`,
+              serverReceived: true,
+              storageVerified: true,
+              metadataCommitted: true,
+              verifiedAt,
+              uploadDurationMs,
+              driveUploaded: driveRes.uploaded,
+              originalFileId: driveRes.originalFileId,
+              thumbnailFileId: driveRes.thumbnailFileId,
+              mediumFileId: driveRes.mediumFileId,
+              driveWebViewLink: driveRes.driveWebViewLink,
+              thumbnailBlob: null,
+              mediumBlob: null,
+              originalBlob: null,
+              lastError: null,
+              updatedAt: Date.now(),
+            };
+            await idbPut(STORE_MEDIA_QUEUE, completedItem);
+            void notifyEngineSubscribers();
+          } catch (err) {
+            const nextRetry = item.retryCount + 1;
+            const backoffMs = computeRetryBackoffWithJitter(nextRetry);
+            const status: MediaUploadStatus = nextRetry >= maxRetries ? 'FAILED' : 'RETRYING';
+            await idbPut(STORE_MEDIA_QUEUE, {
+              ...item,
+              status,
+              retryCount: nextRetry,
+              nextRetryAt: Date.now() + backoffMs,
+              lastError: err instanceof Error ? err.message : 'Gagal mengunggah foto.',
+              updatedAt: Date.now(),
+            });
+            void notifyEngineSubscribers();
+          }
         }
-      }
       } while (uploadWorkerRerunRequested);
     } finally {
       uploadWorkerRerunRequested = false;
@@ -600,7 +775,13 @@ export async function retryFailedMediaUploads(): Promise<number> {
   const all = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
   let count = 0;
   for (const item of all) {
-    if (item.status === 'FAILED' || item.status === 'RETRYING' || item.status === 'LOCAL_PENDING') {
+    if (
+      item.status === 'FAILED' ||
+      item.status === 'RETRYING' ||
+      item.status === 'LOCAL_PENDING' ||
+      item.status === 'SERVER_RECEIVED' ||
+      item.status === 'STORAGE_VERIFIED'
+    ) {
       await idbPut(STORE_MEDIA_QUEUE, {
         ...item,
         status: 'WAITING_UPLOAD',
@@ -611,6 +792,27 @@ export async function retryFailedMediaUploads(): Promise<number> {
       });
       count += 1;
     }
+  }
+  void notifyEngineSubscribers();
+  return count;
+}
+
+export async function retrySelectedMediaUploads(photoIds: string[]): Promise<number> {
+  const targetSet = new Set(photoIds.map((id) => id.trim()).filter(Boolean));
+  if (targetSet.size === 0) return 0;
+  const all = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
+  let count = 0;
+  for (const item of all) {
+    if (!targetSet.has(item.photoId) || item.status === 'COMPLETED') continue;
+    await idbPut(STORE_MEDIA_QUEUE, {
+      ...item,
+      status: 'WAITING_UPLOAD',
+      retryCount: 0,
+      nextRetryAt: Date.now(),
+      lastError: null,
+      updatedAt: Date.now(),
+    });
+    count += 1;
   }
   void notifyEngineSubscribers();
   return count;

@@ -11,14 +11,17 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
+import android.provider.Settings;
 import android.util.Base64;
 import android.content.ClipData;
+import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -61,6 +64,8 @@ public class MainActivity extends AppCompatActivity {
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
+    private String pendingGeoOrigin;
+    private GeolocationPermissions.Callback pendingGeoCallback;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
     private ActivityResultLauncher<Intent> googleAccountPickerLauncher;
     private ActivityResultLauncher<String[]> permissionLauncher;
@@ -94,6 +99,135 @@ public class MainActivity extends AppCompatActivity {
             if (!missing.isEmpty()) {
                 runOnUiThread(() -> permissionLauncher.launch(missing.toArray(new String[0])));
             }
+        }
+    }
+
+    private boolean hasFineLocationPermission() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasCoarseLocationPermission() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAnyLocationPermission() {
+        return hasFineLocationPermission() || hasCoarseLocationPermission();
+    }
+
+    private boolean isLocationServiceEnabled() {
+        try {
+            LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            if (lm == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return lm.isLocationEnabled();
+            }
+            boolean gps = false;
+            boolean network = false;
+            try {
+                gps = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+            } catch (Exception ignored) {
+            }
+            try {
+                network = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+            } catch (Exception ignored) {
+            }
+            return gps || network;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void requestLocationPermissionsIfNeeded() {
+        if (permissionLauncher == null) return;
+        List<String> missing = new ArrayList<>();
+        if (!hasFineLocationPermission()) {
+            missing.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (!hasCoarseLocationPermission()) {
+            missing.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (!missing.isEmpty()) {
+            runOnUiThread(() -> permissionLauncher.launch(missing.toArray(new String[0])));
+        }
+    }
+
+    private class AndroidLocationBridge {
+        @JavascriptInterface
+        public boolean isSupported() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean hasLocationPermission() {
+            return hasAnyLocationPermission();
+        }
+
+        @JavascriptInterface
+        public boolean isGpsEnabled() {
+            return isLocationServiceEnabled();
+        }
+
+        @JavascriptInterface
+        public String getLocationStatus() {
+            JSONObject out = new JSONObject();
+            try {
+                LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+                boolean gps = false;
+                boolean network = false;
+                if (lm != null) {
+                    try {
+                        gps = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        network = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+                    } catch (Exception ignored) {
+                    }
+                }
+                boolean enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? (lm != null && lm.isLocationEnabled())
+                    : (gps || network);
+                boolean fine = hasFineLocationPermission();
+                boolean coarse = hasCoarseLocationPermission();
+                out.put("supported", lm != null);
+                out.put("fineGranted", fine);
+                out.put("coarseGranted", coarse);
+                out.put("hasPermission", fine || coarse);
+                out.put("gpsProviderEnabled", gps);
+                out.put("networkProviderEnabled", network);
+                out.put("isLocationEnabled", enabled);
+            } catch (Exception ignored) {
+                try {
+                    out.put("supported", false);
+                    out.put("hasPermission", false);
+                    out.put("isLocationEnabled", false);
+                } catch (Exception ignored2) {
+                }
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public void requestLocationPermissions() {
+            requestLocationPermissionsIfNeeded();
+        }
+
+        @JavascriptInterface
+        public void openLocationSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                    try {
+                        Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                        startActivity(fallback);
+                    } catch (Exception ignored2) {
+                    }
+                }
+            });
         }
     }
 
@@ -552,7 +686,16 @@ public class MainActivity extends AppCompatActivity {
 
         permissionLauncher = registerForActivityResult(
             new ActivityResultContracts.RequestMultiplePermissions(),
-            ignored -> {}
+            results -> {
+                if (pendingGeoCallback != null && pendingGeoOrigin != null) {
+                    boolean granted = hasAnyLocationPermission();
+                    GeolocationPermissions.Callback cb = pendingGeoCallback;
+                    String orig = pendingGeoOrigin;
+                    pendingGeoCallback = null;
+                    pendingGeoOrigin = null;
+                    cb.invoke(orig, granted, false);
+                }
+            }
         );
 
         fileChooserLauncher = registerForActivityResult(
@@ -627,6 +770,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
+        settings.setGeolocationEnabled(true);
         settings.setAllowFileAccess(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
@@ -634,6 +778,7 @@ public class MainActivity extends AppCompatActivity {
         webView.addJavascriptInterface(new AndroidGoogleAuthBridge(), "__RESHOES_GOOGLE_AUTH_BRIDGE__");
         webView.addJavascriptInterface(new AndroidThermalBridge(), "__RESHOES_THERMAL_BRIDGE__");
         webView.addJavascriptInterface(new AndroidPrintBridge(), "__RESHOES_PRINT_BRIDGE__");
+        webView.addJavascriptInterface(new AndroidLocationBridge(), "__RESHOES_LOCATION_BRIDGE__");
         webView.addJavascriptInterface(new AndroidNetworkBridge(defaultServerUrl), "__RESHOES_NET_BRIDGE__");
 
         final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
@@ -696,19 +841,50 @@ public class MainActivity extends AppCompatActivity {
                 Uri origin = request.getOrigin();
                 if (origin != null && ASSET_HOST.equals(origin.getHost())) {
                     List<String> granted = new ArrayList<>();
+                    boolean needsCameraPermission = false;
                     for (String res : request.getResources()) {
-                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
-                            && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
+                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
                                 == PackageManager.PERMISSION_GRANTED) {
-                            granted.add(res);
+                                granted.add(res);
+                            } else {
+                                needsCameraPermission = true;
+                            }
                         }
                     }
                     if (!granted.isEmpty()) {
                         request.grant(granted.toArray(new String[0]));
                         return;
                     }
+                    if (needsCameraPermission && permissionLauncher != null) {
+                        runOnUiThread(() -> permissionLauncher.launch(new String[] { Manifest.permission.CAMERA }));
+                    }
                 }
                 request.deny();
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(
+                final String origin,
+                final GeolocationPermissions.Callback callback
+            ) {
+                if (hasAnyLocationPermission()) {
+                    callback.invoke(origin, true, false);
+                    return;
+                }
+                if (permissionLauncher != null) {
+                    if (pendingGeoCallback != null && pendingGeoOrigin != null) {
+                        pendingGeoCallback.invoke(pendingGeoOrigin, false, false);
+                    }
+                    pendingGeoOrigin = origin;
+                    pendingGeoCallback = callback;
+                    runOnUiThread(() -> permissionLauncher.launch(new String[] {
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    }));
+                    return;
+                }
+                callback.invoke(origin, false, false);
             }
 
             @Override
@@ -722,7 +898,28 @@ public class MainActivity extends AppCompatActivity {
                 }
                 filePathCallback = callback;
                 try {
-                    fileChooserLauncher.launch(fileChooserParams.createIntent());
+                    // Request missing runtime media/camera permissions proactively (non-blocking)
+                    List<String> missingPerms = new ArrayList<>();
+                    if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
+                        != PackageManager.PERMISSION_GRANTED) {
+                        missingPerms.add(Manifest.permission.CAMERA);
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.READ_MEDIA_IMAGES)
+                            != PackageManager.PERMISSION_GRANTED) {
+                            missingPerms.add(Manifest.permission.READ_MEDIA_IMAGES);
+                        }
+                    } else if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.READ_EXTERNAL_STORAGE)
+                        != PackageManager.PERMISSION_GRANTED) {
+                        missingPerms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                    }
+                    if (!missingPerms.isEmpty() && permissionLauncher != null) {
+                        runOnUiThread(() -> permissionLauncher.launch(missingPerms.toArray(new String[0])));
+                    }
+
+                    Intent baseIntent = fileChooserParams.createIntent();
+                    Intent chooser = Intent.createChooser(baseIntent, "Pilih atau Ambil Foto Sepatu");
+                    fileChooserLauncher.launch(chooser);
                 } catch (Exception e) {
                     filePathCallback = null;
                     return false;
@@ -744,6 +941,18 @@ public class MainActivity extends AppCompatActivity {
         });
 
         webView.loadUrl("https://" + ASSET_HOST + "/index.html");
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) {
+            webView.post(() -> {
+                if (webView != null) {
+                    webView.evaluateJavascript("window.dispatchEvent(new Event('reshoes:app-resume'));", null);
+                }
+            });
+        }
     }
 
     @Override
