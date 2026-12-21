@@ -70,6 +70,33 @@ interface NavGroup {
 }
 
 const NAV_GROUP_STORAGE_KEY = 'reshoes_sidebar_groups_v1';
+const NAV_FOCUS_MODE_STORAGE_KEY = 'reshoes_nav_focus_mode_v1';
+
+const FOCUS_CORE_SCREENS_TECH = new Set<AppScreenId>([
+  'dashboard',
+  'production_queue',
+  'waiting_list',
+  'tasks',
+  'absensi_saya',
+  'kas_dapur',
+  'finance',
+  'sop_library',
+  'audit_profile',
+]);
+
+const FOCUS_CORE_SCREENS_MANAGER = new Set<AppScreenId>([
+  'dashboard',
+  'production_queue',
+  'qc',
+  'orders',
+  'customers',
+  'finance',
+  'hr_management',
+  'kas_dapur',
+  'inventory',
+  'owner_financial_center',
+  'audit_profile',
+]);
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -99,6 +126,16 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [notifOpen, setNotifOpen] = useState(false);
   const [ownerSwitchOpen, setOwnerSwitchOpen] = useState(false);
   const [switchingUser, setSwitchingUser] = useState(false);
+  const [navFocusMode, setNavFocusMode] = useState<boolean>(() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(NAV_FOCUS_MODE_STORAGE_KEY) : null;
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // Ignore storage read errors
+    }
+    return true;
+  });
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
     try {
       const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(NAV_GROUP_STORAGE_KEY) : null;
@@ -337,6 +374,31 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       .filter((g) => g.items.length > 0);
   }, [activeTaskCount, canViewKasDapur, isManager, isOwner, openAnomalyCount, pendingHoldCount, pendingHrReviews, pendingKasRequests, pendingMarketingCount, pendingQcCount, readyQueueCount, reorderCount, sopDocumentCount]);
 
+  const toggleNavFocusMode = (nextFocus: boolean) => {
+    setNavFocusMode(nextFocus);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(NAV_FOCUS_MODE_STORAGE_KEY, nextFocus ? '1' : '0');
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+  };
+
+  const { visibleNavGroups, hiddenFocusItemCount } = useMemo(() => {
+    const coreSet = isManager ? FOCUS_CORE_SCREENS_MANAGER : FOCUS_CORE_SCREENS_TECH;
+    let hiddenCount = 0;
+    const groups = navGroups
+      .map((group) => {
+        if (!navFocusMode) return group;
+        const filtered = group.items.filter((item) => coreSet.has(item.id) || item.id === currentScreen);
+        hiddenCount += group.items.length - filtered.length;
+        return { ...group, items: filtered };
+      })
+      .filter((group) => group.items.length > 0);
+    return { visibleNavGroups: groups, hiddenFocusItemCount: hiddenCount };
+  }, [currentScreen, isManager, navFocusMode, navGroups]);
+
   const toggleGroup = (key: string) => {
     setOpenGroups((prev) => {
       const next = { ...prev, [key]: !(prev[key] ?? true) };
@@ -403,9 +465,33 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const renderNavGroups = () => (
     <div className="space-y-2.5">
-      {navGroups.map((group) => {
+      <div className="flex items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-1">
+        <button
+          type="button"
+          onClick={() => toggleNavFocusMode(true)}
+          className={`flex-1 rounded-lg px-2 py-1 text-[10px] font-bold transition-colors ${
+            navFocusMode
+              ? 'bg-[var(--primary)] text-[var(--text-inverted)] shadow-sm'
+              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          Menu Fokus
+        </button>
+        <button
+          type="button"
+          onClick={() => toggleNavFocusMode(false)}
+          className={`flex-1 rounded-lg px-2 py-1 text-[10px] font-bold transition-colors ${
+            !navFocusMode
+              ? 'bg-[var(--primary)] text-[var(--text-inverted)] shadow-sm'
+              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          Semua Menu
+        </button>
+      </div>
+      {visibleNavGroups.map((group) => {
         const hasActiveChild = group.items.some((i) => i.id === currentScreen);
-        const isOpen = (openGroups[group.key] ?? group.defaultOpen ?? true) || hasActiveChild;
+        const isOpen = navFocusMode || (openGroups[group.key] ?? group.defaultOpen ?? true) || hasActiveChild;
         const groupBadge = group.items.reduce((s, i) => s + (i.badge ?? 0), 0);
         return (
           <div
@@ -431,6 +517,15 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </div>
         );
       })}
+      {navFocusMode && hiddenFocusItemCount > 0 && (
+        <button
+          type="button"
+          onClick={() => toggleNavFocusMode(false)}
+          className="w-full rounded-xl border border-dashed border-[var(--border-default)] py-2 text-[11px] font-semibold text-[var(--text-muted)] hover:border-[var(--primary)] hover:text-[var(--text-primary)]"
+        >
+          Tampilkan {hiddenFocusItemCount} menu lainnya
+        </button>
+      )}
     </div>
   );
 

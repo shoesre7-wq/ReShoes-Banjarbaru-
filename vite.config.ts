@@ -103,7 +103,28 @@ export default defineConfig({
   build: {
     sourcemap: false,
     target: 'es2022',
-    chunkSizeWarningLimit: 1500,
+    chunkSizeWarningLimit: 1200,
+    rolldownOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (id.includes('node_modules')) {
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('/firebase/') || id.includes('/@firebase/')) {
+              return 'vendor-firebase';
+            }
+            if (id.includes('/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('/qrcode.react/')) {
+              return 'vendor-qr';
+            }
+          }
+          return undefined;
+        },
+      },
+    },
   },
   optimizeDeps: {
     include: ['react', 'react-dom', 'lucide-react', 'qrcode.react', 'firebase/app', 'firebase/auth'],

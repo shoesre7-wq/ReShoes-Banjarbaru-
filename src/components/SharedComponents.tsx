@@ -18,6 +18,9 @@ import {
   ZoomOut,
   RotateCcw,
   Trash2,
+  ChevronLeft,
+  ChevronRight,
+  Columns2,
 } from 'lucide-react';
 import {
   ARCHIVE_STATUS_LABELS,
@@ -583,6 +586,20 @@ export const ShoeQrCodeModal: React.FC<{
   );
 };
 
+export interface LightboxGalleryItem {
+  url: string;
+  photoId?: string | null;
+  recordId?: string | null;
+  entityKind?: 'ORDER_PHOTO' | 'WORK_PHOTO' | null;
+  uploadedById?: string | null;
+  thumbnailUrl?: string | null;
+  mediumUrl?: string | null;
+  originalUrl?: string | null;
+  driveFileId?: string | null;
+  caption?: string;
+  label?: string;
+}
+
 const FullScreenPhotoViewer: React.FC<{
   imageUrl: string | null;
   photoId?: string | null;
@@ -591,6 +608,9 @@ const FullScreenPhotoViewer: React.FC<{
   originalUrl?: string | null;
   driveFileId?: string | null;
   caption?: string;
+  gallery?: LightboxGalleryItem[];
+  activeIndex?: number;
+  onNavigate?: (nextIndex: number) => void;
   canDelete?: boolean;
   deleting?: boolean;
   onDelete?: () => Promise<boolean | void> | boolean | void;
@@ -603,16 +623,45 @@ const FullScreenPhotoViewer: React.FC<{
   originalUrl,
   driveFileId,
   caption,
+  gallery,
+  activeIndex = 0,
+  onNavigate,
   canDelete,
   deleting,
   onDelete,
   onClose,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const touchStartXRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingLocal, setDeletingLocal] = useState(false);
+  const [compareMode, setCompareMode] = useState(false);
+  const [compareIndex, setCompareIndex] = useState<number>(() => {
+    const len = gallery?.length ?? 0;
+    if (len < 2) return 0;
+    return activeIndex === 0 ? len - 1 : 0;
+  });
+
+  const galleryLength = gallery?.length ?? 0;
+  const hasGallery = galleryLength > 1 && Boolean(onNavigate);
+  const safeCompareIndex = galleryLength > 1 ? Math.min(Math.max(0, compareIndex), galleryLength - 1) : 0;
+  const compareItem = compareMode && gallery && gallery[safeCompareIndex] ? gallery[safeCompareIndex] : null;
+
+  const goPrev = () => {
+    if (!hasGallery || !onNavigate) return;
+    setZoom(1);
+    setConfirmDelete(false);
+    onNavigate((activeIndex - 1 + galleryLength) % galleryLength);
+  };
+
+  const goNext = () => {
+    if (!hasGallery || !onNavigate) return;
+    setZoom(1);
+    setConfirmDelete(false);
+    onNavigate((activeIndex + 1) % galleryLength);
+  };
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
@@ -625,6 +674,14 @@ const FullScreenPhotoViewer: React.FC<{
         } else {
           onClose();
         }
+      } else if (e.key === 'ArrowLeft' && hasGallery && onNavigate) {
+        setZoom(1);
+        setConfirmDelete(false);
+        onNavigate((activeIndex - 1 + galleryLength) % galleryLength);
+      } else if (e.key === 'ArrowRight' && hasGallery && onNavigate) {
+        setZoom(1);
+        setConfirmDelete(false);
+        onNavigate((activeIndex + 1) % galleryLength);
       } else if (e.key === '+' || e.key === '=') {
         setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))));
       } else if (e.key === '-') {
@@ -645,7 +702,7 @@ const FullScreenPhotoViewer: React.FC<{
       window.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
     };
-  }, [onClose]);
+  }, [activeIndex, galleryLength, hasGallery, onClose, onNavigate]);
 
   const handleToggleFullscreen = async () => {
     const el = overlayRef.current;
@@ -677,41 +734,77 @@ const FullScreenPhotoViewer: React.FC<{
     >
       {/* Top Action Bar */}
       <div
-        className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-black/60 px-3 py-2.5 backdrop-blur-sm sm:px-5"
+        className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-black/85 px-3 py-2.5 sm:px-5"
         onClick={(e) => e.stopPropagation()}
       >
-        <p className="min-w-0 flex-1 truncate text-xs font-semibold text-white/90 sm:text-sm">
-          {caption || 'Dokumentasi Foto'}
-        </p>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {hasGallery && (
+            <span className="font-mono-num shrink-0 rounded-lg bg-white/15 px-2 py-0.5 text-[11px] font-bold text-white">
+              {activeIndex + 1}/{galleryLength}
+            </span>
+          )}
+          <p className="min-w-0 flex-1 truncate text-xs font-semibold text-white/90 sm:text-sm">
+            {caption || 'Dokumentasi Foto'}
+          </p>
+        </div>
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
-            disabled={zoom <= 1}
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 disabled:opacity-40"
-            aria-label="Perkecil foto"
-          >
-            <ZoomOut className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom(1)}
-            className="font-mono-num min-w-[3.25rem] rounded-xl bg-white/10 px-2 py-2 text-[11px] font-bold text-white hover:bg-white/20"
-            aria-label="Reset zoom"
-            title="Reset zoom (0)"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))))}
-            disabled={zoom >= 4}
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 disabled:opacity-40"
-            aria-label="Perbesar foto"
-          >
-            <ZoomIn className="h-4 w-4" />
-          </button>
-          {zoom > 1 && (
+          {hasGallery && (
+            <button
+              type="button"
+              onClick={() => {
+                setZoom(1);
+                setCompareMode((prev) => {
+                  const next = !prev;
+                  if (next && compareIndex === activeIndex) {
+                    setCompareIndex((activeIndex + 1) % galleryLength);
+                  }
+                  return next;
+                });
+              }}
+              className={`inline-flex h-9 items-center gap-1 rounded-xl px-2.5 text-xs font-bold ${
+                compareMode
+                  ? 'bg-[var(--brand-gold)] text-[#031827]'
+                  : 'bg-white/10 text-white hover:bg-white/20'
+              }`}
+              aria-label="Bandingkan foto Before/After"
+              title="Bandingkan dua foto"
+            >
+              <Columns2 className="h-4 w-4" />
+              <span className="hidden sm:inline">Banding</span>
+            </button>
+          )}
+          {!compareMode && (
+            <>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
+                disabled={zoom <= 1}
+                className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 disabled:opacity-40"
+                aria-label="Perkecil foto"
+              >
+                <ZoomOut className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="font-mono-num min-w-[3.1rem] rounded-xl bg-white/10 px-2 py-2 text-[11px] font-bold text-white hover:bg-white/20"
+                aria-label="Reset zoom"
+                title="Reset zoom (0)"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))))}
+                disabled={zoom >= 4}
+                className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 disabled:opacity-40"
+                aria-label="Perbesar foto"
+              >
+                <ZoomIn className="h-4 w-4" />
+              </button>
+            </>
+          )}
+          {!compareMode && zoom > 1 && (
             <button
               type="button"
               onClick={() => setZoom(1)}
@@ -725,7 +818,7 @@ const FullScreenPhotoViewer: React.FC<{
             <button
               type="button"
               onClick={() => void handleToggleFullscreen()}
-              className="flex h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20"
+              className="hidden h-9 w-9 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 sm:flex"
               aria-label={isNativeFullscreen ? 'Keluar layar penuh' : 'Layar penuh'}
               title={isNativeFullscreen ? 'Keluar layar penuh' : 'Layar penuh'}
             >
@@ -802,52 +895,160 @@ const FullScreenPhotoViewer: React.FC<{
         </div>
       )}
 
-      {/* Scrollable Fullscreen Image Stage */}
-      <div
-        className={`flex min-h-0 flex-1 overflow-auto p-2 sm:p-4 ${
-          zoom > 1 ? 'items-start justify-start' : 'items-center justify-center'
-        }`}
-        onWheel={(e) => {
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-            setZoom((z) => Math.max(1, Math.min(4, Number((z + (e.deltaY < 0 ? 0.25 : -0.25)).toFixed(2)))));
-          }
-        }}
-      >
+      {/* Scrollable Fullscreen Image Stage / Compare Mode */}
+      {compareMode && compareItem && gallery ? (
         <div
-          className={`flex items-center justify-center transition-transform duration-150 ${
-            zoom > 1 ? 'cursor-zoom-out' : 'max-h-full max-w-full cursor-zoom-in'
-          }`}
-          style={
-            zoom > 1
-              ? {
-                  width: `${zoom * 100}%`,
-                  minWidth: `${zoom * 100}%`,
-                  minHeight: `${zoom * 100}%`,
-                }
-              : undefined
-          }
+          className="grid min-h-0 flex-1 grid-cols-1 gap-2 p-2 sm:grid-cols-2 sm:gap-3 sm:p-4"
           onClick={(e) => e.stopPropagation()}
-          onDoubleClick={() => setZoom((z) => (z > 1 ? 1 : 2))}
         >
-          <SmartMediaImage
-            photoId={photoId}
-            src={fallbackSrc}
-            thumbnailUrl={thumbnailUrl}
-            mediumUrl={mediumUrl}
-            originalUrl={originalUrl}
-            driveFileId={driveFileId}
-            variant="ORIGINAL"
-            transparentBackground
-            alt={caption || 'Dokumentasi'}
-            className={
-              zoom > 1
-                ? 'h-auto w-full rounded-lg object-contain'
-                : 'max-h-[calc(100dvh-5.5rem)] max-w-[calc(100vw-1rem)] rounded-lg object-contain sm:max-w-[calc(100vw-2rem)]'
-            }
-          />
+          <div className="relative flex min-h-0 flex-col overflow-hidden rounded-xl border border-white/15 bg-black/50">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 px-3 py-1.5 text-[11px]">
+              <span className="truncate font-bold text-[var(--brand-gold)]">
+                Foto A ({activeIndex + 1}/{galleryLength})
+              </span>
+              <span className="truncate text-white/75">{caption || 'Pilihan 1'}</span>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center p-2">
+              <SmartMediaImage
+                photoId={photoId}
+                src={fallbackSrc}
+                thumbnailUrl={thumbnailUrl}
+                mediumUrl={mediumUrl}
+                originalUrl={originalUrl}
+                driveFileId={driveFileId}
+                variant="MEDIUM"
+                transparentBackground
+                alt={caption || 'Foto A'}
+                className="max-h-full max-w-full rounded-lg object-contain"
+              />
+            </div>
+          </div>
+          <div className="relative flex min-h-0 flex-col overflow-hidden rounded-xl border border-white/15 bg-black/50">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 px-2 py-1 text-[11px]">
+              <span className="truncate pl-1 font-bold text-emerald-400">
+                Foto B ({safeCompareIndex + 1}/{galleryLength})
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCompareIndex((i) => (i - 1 + galleryLength) % galleryLength)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg bg-white/10 hover:bg-white/20"
+                  aria-label="Foto pembanding sebelumnya"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompareIndex((i) => (i + 1) % galleryLength)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg bg-white/10 hover:bg-white/20"
+                  aria-label="Foto pembanding berikutnya"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center p-2">
+              <SmartMediaImage
+                photoId={compareItem.photoId}
+                src={compareItem.url || compareItem.originalUrl || compareItem.mediumUrl || compareItem.thumbnailUrl || ''}
+                thumbnailUrl={compareItem.thumbnailUrl}
+                mediumUrl={compareItem.mediumUrl}
+                originalUrl={compareItem.originalUrl}
+                driveFileId={compareItem.driveFileId}
+                variant="MEDIUM"
+                transparentBackground
+                alt={compareItem.caption || 'Foto B'}
+                className="max-h-full max-w-full rounded-lg object-contain"
+              />
+            </div>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div
+          className={`relative flex min-h-0 flex-1 overflow-auto p-2 sm:p-4 ${
+            zoom > 1 ? 'items-start justify-start' : 'items-center justify-center'
+          }`}
+          onWheel={(e) => {
+            if (e.ctrlKey || e.metaKey) {
+              e.preventDefault();
+              setZoom((z) => Math.max(1, Math.min(4, Number((z + (e.deltaY < 0 ? 0.25 : -0.25)).toFixed(2)))));
+            }
+          }}
+          onTouchStart={(e) => {
+            if (zoom <= 1 && hasGallery && e.touches.length === 1) {
+              touchStartXRef.current = e.touches[0].clientX;
+            }
+          }}
+          onTouchEnd={(e) => {
+            const startX = touchStartXRef.current;
+            touchStartXRef.current = null;
+            if (startX === null || zoom > 1 || !hasGallery || e.changedTouches.length === 0) return;
+            const deltaX = e.changedTouches[0].clientX - startX;
+            if (deltaX > 55) goPrev();
+            else if (deltaX < -55) goNext();
+          }}
+        >
+          {hasGallery && zoom <= 1 && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  goPrev();
+                }}
+                aria-label="Foto sebelumnya"
+                className="absolute left-2 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white hover:bg-black/80 sm:left-4"
+              >
+                <ChevronLeft className="h-6 w-6" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  goNext();
+                }}
+                aria-label="Foto berikutnya"
+                className="absolute right-2 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white hover:bg-black/80 sm:right-4"
+              >
+                <ChevronRight className="h-6 w-6" />
+              </button>
+            </>
+          )}
+          <div
+            className={`flex items-center justify-center transition-transform duration-150 ${
+              zoom > 1 ? 'cursor-zoom-out' : 'max-h-full max-w-full cursor-zoom-in'
+            }`}
+            style={
+              zoom > 1
+                ? {
+                    width: `${zoom * 100}%`,
+                    minWidth: `${zoom * 100}%`,
+                    minHeight: `${zoom * 100}%`,
+                  }
+                : undefined
+            }
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={() => setZoom((z) => (z > 1 ? 1 : 2))}
+          >
+            <SmartMediaImage
+              photoId={photoId}
+              src={fallbackSrc}
+              thumbnailUrl={thumbnailUrl}
+              mediumUrl={mediumUrl}
+              originalUrl={originalUrl}
+              driveFileId={driveFileId}
+              variant="ORIGINAL"
+              transparentBackground
+              alt={caption || 'Dokumentasi'}
+              className={
+                zoom > 1
+                  ? 'h-auto w-full rounded-lg object-contain'
+                  : 'max-h-[calc(100dvh-5.5rem)] max-w-[calc(100vw-1rem)] rounded-lg object-contain sm:max-w-[calc(100vw-2rem)]'
+              }
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -860,15 +1061,33 @@ export const FullScreenPhotoModal: React.FC<{
   originalUrl?: string | null;
   driveFileId?: string | null;
   caption?: string;
+  gallery?: LightboxGalleryItem[];
+  activeIndex?: number;
+  onNavigate?: (nextIndex: number) => void;
   canDelete?: boolean;
   deleting?: boolean;
   onDelete?: () => Promise<boolean | void> | boolean | void;
   onClose: () => void;
-}> = ({ imageUrl, photoId, thumbnailUrl, mediumUrl, originalUrl, driveFileId, caption, canDelete, deleting, onDelete, onClose }) => {
+}> = ({
+  imageUrl,
+  photoId,
+  thumbnailUrl,
+  mediumUrl,
+  originalUrl,
+  driveFileId,
+  caption,
+  gallery,
+  activeIndex,
+  onNavigate,
+  canDelete,
+  deleting,
+  onDelete,
+  onClose,
+}) => {
   const hasMedia = Boolean(imageUrl || photoId || originalUrl || mediumUrl || thumbnailUrl || driveFileId);
   if (!hasMedia) return null;
 
-  const viewerKey = `${photoId ?? ''}|${originalUrl ?? ''}|${mediumUrl ?? ''}|${thumbnailUrl ?? ''}|${driveFileId ?? ''}|${imageUrl ?? ''}`;
+  const viewerKey = gallery && gallery.length > 0 ? 'gallery-viewer' : `${photoId ?? ''}|${originalUrl ?? ''}|${mediumUrl ?? ''}|${thumbnailUrl ?? ''}|${driveFileId ?? ''}|${imageUrl ?? ''}`;
   const content = (
     <FullScreenPhotoViewer
       key={viewerKey}
@@ -879,6 +1098,9 @@ export const FullScreenPhotoModal: React.FC<{
       originalUrl={originalUrl}
       driveFileId={driveFileId}
       caption={caption}
+      gallery={gallery}
+      activeIndex={activeIndex}
+      onNavigate={onNavigate}
       canDelete={canDelete}
       deleting={deleting}
       onDelete={onDelete}

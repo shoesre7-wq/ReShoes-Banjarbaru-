@@ -80,11 +80,12 @@
 
   button, [role="button"], label[for], a {
     -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
   }
 
   button {
     cursor: pointer;
-    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 120ms ease, opacity 150ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease, opacity 140ms ease;
   }
 
   button:active:not(:disabled) {
@@ -116,6 +117,11 @@
 /* Minimalist crisp card container (zero GPU blur / SVG turbulence overhead) */
 .bg-grain-canvas {
   position: relative;
+}
+
+.perf-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
 }
 
 @layer components {

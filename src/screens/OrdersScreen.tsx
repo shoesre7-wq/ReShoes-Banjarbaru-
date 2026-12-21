@@ -7,12 +7,16 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   CreditCard,
   Edit3,
+  ExternalLink,
   Eye,
   Layers,
   LayoutGrid,
+  Link2,
   Loader2,
   Lock,
   MessageCircle,
@@ -31,6 +35,7 @@ import {
   EmptyStateCard,
   FilterChipRow,
   FullScreenPhotoModal,
+  LightboxGalleryItem,
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
@@ -126,6 +131,31 @@ function diffDaysFromNow(targetMillis: number, nowMillis = Date.now()): number {
   const targetD = new Date(targetMillis);
   const startTarget = new Date(targetD.getFullYear(), targetD.getMonth(), targetD.getDate()).getTime();
   return Math.max(1, Math.round((startTarget - startToday) / DAY_MS));
+}
+
+const PUBLIC_TRACKING_APP_URL = 'https://reshoesbanjarbaru.ai.studio';
+const QUICK_DEADLINE_PRESETS = [1, 2, 3, 5, 7] as const;
+const POS_PAYMENT_METHODS = [
+  { value: 'QRIS', label: 'QRIS' },
+  { value: 'Tunai', label: 'Tunai' },
+  { value: 'Transfer Bank', label: 'Transfer' },
+  { value: 'Debit / EDC', label: 'EDC' },
+] as const;
+
+function buildOrderTrackingUrl(orderNumber: string): string {
+  const encoded = encodeURIComponent(orderNumber.trim());
+  if (typeof window === 'undefined') {
+    return `${PUBLIC_TRACKING_APP_URL}/?track=${encoded}`;
+  }
+  const win = window as unknown as { __RESHOES_NATIVE_APK__?: boolean };
+  const isNative =
+    window.location.hostname === 'appassets.androidplatform.net' ||
+    window.location.protocol === 'file:' ||
+    Boolean(win.__RESHOES_NATIVE_APK__);
+  const base = isNative
+    ? (import.meta.env.VITE_SERVER_URL || PUBLIC_TRACKING_APP_URL).trim().replace(/\/+$/, '')
+    : window.location.origin.replace(/\/+$/, '');
+  return `${base}/?track=${encoded}`;
 }
 
 function resolveCatalogPriceForPartner(
@@ -241,6 +271,7 @@ export const OrdersScreen: React.FC = () => {
 
   // Create order form state
   const [entityType, setEntityType] = useState<OrderEntityType>('CUSTOMER');
+  const [customerSearch, setCustomerSearch] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [selectedPartnerId, setSelectedPartnerId] = useState<string>('');
   const [partnerOrderNumber, setPartnerOrderNumber] = useState('');
@@ -253,6 +284,7 @@ export const OrdersScreen: React.FC = () => {
   const [expressFeeRp, setExpressFeeRp] = useState(0);
   const [deliveryFeeRp, setDeliveryFeeRp] = useState(0);
   const [discountRp, setDiscountRp] = useState(0);
+  const [showExtraFees, setShowExtraFees] = useState(false);
   const [amountPaidRp, setAmountPaidRp] = useState(0);
   const [paymentMethod, setPaymentMethod] = useState('QRIS');
   const [orderSource, setOrderSource] = useState<OrderSource>('POS_COUNTER');
@@ -321,6 +353,8 @@ export const OrdersScreen: React.FC = () => {
     mediumUrl?: string | null;
     originalUrl?: string | null;
     caption?: string;
+    gallery?: LightboxGalleryItem[];
+    galleryIndex?: number;
   } | null>(null);
   const [confirmDeletePhoto, setConfirmDeletePhoto] = useState<{
     entityKind: 'ORDER_PHOTO' | 'WORK_PHOTO';
@@ -533,6 +567,7 @@ export const OrdersScreen: React.FC = () => {
     const def = defaultCatalogForServiceCode('DEEP_CLEAN');
     const line = makeServiceLineFromCatalog(def, 'CUSTOMER', null);
     setEntityType('CUSTOMER');
+    setCustomerSearch('');
     setSelectedCustomerId('');
     setSelectedPartnerId('');
     setPartnerOrderNumber('');
@@ -543,6 +578,7 @@ export const OrdersScreen: React.FC = () => {
     setExpressFeeRp(0);
     setDeliveryFeeRp(0);
     setDiscountRp(0);
+    setShowExtraFees(false);
     setAmountPaidRp(0);
     setPaymentMethod('QRIS');
     setOrderSource('POS_COUNTER');
@@ -751,12 +787,59 @@ export const OrdersScreen: React.FC = () => {
     [addPhotosToOrder, showToast, stageAndUploadOrderPhotos, state.orders]
   );
 
+  const copyOrderTrackingLink = useCallback(
+    async (orderNumber: string) => {
+      const url = buildOrderTrackingUrl(orderNumber);
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+        }
+        showToast(`Link lacak ${orderNumber} disalin.`, 'success');
+      } catch {
+        showToast('Gagal menyalin link lacak.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const buildOrderStatusWhatsAppBody = useCallback((order: Order, shoes: Shoe[]) => {
+    const trackingUrl = buildOrderTrackingUrl(order.orderNumber);
+    const doneCount = shoes.filter((s) => s.status === 'COMPLETED').length;
+    const summaryLines = shoes
+      .slice(0, 5)
+      .map((s) => {
+        const badge = getStatusToneAndLabel(s.status);
+        return `• ${s.brand}${s.model ? ` ${s.model}` : ''} (${s.serviceName}) — ${badge.label}`;
+      })
+      .join('\n');
+    const extraCount = shoes.length > 5 ? `\n• +${shoes.length - 5} pasang lainnya` : '';
+    return [
+      `Halo Kak ${order.partnerName || order.customerName},`,
+      `Update status pesanan *${order.orderNumber}* di ReShoes (${doneCount}/${order.totalShoes || shoes.length} selesai):`,
+      summaryLines ? `${summaryLines}${extraCount}` : '',
+      '',
+      'Cek progres sepatu secara real-time:',
+      trackingUrl,
+      '',
+      'Terima kasih!',
+    ]
+      .filter((line) => line !== undefined)
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }, []);
+
   const openReceiptModal = useCallback(
     (order: Order, overrideShoes?: Shoe[]) => {
       const orderShoes = overrideShoes ?? shoesByOrderId.get(order.id) ?? [];
       setReceiptShoesOverride(overrideShoes ?? null);
       const tpl = state.whatsappTemplates.find((t) => t.templateKey === 'RECEIPT_POS');
-      setWaDraftBody(buildReceiptWhatsAppMessage(order, orderShoes, tpl));
+      const baseMsg = buildReceiptWhatsAppMessage(order, orderShoes, tpl);
+      const trackingUrl = buildOrderTrackingUrl(order.orderNumber);
+      const nextMsg = baseMsg.includes('?track=')
+        ? baseMsg
+        : `${baseMsg}\n\nCek progres sepatu secara real-time:\n${trackingUrl}`;
+      setWaDraftBody(nextMsg);
       setReceiptOrder(order);
     },
     [shoesByOrderId, state.whatsappTemplates]
@@ -2018,8 +2101,18 @@ export const OrdersScreen: React.FC = () => {
 
           {entityType === 'CUSTOMER' ? (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-[11px] font-bold">Pilih Customer Terdaftar (Opsional)</label>
+              <div className="sm:col-span-2 space-y-1.5">
+                <label className="block text-[11px] font-bold">Pilih Customer Terdaftar (Opsional)</label>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                  <input
+                    type="search"
+                    value={customerSearch}
+                    onChange={(e) => setCustomerSearch(e.target.value)}
+                    placeholder="Cari cepat nama atau no. WhatsApp customer..."
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] py-2 pl-8 pr-3 text-xs outline-none focus:border-[var(--primary)]"
+                  />
+                </div>
                 <select
                   value={selectedCustomerId}
                   onChange={(e) => {
@@ -2029,16 +2122,29 @@ export const OrdersScreen: React.FC = () => {
                     if (found) {
                       setCustomerName(found.name);
                       setCustomerPhone(found.phone ?? '');
+                      if (fieldErrors.customerName) {
+                        setFieldErrors((prev) => ({ ...prev, customerName: undefined }));
+                      }
                     }
                   }}
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none"
                 >
                   <option value="">-- Customer Baru / Ketik Manual --</option>
-                  {state.customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} {c.phone ? `(${c.phone})` : ''} • {c.segment}
-                    </option>
-                  ))}
+                  {state.customers
+                    .filter((c) => {
+                      const q = customerSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        c.id === selectedCustomerId ||
+                        c.name.toLowerCase().includes(q) ||
+                        (c.phone ?? '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} {c.phone ? `(${c.phone})` : ''} • {c.segment}
+                      </option>
+                    ))}
                 </select>
               </div>
               <div>
@@ -2164,6 +2270,31 @@ export const OrdersScreen: React.FC = () => {
                 placeholder="2"
                 className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
               />
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {QUICK_DEADLINE_PRESETS.map((preset) => {
+                  const active = Math.round(deadlineDays || 0) === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setDeadlineDays(preset);
+                        const newDl = computeDeadlineMillisFromDays(preset);
+                        setDraftShoes((prev) =>
+                          prev.map((s) => ({ ...s, deadlineDays: preset, deadlineMillis: newDl }))
+                        );
+                      }}
+                      className={`rounded-lg border px-2 py-1 text-[10px] font-bold transition-colors ${
+                        active
+                          ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
+                          : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
+                      }`}
+                    >
+                      {preset} Hari
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -2552,100 +2683,169 @@ export const OrdersScreen: React.FC = () => {
           </div>
 
           {/* Billing POS */}
-          <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[var(--border-default)] p-3 sm:grid-cols-4">
-            <div>
-              <label className="mb-1 block text-[11px] font-bold">Express Fee (Rp)</label>
-              <NumericInput
-                min={0}
-                value={expressFeeRp}
-                onChange={setExpressFeeRp}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-bold">Antar-Jemput (Rp)</label>
-              <NumericInput
-                min={0}
-                value={deliveryFeeRp}
-                onChange={setDeliveryFeeRp}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-bold">Diskon (Rp)</label>
-              <NumericInput
-                min={0}
-                value={discountRp}
-                onChange={setDiscountRp}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-bold">Metode Bayar</label>
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-xs"
-              >
-                <option value="QRIS">QRIS</option>
-                <option value="Tunai">Tunai</option>
-                <option value="Transfer Bank">Transfer Bank</option>
-                <option value="Debit / EDC">Debit / EDC</option>
-              </select>
-            </div>
-
-            <div className="col-span-2 flex flex-col justify-center sm:col-span-2">
-              <span className="text-[11px] text-[var(--text-muted)]">Total Tagihan POS</span>
-              <span className="font-mono-num text-lg font-extrabold text-[var(--text-primary)]">
-                {formatRupiah(totalBillDraft)}
-              </span>
-            </div>
-
-            <div className="col-span-2 sm:col-span-2">
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label className="text-[11px] font-bold">DP Manual / Bayar Awal (Rp)</label>
-                <div className="flex items-center gap-2">
+          {(() => {
+            const hasExtraFeeValues = expressFeeRp > 0 || deliveryFeeRp > 0 || discountRp > 0;
+            const extraFeesExpanded = showExtraFees || hasExtraFeeValues;
+            const halfBill = Math.round(totalBillDraft / 2);
+            return (
+              <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--divider-subtle)] pb-2.5">
+                  <div>
+                    <span className="block text-[11px] text-[var(--text-muted)]">Total Tagihan POS</span>
+                    <span className="font-mono-num text-xl font-extrabold text-[var(--text-primary)]">
+                      {formatRupiah(totalBillDraft)}
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => setAmountPaidRp(0)}
-                    className="text-[11px] font-semibold text-[var(--text-muted)] hover:underline"
+                    onClick={() => setShowExtraFees((prev) => !prev)}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-bold text-[var(--text-secondary)] hover:bg-[var(--surface-tertiary)]"
                   >
-                    Rp0
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAmountPaidRp(totalBillDraft)}
-                    className="text-[11px] font-bold text-[var(--primary)] hover:underline"
-                  >
-                    Set Lunas
+                    {extraFeesExpanded ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                    Opsi Tambahan (Express / Ongkir / Diskon)
                   </button>
                 </div>
+
+                {extraFeesExpanded && (
+                  <div className="grid grid-cols-1 gap-2.5 rounded-xl bg-[var(--surface-secondary)] p-2.5 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Express Fee (Rp)</label>
+                      <NumericInput
+                        min={0}
+                        value={expressFeeRp}
+                        onChange={setExpressFeeRp}
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Antar-Jemput (Rp)</label>
+                      <NumericInput
+                        min={0}
+                        value={deliveryFeeRp}
+                        onChange={setDeliveryFeeRp}
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold">Diskon (Rp)</label>
+                      <NumericInput
+                        min={0}
+                        value={discountRp}
+                        onChange={setDiscountRp}
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2 text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-bold">Metode Pembayaran</label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {POS_PAYMENT_METHODS.map((pm) => {
+                      const active = paymentMethod === pm.value;
+                      return (
+                        <button
+                          key={pm.value}
+                          type="button"
+                          onClick={() => setPaymentMethod(pm.value)}
+                          className={`min-h-[40px] rounded-xl border px-2 py-2 text-xs font-bold transition-colors ${
+                            active
+                              ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
+                              : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:bg-[var(--surface-tertiary)]'
+                          }`}
+                        >
+                          {pm.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-[11px] font-bold">DP Manual / Bayar Awal (Rp)</label>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAmountPaidRp(0);
+                          if (fieldErrors.amountPaidRp) {
+                            setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                          }
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                          amountPaidRp === 0
+                            ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--primary)]'
+                            : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        Rp0
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAmountPaidRp(halfBill);
+                          if (fieldErrors.amountPaidRp) {
+                            setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                          }
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                          totalBillDraft > 0 && amountPaidRp === halfBill
+                            ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--primary)]'
+                            : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        DP 50%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAmountPaidRp(totalBillDraft);
+                          if (fieldErrors.amountPaidRp) {
+                            setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                          }
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                          totalBillDraft > 0 && amountPaidRp === totalBillDraft
+                            ? 'border-[#15803D] bg-[#15803D] text-white'
+                            : 'border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)]'
+                        }`}
+                      >
+                        Lunas
+                      </button>
+                    </div>
+                  </div>
+                  <NumericInput
+                    min={0}
+                    max={totalBillDraft}
+                    value={amountPaidRp}
+                    onChange={(val) => {
+                      setAmountPaidRp(Math.max(0, val));
+                      if (fieldErrors.amountPaidRp) {
+                        setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                      }
+                    }}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-sm font-bold"
+                  />
+                  {fieldErrors.amountPaidRp && (
+                    <p className="mt-1 text-[11px] font-semibold text-[var(--error)]">{fieldErrors.amountPaidRp}</p>
+                  )}
+                  <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                    Status:{' '}
+                    {amountPaidRp <= 0
+                      ? 'Belum Bayar (Rp0)'
+                      : amountPaidRp >= totalBillDraft
+                        ? 'Lunas'
+                        : `DP • Sisa ${formatRupiah(Math.max(0, totalBillDraft - amountPaidRp))}`}
+                  </div>
+                </div>
               </div>
-              <NumericInput
-                min={0}
-                max={totalBillDraft}
-                value={amountPaidRp}
-                onChange={(val) => {
-                  setAmountPaidRp(Math.max(0, val));
-                  if (fieldErrors.amountPaidRp) {
-                    setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
-                  }
-                }}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-bold"
-              />
-              {fieldErrors.amountPaidRp && (
-                <p className="mt-1 text-[11px] font-semibold text-[var(--error)]">{fieldErrors.amountPaidRp}</p>
-              )}
-              <div className="mt-1 text-[10px] text-[var(--text-muted)]">
-                Status:{' '}
-                {amountPaidRp <= 0
-                  ? 'Belum Bayar (Rp0)'
-                  : amountPaidRp >= totalBillDraft
-                    ? 'Lunas'
-                    : `DP • Sisa ${formatRupiah(Math.max(0, totalBillDraft - amountPaidRp))}`}
-              </div>
-            </div>
-          </div>
+            );
+          })()}
 
           <input
             type="text"
@@ -2699,6 +2899,14 @@ export const OrdersScreen: React.FC = () => {
                 >
                   <Printer className="h-3.5 w-3.5" />
                   Buka Kwitansi & WA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void copyOrderTrackingLink(savedOrderSummary.order.orderNumber)}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#15803D]/40 bg-white px-3 py-1.5 text-xs font-bold text-[#15803D]"
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  Salin Link Lacak
                 </button>
                 <button
                   type="button"
@@ -3249,16 +3457,26 @@ export const OrdersScreen: React.FC = () => {
                 className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 text-xs text-slate-900 outline-none"
               />
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(waDraftBody);
-                    showToast('Kwitansi WA disalin ke clipboard.', 'info');
-                  }}
-                  className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700"
-                >
-                  Salin Teks
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(waDraftBody);
+                      showToast('Kwitansi WA disalin ke clipboard.', 'info');
+                    }}
+                    className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700"
+                  >
+                    Salin Teks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void copyOrderTrackingLink(receiptOrder.orderNumber)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    <Link2 className="h-3.5 w-3.5" />
+                    Salin Link Lacak
+                  </button>
+                </div>
                 {(() => {
                   const norm = normalizePhoneNumber(receiptOrder.customerPhone);
                   if (!norm) {
@@ -3376,6 +3594,15 @@ export const OrdersScreen: React.FC = () => {
         mediumUrl={lightbox?.mediumUrl}
         originalUrl={lightbox?.originalUrl}
         caption={lightbox?.caption}
+        gallery={lightbox?.gallery}
+        activeIndex={lightbox?.galleryIndex}
+        onNavigate={(nextIdx) =>
+          setLightbox((prev) =>
+            prev?.gallery && prev.gallery[nextIdx]
+              ? { ...prev.gallery[nextIdx], gallery: prev.gallery, galleryIndex: nextIdx }
+              : prev
+          )
+        }
         canDelete={Boolean(lightbox && (lightbox.recordId || lightbox.photoId) && canDeletePhoto(lightbox.uploadedById))}
         onDelete={
           lightbox && (lightbox.recordId || lightbox.photoId)
@@ -4417,6 +4644,60 @@ export const OrdersScreen: React.FC = () => {
                 </div>
               </div>
 
+              {(() => {
+                const normPhone = normalizePhoneNumber(liveOrder.customerPhone);
+                const statusWaBody = buildOrderStatusWhatsAppBody(liveOrder, shoes);
+                const trackingUrl = buildOrderTrackingUrl(liveOrder.orderNumber);
+                return (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void copyOrderTrackingLink(liveOrder.orderNumber)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--surface-tertiary)]"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      Salin Link Lacak
+                    </button>
+                    <a
+                      href={trackingUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-tertiary)]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Lihat Halaman
+                    </a>
+                    {normPhone ? (
+                      <a
+                        href={buildWaMeUrl(normPhone, statusWaBody)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() =>
+                          recordWhatsAppLog({
+                            eventKey: `${liveOrder.id}_TRACKING_STATUS_${Date.now()}`,
+                            orderId: liveOrder.id,
+                            orderNumber: liveOrder.orderNumber,
+                            templateKey: 'RECEIPT_POS',
+                            recipientPhone: normPhone,
+                            messageBody: statusWaBody,
+                            status: 'OPENED_IN_WHATSAPP',
+                            isResend: true,
+                          })
+                        }
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[#167942] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#126235]"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        Kirim Status WA
+                      </a>
+                    ) : (
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        No. WA belum tersedia untuk kirim status otomatis.
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="space-y-2">
                 {shoes.map((shoe) => {
                   const sBadge = getStatusToneAndLabel(shoe.status);
@@ -4479,6 +4760,30 @@ export const OrdersScreen: React.FC = () => {
                 );
                 const totalPhotos = photos.length + orderWorkPhotos.length;
                 const validShoeId = shoeIdSet.has(detailPhotoShoeId) ? detailPhotoShoeId : '';
+                const orderGallery: LightboxGalleryItem[] = [
+                  ...photos.map((ph) => ({
+                    url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                    photoId: ph.photoId ?? ph.id,
+                    recordId: ph.id,
+                    entityKind: 'ORDER_PHOTO' as const,
+                    uploadedById: ph.uploadedById,
+                    thumbnailUrl: ph.thumbnailUrl,
+                    mediumUrl: ph.mediumUrl,
+                    originalUrl: ph.originalUrl,
+                    caption: `${liveOrder.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                  })),
+                  ...orderWorkPhotos.map((wp) => ({
+                    url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
+                    photoId: wp.photoId ?? wp.id,
+                    recordId: wp.id,
+                    entityKind: 'WORK_PHOTO' as const,
+                    uploadedById: wp.uploadedById,
+                    thumbnailUrl: wp.thumbnailUrl,
+                    mediumUrl: wp.mediumUrl,
+                    originalUrl: wp.originalUrl,
+                    caption: `${wp.shoeCode || liveOrder.orderNumber} • ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
+                  })),
+                ];
                 return (
                   <div className="space-y-2.5 border-t border-[var(--divider-subtle)] pt-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4552,7 +4857,7 @@ export const OrdersScreen: React.FC = () => {
                       </div>
                     ) : (
                       <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-                        {photos.map((ph) => (
+                        {photos.map((ph, idx) => (
                           <div
                             key={`op_${ph.id}`}
                             className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
@@ -4561,15 +4866,9 @@ export const OrdersScreen: React.FC = () => {
                               type="button"
                               onClick={() =>
                                 setLightbox({
-                                  url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
-                                  photoId: ph.photoId ?? ph.id,
-                                  recordId: ph.id,
-                                  entityKind: 'ORDER_PHOTO',
-                                  uploadedById: ph.uploadedById,
-                                  thumbnailUrl: ph.thumbnailUrl,
-                                  mediumUrl: ph.mediumUrl,
-                                  originalUrl: ph.originalUrl,
-                                  caption: `${liveOrder.orderNumber} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                                  ...orderGallery[idx],
+                                  gallery: orderGallery,
+                                  galleryIndex: idx,
                                 })
                               }
                               aria-label={`Lihat foto ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? 'Dokumentasi'} layar penuh`}
@@ -4612,26 +4911,21 @@ export const OrdersScreen: React.FC = () => {
                             </span>
                           </div>
                         ))}
-                        {orderWorkPhotos.map((wp) => (
+                        {orderWorkPhotos.map((wp, idx) => (
                           <div
                             key={`wp_${wp.id}`}
                             className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                           >
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                const gIdx = photos.length + idx;
                                 setLightbox({
-                                  url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
-                                  photoId: wp.photoId ?? wp.id,
-                                  recordId: wp.id,
-                                  entityKind: 'WORK_PHOTO',
-                                  uploadedById: wp.uploadedById,
-                                  thumbnailUrl: wp.thumbnailUrl,
-                                  mediumUrl: wp.mediumUrl,
-                                  originalUrl: wp.originalUrl,
-                                  caption: `${wp.shoeCode || liveOrder.orderNumber} • ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
-                                })
-                              }
+                                  ...orderGallery[gIdx],
+                                  gallery: orderGallery,
+                                  galleryIndex: gIdx,
+                                });
+                              }}
                               aria-label={`Lihat foto kerja ${wp.photoType} layar penuh`}
                               title={wp.uploadedByName ? `Diunggah oleh ${wp.uploadedByName}` : undefined}
                               className="block h-full w-full cursor-zoom-in"

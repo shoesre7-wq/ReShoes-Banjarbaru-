@@ -158,29 +158,18 @@ const ReShoesRouter: React.FC = () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     let cancelled = false;
     const loaders: Array<() => Promise<unknown>> = [
-      () => import('./screens/DashboardScreen'),
       () => import('./screens/ProductionQueueScreen'),
-      () => import('./screens/QualityControlScreen'),
-      () => import('./screens/SystemArchitectureScreen'),
-      () => import('./screens/SopLibraryScreen'),
     ];
     if (activeMember.role === 'TECHNICIAN') {
       loaders.push(
         () => import('./screens/TasksScreen'),
-        () => import('./screens/WaitingListScreen'),
         () => import('./screens/AttendanceSelfServiceScreen')
       );
     } else {
       loaders.push(
         () => import('./screens/OrdersScreen'),
-        () => import('./screens/CustomersScreen'),
-        () => import('./screens/FinanceScreen'),
-        () => import('./screens/HrManagementScreen'),
-        () => import('./screens/KasDapurScreen')
+        () => import('./screens/QualityControlScreen')
       );
-      if (activeMember.role === 'OWNER') {
-        loaders.push(() => import('./screens/owner/OwnerFinancialCenterScreen'));
-      }
     }
 
     const prefetch = () => {
@@ -203,7 +192,7 @@ const ReShoesRouter: React.FC = () => {
           requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
           cancelIdleCallback?: (id: number) => void;
         }
-      ).requestIdleCallback(prefetch, { timeout: 1500 });
+      ).requestIdleCallback(prefetch, { timeout: 2500 });
       return () => {
         cancelled = true;
         (
@@ -213,7 +202,7 @@ const ReShoesRouter: React.FC = () => {
         ).cancelIdleCallback?.(id);
       };
     }
-    const timer = setTimeout(prefetch, 600);
+    const timer = setTimeout(prefetch, 1500);
     return () => {
       cancelled = true;
       clearTimeout(timer);

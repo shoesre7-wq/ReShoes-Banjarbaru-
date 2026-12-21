@@ -854,6 +854,25 @@ app.get('/api/auth/accounts', (_req, res) => {
   }
 });
 
+app.get('/api/public/track/:orderNumber', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const rawOrderNumber = decodeURIComponent(String(req.params.orderNumber ?? '')).trim();
+    if (!rawOrderNumber || rawOrderNumber.length > 64) {
+      res.status(400).json({ error: 'Nomor order tidak valid.' });
+      return;
+    }
+    const tracking = queueEngine.getPublicOrderTracking(rawOrderNumber);
+    if (!tracking) {
+      res.status(404).json({ error: 'Nomor order tidak ditemukan. Pastikan kode order sesuai nota Anda.' });
+      return;
+    }
+    res.json(tracking);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
 app.post('/api/auth/setup-owner-pin', (req, res) => {
   try {
     const { pin } = (req.body as { pin?: string }) ?? {};

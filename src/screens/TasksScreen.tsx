@@ -18,6 +18,7 @@ import {
   EmptyStateCard,
   FilterChipRow,
   FullScreenPhotoModal,
+  LightboxGalleryItem,
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
@@ -85,6 +86,8 @@ export const TasksScreen: React.FC = () => {
     originalUrl?: string | null;
     driveFileId?: string | null;
     caption?: string;
+    gallery?: LightboxGalleryItem[];
+    galleryIndex?: number;
   } | null>(null);
   const [confirmDeletePhoto, setConfirmDeletePhoto] = useState<{
     entityKind: 'ORDER_PHOTO' | 'WORK_PHOTO';
@@ -128,10 +131,15 @@ export const TasksScreen: React.FC = () => {
   const [usageNotes, setUsageNotes] = useState('');
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [uploadingPhotoKey, setUploadingPhotoKey] = useState<string | null>(null);
+  const [taskPagination, setTaskPagination] = useState<{ key: string; limit: number }>({ key: '', limit: 20 });
+  const visibleTaskLimit = taskPagination.key === scopeFilter ? taskPagination.limit : 20;
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
-    const t = setInterval(() => setNowTick(Date.now()), 30_000);
+    const t = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setNowTick(Date.now());
+    }, 30_000);
     return () => clearInterval(t);
   }, []);
 
@@ -300,7 +308,7 @@ export const TasksScreen: React.FC = () => {
         />
       ) : (
         <div className="space-y-4">
-          {myTasks.map((asg) => {
+          {myTasks.slice(0, visibleTaskLimit).map((asg) => {
             const shoe = shoesById.get(asg.shoeId) ?? null;
             const photos = workPhotosByAssignmentId.get(asg.id) ?? [];
             const shoeOrderPhotos = (orderPhotosByOrderId.get(asg.orderId) ?? []).filter(
@@ -310,6 +318,44 @@ export const TasksScreen: React.FC = () => {
               (p) => p.assignmentId !== asg.id
             );
             const refPhotosCount = shoeOrderPhotos.length + otherStagePhotos.length;
+            const taskShoeGallery: LightboxGalleryItem[] = [
+              ...photos.map((ph) => ({
+                url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                photoId: ph.photoId ?? ph.id,
+                recordId: ph.id,
+                entityKind: 'WORK_PHOTO' as const,
+                uploadedById: ph.uploadedById,
+                thumbnailUrl: ph.thumbnailUrl,
+                mediumUrl: ph.mediumUrl,
+                originalUrl: ph.originalUrl,
+                driveFileId: ph.driveFileId,
+                caption: `${ph.photoType} • ${ph.shoeCode}`,
+              })),
+              ...shoeOrderPhotos.map((ph) => ({
+                url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                photoId: ph.photoId ?? ph.id,
+                recordId: ph.id,
+                entityKind: 'ORDER_PHOTO' as const,
+                uploadedById: ph.uploadedById,
+                thumbnailUrl: ph.thumbnailUrl,
+                mediumUrl: ph.mediumUrl,
+                originalUrl: ph.originalUrl,
+                driveFileId: ph.driveFileId,
+                caption: `${asg.shoeCode} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+              })),
+              ...otherStagePhotos.map((ph) => ({
+                url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+                photoId: ph.photoId ?? ph.id,
+                recordId: ph.id,
+                entityKind: 'WORK_PHOTO' as const,
+                uploadedById: ph.uploadedById,
+                thumbnailUrl: ph.thumbnailUrl,
+                mediumUrl: ph.mediumUrl,
+                originalUrl: ph.originalUrl,
+                driveFileId: ph.driveFileId,
+                caption: `${asg.shoeCode} • ${ph.photoType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+              })),
+            ];
             const hasBefore = photos.some((p) => p.photoType === 'BEFORE');
             const hasProcess = photos.some((p) => p.photoType === 'PROCESS');
             const hasAfter = photos.some((p) => p.photoType === 'AFTER');
@@ -334,7 +380,7 @@ export const TasksScreen: React.FC = () => {
             return (
               <ReShoesCard
                 key={asg.id}
-                className={`relative space-y-4 overflow-hidden ${cardTheme ? `border-2 pl-5 ${cardTheme.cardClass}` : ''}`}
+                className={`perf-card relative space-y-4 overflow-hidden ${cardTheme ? `border-2 pl-5 ${cardTheme.cardClass}` : ''}`}
               >
                 {cardTheme && (
                   <div className={`absolute inset-y-0 left-0 w-1.5 ${cardTheme.accentBarClass}`} />
@@ -510,7 +556,7 @@ export const TasksScreen: React.FC = () => {
 
                   {photos.length > 0 && (
                     <div className="grid grid-cols-3 gap-2 pt-2 sm:grid-cols-6">
-                      {photos.map((ph) => (
+                      {photos.map((ph, idx) => (
                         <div
                           key={ph.id}
                           className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
@@ -519,16 +565,9 @@ export const TasksScreen: React.FC = () => {
                             type="button"
                             onClick={() =>
                               setLightbox({
-                                url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
-                                photoId: ph.photoId ?? ph.id,
-                                recordId: ph.id,
-                                entityKind: 'WORK_PHOTO',
-                                uploadedById: ph.uploadedById,
-                                thumbnailUrl: ph.thumbnailUrl,
-                                mediumUrl: ph.mediumUrl,
-                                originalUrl: ph.originalUrl,
-                                driveFileId: ph.driveFileId,
-                                caption: `${ph.photoType} • ${ph.shoeCode}`,
+                                ...taskShoeGallery[idx],
+                                gallery: taskShoeGallery,
+                                galleryIndex: idx,
                               })
                             }
                             aria-label={`Lihat foto ${ph.photoType} layar penuh`}
@@ -580,27 +619,21 @@ export const TasksScreen: React.FC = () => {
                         Foto Referensi Order & Tahap Lainnya ({refPhotosCount})
                       </div>
                       <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-                        {shoeOrderPhotos.map((ph) => (
+                        {shoeOrderPhotos.map((ph, idx) => (
                           <div
                             key={`ordref_${ph.id}`}
                             className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                           >
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                const gIdx = photos.length + idx;
                                 setLightbox({
-                                  url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
-                                  photoId: ph.photoId ?? ph.id,
-                                  recordId: ph.id,
-                                  entityKind: 'ORDER_PHOTO',
-                                  uploadedById: ph.uploadedById,
-                                  thumbnailUrl: ph.thumbnailUrl,
-                                  mediumUrl: ph.mediumUrl,
-                                  originalUrl: ph.originalUrl,
-                                  driveFileId: ph.driveFileId,
-                                  caption: `${asg.shoeCode} • ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
-                                })
-                              }
+                                  ...taskShoeGallery[gIdx],
+                                  gallery: taskShoeGallery,
+                                  galleryIndex: gIdx,
+                                });
+                              }}
                               aria-label={`Lihat foto order ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}`}
                               className="block h-full w-full cursor-zoom-in"
                             >
@@ -641,27 +674,21 @@ export const TasksScreen: React.FC = () => {
                             </span>
                           </div>
                         ))}
-                        {otherStagePhotos.map((ph) => (
+                        {otherStagePhotos.map((ph, idx) => (
                           <div
                             key={`stgrep_${ph.id}`}
                             className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                           >
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
+                                const gIdx = photos.length + shoeOrderPhotos.length + idx;
                                 setLightbox({
-                                  url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
-                                  photoId: ph.photoId ?? ph.id,
-                                  recordId: ph.id,
-                                  entityKind: 'WORK_PHOTO',
-                                  uploadedById: ph.uploadedById,
-                                  thumbnailUrl: ph.thumbnailUrl,
-                                  mediumUrl: ph.mediumUrl,
-                                  originalUrl: ph.originalUrl,
-                                  driveFileId: ph.driveFileId,
-                                  caption: `${asg.shoeCode} • ${ph.photoType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
-                                })
-                              }
+                                  ...taskShoeGallery[gIdx],
+                                  gallery: taskShoeGallery,
+                                  galleryIndex: gIdx,
+                                });
+                              }}
                               aria-label={`Lihat foto tahap sebelumnya ${ph.photoType}`}
                               className="block h-full w-full cursor-zoom-in"
                             >
@@ -775,6 +802,22 @@ export const TasksScreen: React.FC = () => {
               </ReShoesCard>
             );
           })}
+          {myTasks.length > visibleTaskLimit && (
+            <div className="pt-1 text-center">
+              <button
+                type="button"
+                onClick={() =>
+                  setTaskPagination((prev) => ({
+                    key: scopeFilter,
+                    limit: (prev.key === scopeFilter ? prev.limit : 20) + 20,
+                  }))
+                }
+                className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--primary)]"
+              >
+                Tampilkan 20 Tugas Lagi ({myTasks.length - visibleTaskLimit} tersisa)
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -826,6 +869,15 @@ export const TasksScreen: React.FC = () => {
         originalUrl={lightbox?.originalUrl}
         driveFileId={lightbox?.driveFileId}
         caption={lightbox?.caption}
+        gallery={lightbox?.gallery}
+        activeIndex={lightbox?.galleryIndex}
+        onNavigate={(nextIdx) =>
+          setLightbox((prev) =>
+            prev?.gallery && prev.gallery[nextIdx]
+              ? { ...prev.gallery[nextIdx], gallery: prev.gallery, galleryIndex: nextIdx }
+              : prev
+          )
+        }
         canDelete={Boolean(lightbox && (lightbox.recordId || lightbox.photoId) && canDeletePhoto(lightbox.uploadedById))}
         onDelete={
           lightbox && (lightbox.recordId || lightbox.photoId)

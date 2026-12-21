@@ -2343,6 +2343,96 @@ export class ProductionQueueEngine {
     };
   }
 
+  getPublicOrderTracking(rawOrderNumber: string): {
+    orderNumber: string;
+    shopName: string;
+    status: Order['status'];
+    createdAt: number;
+    deadlineMillis: number;
+    totalShoes: number;
+    completedShoes: number;
+    shoes: Array<{
+      shoeCode: string;
+      brand: string;
+      model: string | null;
+      color: string | null;
+      serviceName: string;
+      status: Shoe['status'];
+      queueStatus: string;
+      currentStageName: string;
+      completedStages: number;
+      totalStages: number;
+      progressPct: number;
+      deadlineMillis: number;
+      stages: Array<{
+        stageName: string;
+        status: string;
+      }>;
+    }>;
+  } | null {
+    const cleaned = String(rawOrderNumber ?? '').trim().toUpperCase();
+    if (!cleaned || cleaned.length > 64) return null;
+
+    const orders = this.getKv<Order[]>('orders', []);
+    const order = orders.find(
+      (o) => !o.archived && o.orderNumber.trim().toUpperCase() === cleaned
+    );
+    if (!order) return null;
+
+    const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings());
+    const allShoes = this.getKv<Shoe[]>('shoes', []);
+    const allAssignments = this.getKv<WorkAssignment[]>('assignments', []);
+    const orderShoes = allShoes.filter((s) => s.orderId === order.id && !s.archived);
+
+    const shoes = orderShoes.map((s) => {
+      const stages = allAssignments
+        .filter((a) => a.shoeId === s.id && !a.archived)
+        .sort((a, b) => a.stageOrder - b.stageOrder);
+      const totalStages = Math.max(1, stages.length || s.totalStages || 1);
+      const completedStages = stages.filter((a) => a.status === 'APPROVED').length;
+      const activeStage =
+        stages.find((a) => a.status === 'IN_PROGRESS' || a.status === 'REWORK' || a.status === 'CLAIMED') ??
+        stages.find((a) => a.status === 'PENDING_QC') ??
+        stages.find((a) => a.status === 'READY') ??
+        stages.find((a) => a.status === 'WAITING') ??
+        stages[stages.length - 1] ??
+        null;
+      const isDone = s.status === 'COMPLETED' || completedStages >= totalStages;
+      const progressPct = isDone ? 100 : Math.min(95, Math.round((completedStages / totalStages) * 100));
+
+      return {
+        shoeCode: s.shoeCode,
+        brand: s.brand,
+        model: s.model ?? null,
+        color: s.color ?? null,
+        serviceName: s.serviceName,
+        status: s.status,
+        queueStatus: s.queueStatus ?? 'ACTIVE',
+        currentStageName: isDone ? 'Selesai & Siap Diambil' : activeStage?.stageName || 'Antrean Workshop',
+        completedStages,
+        totalStages,
+        progressPct,
+        deadlineMillis: s.deadlineMillis || order.deadlineMillis,
+        stages: stages.map((a) => ({
+          stageName: a.stageName,
+          status: a.status,
+        })),
+      };
+    });
+
+    const completedShoes = shoes.filter((s) => s.status === 'COMPLETED' || s.progressPct === 100).length;
+    return {
+      orderNumber: order.orderNumber,
+      shopName: settings.shopName || 'ReShoes Banjarbaru',
+      status: order.status,
+      createdAt: order.createdAt,
+      deadlineMillis: order.deadlineMillis,
+      totalShoes: shoes.length || order.totalShoes || 0,
+      completedShoes,
+      shoes,
+    };
+  }
+
   upsertVerifiedCloudMember(profile: {
     id: string;
     firebaseUid?: string | null;

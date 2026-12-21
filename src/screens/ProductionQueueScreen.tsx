@@ -26,6 +26,7 @@ import {
   EmptyStateCard,
   FilterChipRow,
   FullScreenPhotoModal,
+  LightboxGalleryItem,
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
@@ -81,7 +82,10 @@ const ElapsedWorkTimer: React.FC<{ startedAtMillis?: number | null }> = React.me
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
     if (!startedAtMillis) return;
-    const id = setInterval(() => setTick(Date.now()), 1000);
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setTick(Date.now());
+    }, 1000);
     return () => clearInterval(id);
   }, [startedAtMillis]);
   return <>{startedAtMillis ? formatElapsed(tick - startedAtMillis) : '00:00'}</>;
@@ -182,6 +186,9 @@ export const ProductionQueueScreen: React.FC = () => {
   const [scope, setScope] = useState<QueueScopeFilter>('ALL');
   const [serviceFilter, setServiceFilter] = useState<'ALL' | ServiceCode>('ALL');
   const [search, setSearch] = useState('');
+  const queueFilterKey = `${scope}|${serviceFilter}|${search}`;
+  const [shoePagination, setShoePagination] = useState<{ key: string; limit: number }>({ key: '', limit: 25 });
+  const visibleShoeLimit = shoePagination.key === queueFilterKey ? shoePagination.limit : 25;
   const [busyAssignmentId, setBusyAssignmentId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -226,6 +233,8 @@ export const ProductionQueueScreen: React.FC = () => {
     originalUrl?: string | null;
     driveFileId?: string | null;
     caption?: string;
+    gallery?: LightboxGalleryItem[];
+    galleryIndex?: number;
   } | null>(null);
   const [confirmDeletePhoto, setConfirmDeletePhoto] = useState<{
     entityKind: 'ORDER_PHOTO' | 'WORK_PHOTO';
@@ -261,7 +270,10 @@ export const ProductionQueueScreen: React.FC = () => {
   );
   useEffect(() => {
     if (hasOpenModal) return;
-    const id = setInterval(() => setNowTick(Date.now()), 30_000);
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setNowTick(Date.now());
+    }, 30_000);
     return () => clearInterval(id);
   }, [hasOpenModal]);
 
@@ -709,7 +721,7 @@ export const ProductionQueueScreen: React.FC = () => {
         />
       ) : (
         <div className="space-y-3">
-          {filteredShoes.map((shoe) => {
+          {filteredShoes.slice(0, visibleShoeLimit).map((shoe) => {
             const order = ordersById.get(shoe.orderId);
             const tasks = assignmentsByShoe.get(shoe.id) ?? [];
             const shoePhotos = (orderPhotosByOrderId.get(shoe.orderId) ?? []).filter(
@@ -777,7 +789,7 @@ export const ProductionQueueScreen: React.FC = () => {
             return (
               <ReShoesCard
                 key={shoe.id}
-                className={`relative space-y-2.5 overflow-hidden border-2 p-3 pl-4 sm:p-3.5 sm:pl-4.5 transition-colors ${cardTheme.cardClass} ${
+                className={`perf-card relative space-y-2.5 overflow-hidden border-2 p-3 pl-4 sm:p-3.5 sm:pl-4.5 transition-colors ${cardTheme.cardClass} ${
                   isHighlighted ? 'ring-2 ring-[var(--brand-gold)]' : ''
                 }`}
               >
@@ -1361,6 +1373,22 @@ export const ProductionQueueScreen: React.FC = () => {
               </ReShoesCard>
             );
           })}
+          {filteredShoes.length > visibleShoeLimit && (
+            <div className="pt-1 text-center">
+              <button
+                type="button"
+                onClick={() =>
+                  setShoePagination((prev) => ({
+                    key: queueFilterKey,
+                    limit: (prev.key === queueFilterKey ? prev.limit : 25) + 25,
+                  }))
+                }
+                className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--primary)]"
+              >
+                Tampilkan 25 Sepatu Lagi ({filteredShoes.length - visibleShoeLimit} tersisa)
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1714,6 +1742,32 @@ export const ProductionQueueScreen: React.FC = () => {
           );
           const wrkPhotos = workPhotosByShoeId.get(photoTargetShoe.id) ?? [];
           const total = ordPhotos.length + wrkPhotos.length;
+          const shoeGallery: LightboxGalleryItem[] = [
+            ...ordPhotos.map((ph) => ({
+              url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
+              photoId: ph.photoId ?? ph.id,
+              recordId: ph.id,
+              entityKind: 'ORDER_PHOTO' as const,
+              uploadedById: ph.uploadedById,
+              thumbnailUrl: ph.thumbnailUrl,
+              mediumUrl: ph.mediumUrl,
+              originalUrl: ph.originalUrl,
+              driveFileId: ph.driveFileId,
+              caption: `${photoTargetShoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+            })),
+            ...wrkPhotos.map((wp) => ({
+              url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
+              photoId: wp.photoId ?? wp.id,
+              recordId: wp.id,
+              entityKind: 'WORK_PHOTO' as const,
+              uploadedById: wp.uploadedById,
+              thumbnailUrl: wp.thumbnailUrl,
+              mediumUrl: wp.mediumUrl,
+              originalUrl: wp.originalUrl,
+              driveFileId: wp.driveFileId,
+              caption: `${photoTargetShoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
+            })),
+          ];
           return (
             <div className="space-y-4 text-xs">
               <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
@@ -1758,7 +1812,7 @@ export const ProductionQueueScreen: React.FC = () => {
                 </div>
               ) : (
                 <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
-                  {ordPhotos.map((ph) => (
+                  {ordPhotos.map((ph, idx) => (
                     <div
                       key={`mop_${ph.id}`}
                       className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
@@ -1767,16 +1821,9 @@ export const ProductionQueueScreen: React.FC = () => {
                         type="button"
                         onClick={() =>
                           setLightbox({
-                            url: ph.originalUrl || ph.mediumUrl || ph.thumbnailUrl || ph.imageDataUrl,
-                            photoId: ph.photoId ?? ph.id,
-                            recordId: ph.id,
-                            entityKind: 'ORDER_PHOTO',
-                            uploadedById: ph.uploadedById,
-                            thumbnailUrl: ph.thumbnailUrl,
-                            mediumUrl: ph.mediumUrl,
-                            originalUrl: ph.originalUrl,
-                            driveFileId: ph.driveFileId,
-                            caption: `${photoTargetShoe.shoeCode} · ${ORDER_PHOTO_DOC_TYPE_LABELS[ph.docType] ?? ph.docType}${ph.uploadedByName ? ` • oleh ${ph.uploadedByName}` : ''}`,
+                            ...shoeGallery[idx],
+                            gallery: shoeGallery,
+                            galleryIndex: idx,
                           })
                         }
                         className="block h-full w-full cursor-zoom-in"
@@ -1818,27 +1865,21 @@ export const ProductionQueueScreen: React.FC = () => {
                       </span>
                     </div>
                   ))}
-                  {wrkPhotos.map((wp) => (
+                  {wrkPhotos.map((wp, idx) => (
                     <div
                       key={`mwp_${wp.id}`}
                       className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--border-default)]"
                     >
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const gIdx = ordPhotos.length + idx;
                           setLightbox({
-                            url: wp.originalUrl || wp.mediumUrl || wp.thumbnailUrl || wp.imageDataUrl,
-                            photoId: wp.photoId ?? wp.id,
-                            recordId: wp.id,
-                            entityKind: 'WORK_PHOTO',
-                            uploadedById: wp.uploadedById,
-                            thumbnailUrl: wp.thumbnailUrl,
-                            mediumUrl: wp.mediumUrl,
-                            originalUrl: wp.originalUrl,
-                            driveFileId: wp.driveFileId,
-                            caption: `${photoTargetShoe.shoeCode} · ${wp.photoType}${wp.uploadedByName ? ` • oleh ${wp.uploadedByName}` : ''}`,
-                          })
-                        }
+                            ...shoeGallery[gIdx],
+                            gallery: shoeGallery,
+                            galleryIndex: gIdx,
+                          });
+                        }}
                         className="block h-full w-full cursor-zoom-in"
                       >
                         <SmartMediaImage
@@ -1929,6 +1970,15 @@ export const ProductionQueueScreen: React.FC = () => {
         originalUrl={lightbox?.originalUrl}
         driveFileId={lightbox?.driveFileId}
         caption={lightbox?.caption}
+        gallery={lightbox?.gallery}
+        activeIndex={lightbox?.galleryIndex}
+        onNavigate={(nextIdx) =>
+          setLightbox((prev) =>
+            prev?.gallery && prev.gallery[nextIdx]
+              ? { ...prev.gallery[nextIdx], gallery: prev.gallery, galleryIndex: nextIdx }
+              : prev
+          )
+        }
         canDelete={Boolean(lightbox && (lightbox.recordId || lightbox.photoId) && canDeletePhoto(lightbox.uploadedById))}
         onDelete={
           lightbox && (lightbox.recordId || lightbox.photoId)
