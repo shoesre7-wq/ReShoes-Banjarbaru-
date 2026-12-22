@@ -696,6 +696,9 @@ export interface SupabaseBackupSummary {
 
 export interface SupabaseBackupStatusInfo {
   configured: boolean;
+  hasUrl?: boolean;
+  urlValid?: boolean;
+  hasServiceKey?: boolean;
   maskedUrl: string | null;
   tableName: string;
   reachable: boolean;

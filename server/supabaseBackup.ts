@@ -37,6 +37,9 @@ export interface SupabaseBackupSummary {
 
 export interface SupabaseBackupStatusInfo {
   configured: boolean;
+  hasUrl: boolean;
+  urlValid: boolean;
+  hasServiceKey: boolean;
   maskedUrl: string | null;
   tableName: string;
   reachable: boolean;
@@ -144,12 +147,21 @@ export function maskSupabaseHost(baseUrl: URL): string {
 
 export function getSupabaseBackupConfigSummary(): {
   configured: boolean;
+  hasUrl: boolean;
+  urlValid: boolean;
+  hasServiceKey: boolean;
   maskedUrl: string | null;
   tableName: string;
 } {
+  const rawUrl = (process.env.SUPABASE_URL ?? '').trim();
+  const parsedUrl = validateSupabaseBaseUrl(rawUrl);
+  const hasServiceKey = Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim());
   const cfg = resolveEnvConfig();
   return {
     configured: cfg !== null,
+    hasUrl: Boolean(rawUrl),
+    urlValid: parsedUrl !== null,
+    hasServiceKey,
     maskedUrl: cfg ? maskSupabaseHost(cfg.baseUrl) : null,
     tableName: resolveTableName(),
   };

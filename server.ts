@@ -110,6 +110,36 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+for (const envFileName of ['.env.local', '.env']) {
+  const envPath = path.join(__dirname, envFileName);
+  if (!fs.existsSync(envPath)) continue;
+  try {
+    const raw = fs.readFileSync(envPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      if ((process.env[key] ?? '').trim()) continue;
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (val) process.env[key] = val;
+    }
+  } catch (err) {
+    console.warn(
+      `[env] Gagal membaca ${envFileName}:`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
 const PORT =
   process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT
     ? Number(process.env.DEFAULT_APP_PORT) || 3000

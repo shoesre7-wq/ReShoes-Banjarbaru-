@@ -338,6 +338,35 @@ export const AuditAndProfileScreen: React.FC = () => {
     }
   };
 
+  const handleRefreshSupabaseStatus = async () => {
+    setLoadingSupabase(true);
+    const res = await getSupabaseBackupStatus();
+    setLoadingSupabase(false);
+    if (res.ok && res.status) {
+      setSupabaseStatus(res.status);
+      if (res.status.configured && res.status.reachable && !res.status.needsTableSetup) {
+        showToast('Koneksi Supabase aktif & siap digunakan.', 'success');
+      } else if (res.status.needsTableSetup) {
+        showToast('Koneksi berhasil, tetapi tabel backup belum dibuat.', 'warning');
+      } else if (!res.status.configured) {
+        showToast('SUPABASE_URL atau SUPABASE_SERVICE_ROLE_KEY belum terbaca di server.', 'warning');
+      } else if (res.status.error) {
+        showToast(res.status.error, 'error');
+      }
+    } else if (res.error) {
+      showToast(res.error, 'error');
+    }
+  };
+
+  const handleCopyEnvKey = async (keyName: string) => {
+    try {
+      await navigator.clipboard.writeText(keyName);
+      showToast(`Nama variabel ${keyName} disalin.`, 'success');
+    } catch {
+      showToast(`Salin manual nama variabel: ${keyName}`, 'warning');
+    }
+  };
+
   const collectClientPreferences = (): BackupClientPreferences => {
     const readJson = <T,>(key: string): T | null => {
       try {
@@ -1983,7 +2012,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
 
                 {/* Supabase Pre-Update Cloud Backup Block */}
-                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
+                <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
@@ -2020,11 +2049,20 @@ export const AuditAndProfileScreen: React.FC = () => {
                             supabaseStatus.error || 'Menghubungkan ke Supabase...'
                           )
                         ) : (
-                          'Atur SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di menu Secrets server agar order & akun otomatis dicadangkan sebelum update aplikasi.'
+                          'Demi keamanan, URL & Service Role Key Supabase disimpan di Secrets server (atau file .env lokal), bukan di layar aplikasi.'
                         )}
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={loadingSupabase}
+                        onClick={() => void handleRefreshSupabaseStatus()}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 font-bold disabled:opacity-60"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${loadingSupabase ? 'animate-spin' : ''}`} />
+                        {loadingSupabase ? 'Mengecek...' : 'Cek Koneksi'}
+                      </button>
                       {supabaseStatus?.configured && !supabaseStatus.needsTableSetup && (
                         <>
                           <button
@@ -2058,6 +2096,60 @@ export const AuditAndProfileScreen: React.FC = () => {
                         </button>
                       )}
                     </div>
+                  </div>
+
+                  {/* Safe server-side environment checklist (no raw secrets shown or typed in browser) */}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {[
+                      {
+                        keyName: 'SUPABASE_URL',
+                        ok: Boolean(supabaseStatus?.hasUrl && supabaseStatus?.urlValid),
+                        statusLabel: !supabaseStatus?.hasUrl
+                          ? 'Belum terbaca'
+                          : supabaseStatus?.urlValid
+                            ? 'Terbaca (HTTPS)'
+                            : 'URL tidak valid',
+                        hint: 'Isi Project URL (https://...supabase.co)',
+                      },
+                      {
+                        keyName: 'SUPABASE_SERVICE_ROLE_KEY',
+                        ok: Boolean(supabaseStatus?.hasServiceKey),
+                        statusLabel: supabaseStatus?.hasServiceKey ? 'Terbaca' : 'Belum terbaca',
+                        hint: 'Isi service_role key di Secrets server',
+                      },
+                      {
+                        keyName: 'SUPABASE_BACKUP_TABLE',
+                        ok: true,
+                        statusLabel: supabaseStatus?.tableName || 'reshoes_cloud_backups',
+                        hint: 'Opsional (otomatis default)',
+                      },
+                    ].map((item) => (
+                      <div
+                        key={item.keyName}
+                        className="flex flex-col justify-between gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5 text-[11px]"
+                      >
+                        <div className="flex items-start justify-between gap-1.5">
+                          <code className="break-all font-mono text-[10px] font-bold text-[var(--text-primary)]">
+                            {item.keyName}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyEnvKey(item.keyName)}
+                            title={`Salin ${item.keyName}`}
+                            className="shrink-0 rounded-md border border-[var(--border-default)] p-1 text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]"
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="text-[10px] text-[var(--text-muted)]">{item.hint}</span>
+                          <StatusBadge
+                            label={item.statusLabel}
+                            tone={item.ok ? 'success' : 'warning'}
+                          />
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
 
