@@ -631,6 +631,32 @@ public class MainActivity extends AppCompatActivity {
             }
             return out.toString();
         }
+
+        @JavascriptInterface
+        public boolean openExternalBrowser(String targetUrl) {
+            if (targetUrl == null) return false;
+            final String clean = targetUrl.trim();
+            if (!clean.startsWith("https://")) return false;
+            try {
+                final Uri uri = Uri.parse(clean);
+                String scheme = uri.getScheme();
+                if (scheme == null || !"https".equalsIgnoreCase(scheme) || uri.getHost() == null || uri.getHost().isEmpty()) {
+                    return false;
+                }
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                runOnUiThread(() -> {
+                    try {
+                        startActivity(intent);
+                    } catch (Exception ignored) {
+                    }
+                });
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
     }
 
     private void emitAndroidGoogleAuthResult(JSONObject payload) {

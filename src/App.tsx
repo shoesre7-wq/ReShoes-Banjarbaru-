@@ -177,6 +177,22 @@ const ReShoesRouter: React.FC = () => {
     });
   }, [activeMember, currentScreen, setCurrentScreen]);
 
+  useEffect(() => {
+    if (!activeMember || typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('connect_drive') !== '1') return;
+      sessionStorage.setItem('reshoes_connect_drive_prompt', '1');
+      params.delete('connect_drive');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+      setCurrentScreen('audit_profile');
+    } catch {
+      // Ignore URL/storage errors
+    }
+  }, [activeMember, setCurrentScreen]);
+
   React.useEffect(() => {
     if (!activeMember) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;

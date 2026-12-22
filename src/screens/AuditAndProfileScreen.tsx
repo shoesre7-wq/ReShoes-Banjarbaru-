@@ -32,10 +32,13 @@ import {
 } from '../components/SharedComponents';
 import { createDefaultBackupSettings, WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
 import {
+  buildGoogleDriveConnectUrl,
   downloadBackupFromGoogleDrive,
   DriveBackupFileEntry,
   hasActiveGoogleWorkspaceToken,
+  isNativeApkWebView,
   listDriveBackups,
+  openGoogleDriveConnectInBrowser,
   uploadBackupToGoogleDrive,
 } from '../services/googleWorkspace';
 import {
@@ -242,6 +245,8 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
   const [auditQuery, setAuditQuery] = useState('');
+  const [driveAutoPromptState, setDriveAutoPromptState] = useState<'idle' | 'connecting' | 'needs_tap'>('idle');
+  const driveAutoConnectTriedRef = useRef(false);
 
   const activeAccountCount = state.members.filter((m) => m.active).length;
 
@@ -278,6 +283,33 @@ export const AuditAndProfileScreen: React.FC = () => {
       active = false;
     };
   }, [activeMember?.id, getSupabaseBackupStatus]);
+
+  useEffect(() => {
+    if (!activeMember?.id || isNativeApkWebView() || driveStagingStatus.driveConnected) return;
+    if (driveAutoConnectTriedRef.current) return;
+    try {
+      if (sessionStorage.getItem('reshoes_connect_drive_prompt') !== '1') return;
+      sessionStorage.removeItem('reshoes_connect_drive_prompt');
+    } catch {
+      return;
+    }
+    driveAutoConnectTriedRef.current = true;
+    let active = true;
+    const runAutoConnect = async () => {
+      setDriveAutoPromptState('connecting');
+      const res = await connectGoogleDriveForSync();
+      if (!active) return;
+      if (res.ok) {
+        setDriveAutoPromptState('idle');
+      } else {
+        setDriveAutoPromptState('needs_tap');
+      }
+    };
+    void runAutoConnect();
+    return () => {
+      active = false;
+    };
+  }, [activeMember?.id, connectGoogleDriveForSync, driveStagingStatus.driveConnected]);
 
   const handleRefreshDbInfo = async () => {
     setLoadingDbInfo(true);
@@ -389,7 +421,8 @@ export const AuditAndProfileScreen: React.FC = () => {
       uiPrefs: readJson<Record<string, unknown>>('reshoes_ui_prefs_v1'),
       sidebarGroups: readJson<Record<string, boolean>>('reshoes_sidebar_groups_v1'),
       navFocusMode: focusRaw === '1' ? true : focusRaw === '0' ? false : null,
-      serverUrl: readStr('reshoes_server_url'),
+      // Do not bundle serverUrl in backups so restoring never splits Web and APK onto different servers.
+      serverUrl: null,
       exportedFrom: isStandaloneApp ? 'ANDROID_APK' : 'WEB',
     };
   };
@@ -408,9 +441,6 @@ export const AuditAndProfileScreen: React.FC = () => {
       }
       if (typeof prefs.navFocusMode === 'boolean') {
         localStorage.setItem('reshoes_nav_focus_mode_v1', prefs.navFocusMode ? '1' : '0');
-      }
-      if (typeof prefs.serverUrl === 'string' && prefs.serverUrl.trim()) {
-        setServerUrl(prefs.serverUrl.trim());
       }
     } catch {
       // Ignore storage errors on restricted webviews
@@ -1268,6 +1298,85 @@ export const AuditAndProfileScreen: React.FC = () => {
         </div>
       </ReShoesCard>
 
+      {(() => {
+        const canonicalServer = defaultApkServerUrl.replace(/\/+$/, '');
+        const activeHost = (
+          serverUrl || (typeof window !== 'undefined' ? window.location.origin : '')
+        ).replace(/\/+$/, '');
+        const isUnified = Boolean(activeHost && canonicalServer && activeHost === canonicalServer);
+        const isWebPreview =
+          !isStandaloneApp && /^https:\/\/ais-(dev|pre)-[^/]+\.run\.app$/i.test(activeHost);
+        return (
+          <ReShoesCard className="space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-extrabold">Sumber Penyimpanan Utama (Web &amp; APK)</h3>
+                  <StatusBadge
+                    label={isUnified ? 'Satu Sumber Aktif' : 'Alamat Server Berbeda'}
+                    tone={isUnified ? 'success' : 'warning'}
+                  />
+                </div>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Perangkat ini ({isStandaloneApp ? 'Android APK' : 'Web Browser'}) membaca &amp; menyimpan data ke:{' '}
+                  <span className="break-all font-mono-num font-bold text-[var(--text-primary)]">
+                    {activeHost || canonicalServer}
+                  </span>
+                </p>
+                {!isUnified && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {isWebPreview
+                      ? `Anda sedang membuka halaman Preview. Agar data selalu sama persis dengan APK, gunakan alamat utama: ${canonicalServer}`
+                      : `Supaya Web dan APK selalu memakai 1 database yang sama, arahkan ke server utama: ${canonicalServer}`}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {!isUnified && isStandaloneApp && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const resetUrl = resetServerUrlToDefault();
+                      setServerUrlDraft(resetUrl);
+                    }}
+                    className="rounded-xl bg-[var(--primary)] px-3 py-2 font-bold text-[var(--text-inverted)]"
+                  >
+                    Samakan ke Server Utama
+                  </button>
+                )}
+                {!isUnified && !isStandaloneApp && serverUrl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetServerUrlToDefault();
+                      setServerUrlDraft('');
+                    }}
+                    className="rounded-xl bg-[var(--primary)] px-3 py-2 font-bold text-[var(--text-inverted)]"
+                  >
+                    Reset ke Same-Origin
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(canonicalServer);
+                      showToast(`Alamat server utama disalin: ${canonicalServer}`, 'success');
+                    } catch {
+                      showToast(`Alamat server utama: ${canonicalServer}`, 'info');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Salin URL Utama
+                </button>
+              </div>
+            </div>
+          </ReShoesCard>
+        );
+      })()}
+
       {isStandaloneApp && (
         <ReShoesCard className="space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1868,21 +1977,73 @@ export const AuditAndProfileScreen: React.FC = () => {
                   </div>
                 )}
 
+                {!isNativeApkWebView() && !driveStagingStatus.driveConnected && driveAutoPromptState !== 'idle' && (
+                  <div className="rounded-lg border border-[var(--info)]/40 bg-[var(--info-bg)] px-3 py-2 text-[11px] font-semibold text-[var(--info)]">
+                    {driveAutoPromptState === 'connecting'
+                      ? 'Menghubungkan Google Drive secara otomatis di Chrome...'
+                      : 'Browser menahan popup otomatis. Ketuk tombol Hubungkan Google Drive (Opsional) satu kali di bawah untuk menyelesaikan otorisasi Google.'}
+                  </div>
+                )}
+
+                {isNativeApkWebView() && !driveStagingStatus.driveConnected && (
+                  <div className="rounded-lg border border-[var(--success)]/35 bg-[var(--success-bg)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                    <strong className="text-[var(--success)]">Sinkronisasi APK sudah otomatis tanpa klik:</strong> setiap order, sepatu, dan foto otomatis tersimpan ke <strong>Server Utama &amp; Cloud Firestore</strong> di latar belakang. Otorisasi Google Drive hanya dibutuhkan <em>opsional</em> untuk backup file langsung ke akun Drive pribadi (Google melarang otorisasi tersembunyi di dalam WebView APK).
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2">
                   {!driveStagingStatus.driveConnected && (
-                    <button
-                      type="button"
-                      disabled={driveStagingAction !== null}
-                      onClick={async () => {
-                        setDriveStagingAction('connect');
-                        await connectGoogleDriveForSync();
-                        setDriveStagingAction(null);
-                      }}
-                      className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold text-[var(--text-primary)] disabled:opacity-60"
-                    >
-                      <Cloud className="h-3.5 w-3.5 text-[var(--info)]" />
-                      {driveStagingAction === 'connect' ? 'Menghubungkan Drive...' : 'Hubungkan Google Drive (Opsional)'}
-                    </button>
+                    isNativeApkWebView() ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const targetUrl = buildGoogleDriveConnectUrl(defaultApkServerUrl || serverUrl);
+                          const opened = openGoogleDriveConnectInBrowser(defaultApkServerUrl || serverUrl);
+                          if (opened) {
+                            showToast(
+                              'Membuka Chrome untuk menghubungkan Google Drive dengan aman...',
+                              'info'
+                            );
+                          } else {
+                            try {
+                              await navigator.clipboard.writeText(targetUrl);
+                              showToast(
+                                `Link disalin. Tempel di Chrome untuk menghubungkan Google Drive: ${targetUrl}`,
+                                'warning'
+                              );
+                            } catch {
+                              showToast(
+                                `Buka di Chrome (update APK terbaru untuk buka otomatis): ${targetUrl}`,
+                                'warning'
+                              );
+                            }
+                          }
+                        }}
+                        className="inline-flex items-center gap-2 rounded-xl bg-[var(--primary)] px-3 py-2 font-bold text-[var(--text-inverted)]"
+                      >
+                        <Cloud className="h-3.5 w-3.5" />
+                        Buka di Chrome untuk Hubungkan Drive
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={driveStagingAction !== null}
+                        onClick={async () => {
+                          setDriveStagingAction('connect');
+                          try {
+                            sessionStorage.removeItem('reshoes_connect_drive_prompt');
+                          } catch {
+                            // Ignore storage errors
+                          }
+                          await connectGoogleDriveForSync();
+                          setDriveStagingAction(null);
+                        }}
+                        className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-3 py-2 font-bold text-[var(--text-primary)] disabled:opacity-60"
+                      >
+                        <Cloud className="h-3.5 w-3.5 text-[var(--info)]" />
+                        {driveStagingAction === 'connect' ? 'Menghubungkan Drive...' : 'Hubungkan Google Drive (Opsional)'}
+                      </button>
+                    )
                   )}
                   <button
                     type="button"

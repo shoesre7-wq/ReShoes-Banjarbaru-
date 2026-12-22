@@ -81,7 +81,7 @@ export function getGoogleWorkspaceSession(): GoogleWorkspaceSessionInfo {
   };
 }
 
-function isNativeApkWebView(): boolean {
+export function isNativeApkWebView(): boolean {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname;
   return (
@@ -90,6 +90,31 @@ function isNativeApkWebView(): boolean {
     Boolean((window as unknown as { __RESHOES_NATIVE_APK__?: boolean }).__RESHOES_NATIVE_APK__) ||
     Boolean((window as unknown as { __RESHOES_GOOGLE_AUTH_BRIDGE__?: unknown }).__RESHOES_GOOGLE_AUTH_BRIDGE__)
   );
+}
+
+export function buildGoogleDriveConnectUrl(serverBaseUrl?: string): string {
+  const raw = (serverBaseUrl || '').trim().replace(/\/+$/, '');
+  let base = 'https://reshoesbanjarbaru.ai.studio';
+  if (raw && /^https:\/\//i.test(raw) && !/^https:\/\/ais-(dev|pre)-[^/]+\.run\.app$/i.test(raw)) {
+    base = raw;
+  }
+  return `${base}/?connect_drive=1`;
+}
+
+export function openGoogleDriveConnectInBrowser(serverBaseUrl?: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const targetUrl = buildGoogleDriveConnectUrl(serverBaseUrl);
+  try {
+    const win = window as unknown as {
+      __RESHOES_NET_BRIDGE__?: { openExternalBrowser?: (url: string) => boolean };
+    };
+    if (typeof win.__RESHOES_NET_BRIDGE__?.openExternalBrowser === 'function') {
+      return Boolean(win.__RESHOES_NET_BRIDGE__.openExternalBrowser(targetUrl));
+    }
+  } catch {
+    // Fallback below
+  }
+  return false;
 }
 
 function formatWorkspaceSignInError(err: unknown): Error {
@@ -130,7 +155,7 @@ function formatWorkspaceSignInError(err: unknown): Error {
 export async function signInWithGoogleWorkspace(): Promise<GoogleWorkspaceSessionInfo> {
   if (isNativeApkWebView()) {
     throw new Error(
-      'Koneksi Google Drive OAuth tidak dapat dijalankan langsung di WebView APK Android. Buka https://reshoesbanjarbaru.ai.studio di Chrome (atau aplikasi Web PWA) untuk menghubungkan Google Drive. Data dan foto workshop tetap tersinkron otomatis ke server & Cloud Firestore di dalam APK.'
+      'Google membatasi OAuth Drive di dalam WebView APK. Ketuk "Buka di Chrome untuk Hubungkan Drive" agar langsung membuka halaman koneksi resmi di Chrome.'
     );
   }
 

@@ -28,6 +28,11 @@ import {
   type SvgChartDatum,
 } from '../../components/SharedComponents';
 import { useReShoes } from '../../store/ReShoesContext';
+import {
+  buildGoogleDriveConnectUrl,
+  isNativeApkWebView,
+  openGoogleDriveConnectInBrowser,
+} from '../../services/googleWorkspace';
 import { shareAllReshoesMediaWithAnyone } from '../../services/googleDriveMedia';
 import type { MediaUploadStatus, SyncDashboardSummary, SyncHealthColor } from '../../types/models';
 import { formatDateTime } from '../../utils/formatters';
@@ -77,6 +82,7 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
     retryMediaUploads,
     cancelQueuedMediaUpload,
     clearLocalMediaCache,
+    serverUrl,
     showToast,
   } = useReShoes();
 
@@ -463,11 +469,28 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
               </span>
               <button
                 type="button"
-                onClick={() => void connectGoogleDriveForSync()}
+                onClick={async () => {
+                  if (isNativeApkWebView()) {
+                    const targetUrl = buildGoogleDriveConnectUrl(serverUrl);
+                    const opened = openGoogleDriveConnectInBrowser(serverUrl);
+                    if (opened) {
+                      showToast('Membuka Chrome untuk menghubungkan Google Drive...', 'info');
+                    } else {
+                      try {
+                        await navigator.clipboard.writeText(targetUrl);
+                        showToast(`Link disalin. Buka di Chrome: ${targetUrl}`, 'warning');
+                      } catch {
+                        showToast(`Buka di Chrome: ${targetUrl}`, 'warning');
+                      }
+                    }
+                    return;
+                  }
+                  void connectGoogleDriveForSync();
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)]"
               >
                 <HardDrive className="h-3.5 w-3.5" />
-                Hubungkan Google Drive
+                {isNativeApkWebView() ? 'Buka di Chrome (Hubungkan Drive)' : 'Hubungkan Google Drive'}
               </button>
             </div>
           ) : (

@@ -444,17 +444,30 @@ function buildHealth404Error(targetBase: string, responseSnippet = ''): string {
   return 'Server merespons HTTP 404 pada /api/health. Pastikan URL mengarah ke server Node/Express ReShoes yang aktif dan bukan halaman statis.';
 }
 
+function isEphemeralAiStudioPreviewUrl(url: string): boolean {
+  return /^https:\/\/ais-(dev|pre)-[^/]+\.run\.app$/i.test(url);
+}
+
 function loadInitialServerUrl(): string {
   const defaultUrl = getDefaultApkServerUrl();
+  const isApk = detectStandaloneShell();
   try {
     const saved = localStorage.getItem(SERVER_URL_STORAGE_KEY);
     if (saved !== null && saved.trim() !== '') {
       const normalized = normalizeServerBaseUrl(saved);
-      if (RETIRED_APK_SERVER_URLS.has(normalized)) {
-        if (detectStandaloneShell() && defaultUrl) {
+      const isRetiredOrEphemeral =
+        RETIRED_APK_SERVER_URLS.has(normalized) || isEphemeralAiStudioPreviewUrl(normalized);
+      if (isApk) {
+        if (isRetiredOrEphemeral && defaultUrl) {
           localStorage.setItem(SERVER_URL_STORAGE_KEY, defaultUrl);
           return defaultUrl;
         }
+        return normalized;
+      }
+      // On Web, never let a stale saved server URL split Web onto a different database than the page origin.
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      const isLocalDevHost = host === 'localhost' || host === '127.0.0.1';
+      if (!isLocalDevHost || isRetiredOrEphemeral) {
         localStorage.removeItem(SERVER_URL_STORAGE_KEY);
         return '';
       }
@@ -463,7 +476,7 @@ function loadInitialServerUrl(): string {
   } catch {
     // Ignore storage read errors
   }
-  return detectStandaloneShell() && defaultUrl ? defaultUrl : '';
+  return isApk && defaultUrl ? defaultUrl : '';
 }
 
 function createDefaultBiFields() {
@@ -2652,9 +2665,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const isManager = isOwner || isAdmin;
   const isTechnician = activeMember?.role === 'TECHNICIAN';
 
+  const defaultApkServerUrl = useMemo(() => getDefaultApkServerUrl(), []);
+
   const setServerUrl = useCallback(
     (nextUrl: string) => {
-      const normalized = normalizeServerBaseUrl(nextUrl);
+      const rawNormalized = normalizeServerBaseUrl(nextUrl);
+      const normalized = !rawNormalized && isStandaloneApp ? defaultApkServerUrl : rawNormalized;
       serverUrlRef.current = normalized;
       setServerUrlState(normalized);
       try {
@@ -2669,22 +2685,18 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       showToast(
         normalized
           ? `Server workshop diatur ke ${normalized}`
-          : isStandaloneApp
-            ? 'URL server dikosongkan (mode lokal APK).'
-            : 'Menggunakan server bawaan (same-origin).',
+          : 'Menggunakan server utama halaman web (same-origin).',
         'info'
       );
       void refreshFromServer();
       return normalized;
     },
-    [isStandaloneApp, refreshFromServer, showToast]
+    [defaultApkServerUrl, isStandaloneApp, refreshFromServer, showToast]
   );
 
-  const defaultApkServerUrl = useMemo(() => getDefaultApkServerUrl(), []);
-
   const resetServerUrlToDefault = useCallback(
-    () => setServerUrl(defaultApkServerUrl),
-    [defaultApkServerUrl, setServerUrl]
+    () => setServerUrl(isStandaloneApp ? defaultApkServerUrl : ''),
+    [defaultApkServerUrl, isStandaloneApp, setServerUrl]
   );
 
   const testServerConnection = useCallback(
