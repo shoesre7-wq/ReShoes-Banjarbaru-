@@ -12,12 +12,16 @@ on:
         required: false
         type: string
       server_url:
-        description: 'Optional default Workshop Server URL baked into the APK (e.g. https://your-server.run.app).'
+        description: 'Optional default Workshop Server URL baked into the APK (e.g. https://reshoesbanjarbaru.ai.studio).'
         required: false
         type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: publish-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-publish:
@@ -31,6 +35,7 @@ jobs:
       - name: Determine release version & tag
         id: meta
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.release_tag }}
         shell: bash
@@ -48,7 +53,7 @@ jobs:
             RELEASE_TAG="${INPUT_TAG}"
           else
             BASE_TAG="v${PKG_VERSION}"
-            if gh release view "${BASE_TAG}" >/dev/null 2>&1; then
+            if gh release view "${BASE_TAG}" >/dev/null 2>&1 || git ls-remote --tags origin "refs/tags/${BASE_TAG}" | grep -q .; then
               RELEASE_TAG="${BASE_TAG}-build.${GITHUB_RUN_NUMBER}"
             else
               RELEASE_TAG="${BASE_TAG}"
@@ -86,7 +91,11 @@ jobs:
           [ -f package-lock.json ] && cp package-lock.json "${STAGE_DIR}/" || true
           [ -f .env.example ] && cp .env.example "${STAGE_DIR}/" || true
           tar -czf "release-assets/reshoes-technician-web-${TAG}.tar.gz" -C "${STAGE_DIR}" .
-          (cd "${STAGE_DIR}" && zip -rq "${GITHUB_WORKSPACE}/release-assets/reshoes-technician-web-${TAG}.zip" .)
+          if command -v zip >/dev/null 2>&1; then
+            (cd "${STAGE_DIR}" && zip -rq "${GITHUB_WORKSPACE}/release-assets/reshoes-technician-web-${TAG}.zip" .)
+          else
+            python3 -m zipfile -c "${GITHUB_WORKSPACE}/release-assets/reshoes-technician-web-${TAG}.zip" "${STAGE_DIR}"/*
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -98,31 +107,56 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.11.1'
+          cache-provider: basic
 
       - name: Ensure Android SDK 35 is available
         shell: bash
         run: |
-          SDK_MANAGER="$(command -v sdkmanager || find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          SDK_MANAGER="$(command -v sdkmanager || find "${SDK_ROOT}" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
           if [ -n "${SDK_MANAGER}" ] && [ -x "${SDK_MANAGER}" ]; then
             set +o pipefail
-            yes | "${SDK_MANAGER}" --licenses >/dev/null 2>&1 || true
+            yes | "${SDK_MANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
             set -o pipefail
-            "${SDK_MANAGER}" "platforms;android-35" "build-tools;35.0.0"
+            "${SDK_MANAGER}" --sdk_root="${SDK_ROOT}" "platforms;android-35" "build-tools;35.0.0"
+          else
+            echo "::warning::sdkmanager not found under ${SDK_ROOT}; relying on preinstalled SDK packages."
           fi
 
       - name: Prepare optional release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         shell: bash
         run: |
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && \
+             [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && \
+             [ -n "${ANDROID_KEY_ALIAS:-}" ] && \
+             [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
             KEYSTORE_FILE="/tmp/reshoes-release.jks"
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
-            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            if printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}" && [ -s "${KEYSTORE_FILE}" ]; then
+              if keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${ANDROID_KEYSTORE_PASSWORD}" -alias "${ANDROID_KEY_ALIAS}" >/dev/null 2>&1; then
+                echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+                echo "Validated release keystore and alias ${ANDROID_KEY_ALIAS}."
+              else
+                echo "::warning::Keystore atau password/alias tidak cocok; lanjut membuat APK debug yang tetap bisa diinstall."
+                rm -f "${KEYSTORE_FILE}"
+              fi
+            else
+              echo "::warning::ANDROID_KEYSTORE_BASE64 gagal di-decode; lanjut membuat APK debug yang tetap bisa diinstall."
+              rm -f "${KEYSTORE_FILE}"
+            fi
+          elif [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "::warning::Secret signing belum lengkap (butuh ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Lanjut membuat APK debug yang tetap bisa diinstall."
           fi
 
       - name: Build Android APK
         env:
+          VITE_SERVER_URL: ${{ inputs.server_url || vars.VITE_SERVER_URL || secrets.VITE_SERVER_URL || 'https://reshoesbanjarbaru.ai.studio' }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -150,6 +184,7 @@ jobs:
 
       - name: Publish GitHub Release
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
@@ -157,8 +192,11 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
           else
-            gh release create "${TAG}" release-assets/* \
+            if ! gh release create "${TAG}" release-assets/* \
               --title "ReShoes Technician ${TAG}" \
               --generate-notes \
-              --target "${GITHUB_SHA}"
+              --target "${GITHUB_SHA}"; then
+              echo "Release ${TAG} already created concurrently; uploading assets with --clobber."
+              gh release upload "${TAG}" release-assets/* --clobber
+            fi
           fi

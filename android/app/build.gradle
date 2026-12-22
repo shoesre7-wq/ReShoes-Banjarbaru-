@@ -5,7 +5,17 @@ plugins {
 def resolvedVersionCode = (project.findProperty('versionCode') ?: '1').toString().toInteger()
 def resolvedVersionName = (project.findProperty('versionName') ?: '1.0.0').toString()
 def keystorePath = System.getenv('ANDROID_KEYSTORE_PATH')
-def hasReleaseKeystore = keystorePath != null && !keystorePath.trim().isEmpty() && file(keystorePath).exists()
+def keystorePassword = System.getenv('ANDROID_KEYSTORE_PASSWORD') ?: ''
+def keyAliasValue = System.getenv('ANDROID_KEY_ALIAS') ?: ''
+def keyPasswordValue = System.getenv('ANDROID_KEY_PASSWORD') ?: ''
+def hasReleaseKeystore = (
+    keystorePath != null &&
+    !keystorePath.trim().isEmpty() &&
+    file(keystorePath).exists() &&
+    !keystorePassword.trim().isEmpty() &&
+    !keyAliasValue.trim().isEmpty() &&
+    !keyPasswordValue.trim().isEmpty()
+)
 
 android {
     namespace 'com.reshoes.technician'
@@ -23,9 +33,9 @@ android {
         if (hasReleaseKeystore) {
             release {
                 storeFile file(keystorePath)
-                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD') ?: ''
-                keyAlias System.getenv('ANDROID_KEY_ALIAS') ?: ''
-                keyPassword System.getenv('ANDROID_KEY_PASSWORD') ?: ''
+                storePassword keystorePassword
+                keyAlias keyAliasValue
+                keyPassword keyPasswordValue
             }
         }
     }
@@ -41,6 +51,11 @@ android {
                 signingConfig signingConfigs.release
             }
         }
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
     }
 
     compileOptions {

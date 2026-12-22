@@ -181,7 +181,18 @@ function resolveGradleCommand() {
 
 const gradleCmd = resolveGradleCommand();
 const keystorePath = (process.env.ANDROID_KEYSTORE_PATH || '').trim();
-const hasSignedRelease = keystorePath !== '' && fs.existsSync(keystorePath);
+const keystorePassword = (process.env.ANDROID_KEYSTORE_PASSWORD || '').trim();
+const keyAlias = (process.env.ANDROID_KEY_ALIAS || '').trim();
+const keyPassword = (process.env.ANDROID_KEY_PASSWORD || '').trim();
+const hasKeystoreFile = keystorePath !== '' && fs.existsSync(keystorePath);
+const hasSignedRelease =
+  hasKeystoreFile && keystorePassword !== '' && keyAlias !== '' && keyPassword !== '';
+
+if (hasKeystoreFile && !hasSignedRelease) {
+  console.warn(
+    'Warning: ANDROID_KEYSTORE_PATH found, but ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD is incomplete. Building installable debug APK instead.'
+  );
+}
 
 const gradleTasks = ['assembleDebug'];
 if (hasSignedRelease || includeRelease) {
