@@ -563,7 +563,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private static class AndroidNetworkBridge {
+    private class AndroidNetworkBridge {
         private final String defaultServerUrl;
 
         AndroidNetworkBridge(String defaultServerUrl) {
@@ -647,6 +647,7 @@ public class MainActivity extends AppCompatActivity {
                 intent.addCategory(Intent.CATEGORY_BROWSABLE);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     try {
                         startActivity(intent);
                     } catch (Exception ignored) {
