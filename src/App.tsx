@@ -1,7 +1,12 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useEffect } from 'react';
 import { AppShell } from './components/AppShell';
 import { OfflineIndicator } from './components/PWAInstall';
 import { ReShoesProvider, useReShoes } from './store/ReShoesContext';
+import {
+  ensureGlobalNativeBackBridge,
+  installApkTactileHaptics,
+  registerNativeBackHandler,
+} from './utils/nativeMotion';
 
 function isDynamicImportFetchError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
@@ -151,7 +156,26 @@ class ScreenErrorBoundary extends React.Component<
 }
 
 const ReShoesRouter: React.FC = () => {
-  const { activeMember, isOwner, currentScreen, isResumingSession, cloudRestoringBoot } = useReShoes();
+  const {
+    activeMember,
+    isOwner,
+    currentScreen,
+    setCurrentScreen,
+    isResumingSession,
+    cloudRestoringBoot,
+  } = useReShoes();
+
+  useEffect(() => {
+    if (!activeMember) return;
+    const homeScreen = activeMember.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard';
+    return registerNativeBackHandler(() => {
+      if (currentScreen !== homeScreen) {
+        setCurrentScreen(homeScreen);
+        return true;
+      }
+      return false;
+    });
+  }, [activeMember, currentScreen, setCurrentScreen]);
 
   React.useEffect(() => {
     if (!activeMember) return;
@@ -312,7 +336,9 @@ const ReShoesRouter: React.FC = () => {
   return (
     <AppShell>
       <ScreenErrorBoundary>
-        <Suspense fallback={<ScreenLoader />}>{renderScreen()}</Suspense>
+        <div key={currentScreen} className="rn-screen-enter">
+          <Suspense fallback={<ScreenLoader />}>{renderScreen()}</Suspense>
+        </div>
       </ScreenErrorBoundary>
     </AppShell>
   );
@@ -371,6 +397,11 @@ class AppErrorBoundary extends React.Component<{ children: React.ReactNode }, Ap
 }
 
 export default function App() {
+  useEffect(() => {
+    ensureGlobalNativeBackBridge();
+    return installApkTactileHaptics();
+  }, []);
+
   return (
     <AppErrorBoundary>
       <ReShoesProvider>

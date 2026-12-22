@@ -14,6 +14,7 @@ import {
   Edit3,
   ExternalLink,
   Eye,
+  FileText,
   Layers,
   LayoutGrid,
   Link2,
@@ -67,7 +68,6 @@ import {
   OrderPhoto,
   OrderPhotoDocType,
   OrderSource,
-  OrderStatus,
   OrderUpdateInput,
   PAIR_INVENTORY_USAGE_LABELS,
   PAYMENT_TX_TYPE_LABELS,
@@ -83,10 +83,15 @@ import {
   getServiceCategoryLabel,
 } from '../types/models';
 import {
+  OrdersQuickFilterPreset,
+  buildOrderTrackingUrl,
+  buildPickupReadyWhatsAppMessage,
   buildPlainTextReceipt,
   buildReceiptWhatsAppMessage,
   buildWaMeUrl,
   compressImageFileToDataUrl,
+  consumePendingOrdersFilter,
+  currentPeriodMonth,
   formatDate,
   formatDateInput,
   formatDateTime,
@@ -99,6 +104,7 @@ import {
   resolveInventoryItemIdForShoe,
   resolveTemplateForService,
 } from '../utils/formatters';
+import { exportMonthlyShoeProductionPdf } from '../utils/reportExport';
 
 interface DraftPhoto {
   id: string;
@@ -133,7 +139,6 @@ function diffDaysFromNow(targetMillis: number, nowMillis = Date.now()): number {
   return Math.max(1, Math.round((startTarget - startToday) / DAY_MS));
 }
 
-const PUBLIC_TRACKING_APP_URL = 'https://reshoesbanjarbaru.ai.studio';
 const QUICK_DEADLINE_PRESETS = [1, 2, 3, 5, 7] as const;
 const POS_PAYMENT_METHODS = [
   { value: 'QRIS', label: 'QRIS' },
@@ -141,22 +146,6 @@ const POS_PAYMENT_METHODS = [
   { value: 'Transfer Bank', label: 'Transfer' },
   { value: 'Debit / EDC', label: 'EDC' },
 ] as const;
-
-function buildOrderTrackingUrl(orderNumber: string): string {
-  const encoded = encodeURIComponent(orderNumber.trim());
-  if (typeof window === 'undefined') {
-    return `${PUBLIC_TRACKING_APP_URL}/?track=${encoded}`;
-  }
-  const win = window as unknown as { __RESHOES_NATIVE_APK__?: boolean };
-  const isNative =
-    window.location.hostname === 'appassets.androidplatform.net' ||
-    window.location.protocol === 'file:' ||
-    Boolean(win.__RESHOES_NATIVE_APK__);
-  const base = isNative
-    ? (import.meta.env.VITE_SERVER_URL || PUBLIC_TRACKING_APP_URL).trim().replace(/\/+$/, '')
-    : window.location.origin.replace(/\/+$/, '');
-  return `${base}/?track=${encoded}`;
-}
 
 function resolveCatalogPriceForPartner(
   item: MasterServiceItem,
@@ -242,11 +231,14 @@ export const OrdersScreen: React.FC = () => {
   } = useReShoes();
 
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | OrderStatus>('ALL');
+  const [statusFilter, setStatusFilter] = useState<OrdersQuickFilterPreset>(
+    () => consumePendingOrdersFilter() ?? 'ALL'
+  );
   const [entityFilter, setEntityFilter] = useState<'ALL' | OrderEntityType>('ALL');
   const [orderViewMode, setOrderViewMode] = useState<'table' | 'cards'>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table'
   );
+  const [exportMonthKey, setExportMonthKey] = useState(() => currentPeriodMonth());
   const [detailOrder, setDetailOrder] = useState<Order | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
 
@@ -286,6 +278,7 @@ export const OrdersScreen: React.FC = () => {
   const [discountRp, setDiscountRp] = useState(0);
   const [showExtraFees, setShowExtraFees] = useState(false);
   const [amountPaidRp, setAmountPaidRp] = useState(0);
+  const [partnerPricePending, setPartnerPricePending] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState('QRIS');
   const [orderSource, setOrderSource] = useState<OrderSource>('POS_COUNTER');
   const [draftShoes, setDraftShoes] = useState<NewShoeInput[]>(() => {
@@ -398,6 +391,7 @@ export const OrdersScreen: React.FC = () => {
   const [editOrderExpressFeeRp, setEditOrderExpressFeeRp] = useState(0);
   const [editOrderDeliveryFeeRp, setEditOrderDeliveryFeeRp] = useState(0);
   const [editOrderDiscountRp, setEditOrderDiscountRp] = useState(0);
+  const [editOrderPricePending, setEditOrderPricePending] = useState(false);
   const [editOrderNotes, setEditOrderNotes] = useState('');
   const [editOrderShoes, setEditOrderShoes] = useState<
     Array<
@@ -410,6 +404,7 @@ export const OrdersScreen: React.FC = () => {
       }
     >
   >([]);
+  const [editNewShoes, setEditNewShoes] = useState<NewShoeInput[]>([]);
   const [savingOrderEdit, setSavingOrderEdit] = useState(false);
 
   // Edit Shoe Stages Modal state
@@ -463,7 +458,10 @@ export const OrdersScreen: React.FC = () => {
     const q = deferredSearch.trim().toLowerCase();
     return state.orders.filter((o) => {
       if (o.archived) return false;
-      if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
+      if (statusFilter === 'READY_PICKUP' && o.status !== 'COMPLETED') return false;
+      if (statusFilter === 'UNPAID' && (o.pricePending || o.totalBillRp - o.amountPaidRp <= 0)) return false;
+      if (statusFilter === 'PRICE_PENDING' && !o.pricePending) return false;
+      if ((statusFilter === 'OPEN' || statusFilter === 'IN_PROGRESS') && o.status !== statusFilter) return false;
       if (entityFilter !== 'ALL' && (o.entityType ?? 'CUSTOMER') !== entityFilter) return false;
       if (!q) return true;
       return (
@@ -481,10 +479,30 @@ export const OrdersScreen: React.FC = () => {
     [visibleOrders, visibleOrderLimit]
   );
 
-  const activeOrdersCount = useMemo(
-    () => state.orders.reduce((acc, o) => (o.archived ? acc : acc + 1), 0),
-    [state.orders]
-  );
+  const orderQuickCounts = useMemo(() => {
+    let total = 0;
+    let readyPickup = 0;
+    let unpaid = 0;
+    let pricePending = 0;
+    let receivablesRp = 0;
+    let readyUnpaid = 0;
+    for (const o of state.orders) {
+      if (o.archived) continue;
+      total += 1;
+      const isPending = Boolean(o.pricePending);
+      const rem = isPending ? 0 : Math.max(0, o.totalBillRp - o.amountPaidRp);
+      if (isPending) pricePending += 1;
+      if (o.status === 'COMPLETED') {
+        readyPickup += 1;
+        if (rem > 0) readyUnpaid += 1;
+      }
+      if (rem > 0) {
+        unpaid += 1;
+        receivablesRp += rem;
+      }
+    }
+    return { total, readyPickup, unpaid, pricePending, receivablesRp, readyUnpaid };
+  }, [state.orders]);
 
   const shoesByOrderId = useMemo(() => {
     const map = new Map<string, Shoe[]>();
@@ -580,6 +598,7 @@ export const OrdersScreen: React.FC = () => {
     setDiscountRp(0);
     setShowExtraFees(false);
     setAmountPaidRp(0);
+    setPartnerPricePending(false);
     setPaymentMethod('QRIS');
     setOrderSource('POS_COUNTER');
     setDraftShoes([
@@ -867,7 +886,8 @@ export const OrdersScreen: React.FC = () => {
     if (Object.keys(brandErrs).length > 0) {
       nextErrors.shoeBrands = brandErrs;
     }
-    if (amountPaidRp < 0 || amountPaidRp > totalBillDraft) {
+    const isPricePendingPartner = entityType === 'PARTNER' && partnerPricePending;
+    if (!isPricePendingPartner && (amountPaidRp < 0 || amountPaidRp > totalBillDraft)) {
       nextErrors.amountPaidRp = 'Nominal DP tidak boleh negatif atau melebihi total tagihan.';
     }
     setFieldErrors(nextErrors);
@@ -934,7 +954,8 @@ export const OrdersScreen: React.FC = () => {
           expressFeeRp,
           deliveryFeeRp,
           discountRp,
-          amountPaidRp,
+          amountPaidRp: entityType === 'PARTNER' && partnerPricePending ? 0 : amountPaidRp,
+          pricePending: entityType === 'PARTNER' && partnerPricePending,
           paymentMethod,
           orderSource: entityType === 'PARTNER' ? (orderSource === 'POS_COUNTER' ? 'B2B' : orderSource) : orderSource,
         },
@@ -1009,6 +1030,7 @@ export const OrdersScreen: React.FC = () => {
     setEditOrderExpressFeeRp(order.expressFeeRp ?? 0);
     setEditOrderDeliveryFeeRp(order.deliveryFeeRp ?? 0);
     setEditOrderDiscountRp(order.discountRp ?? 0);
+    setEditOrderPricePending(order.entityType === 'PARTNER' && Boolean(order.pricePending));
     setEditOrderNotes(order.notes ?? '');
     setEditOrderShoes(
       orderShoes.map((s) => {
@@ -1049,7 +1071,55 @@ export const OrdersScreen: React.FC = () => {
         };
       })
     );
+    setEditNewShoes([]);
   }, [shoesByOrderId, state.settings.workflowCategoryLabels]);
+
+  const addEditNewShoe = useCallback(() => {
+    const partnerObj =
+      editOrderEntityType === 'PARTNER'
+        ? state.partners.find((p) => p.id === editOrderPartnerId) ?? null
+        : null;
+    const def = activeCatalogItems[0] ?? defaultCatalogForServiceCode('DEEP_CLEAN');
+    const line = makeServiceLineFromCatalog(def, editOrderEntityType, partnerObj, state.templates);
+    const targetDl = parseDeadlineDateInput(editOrderDeadlineDate);
+    setEditNewShoes((prev) => [
+      ...prev,
+      {
+        brand: '',
+        model: '',
+        color: '',
+        material: '',
+        serviceCode: def.workshopServiceCode,
+        templateId: line.templateId ?? def.templateId ?? null,
+        initialConditionNotes: '',
+        serviceCatalogCode: def.catalogCode,
+        catalogDisplayName: def.displayName,
+        financialCategory: def.financialCategory,
+        posPriceRp: line.posPriceRp,
+        directMaterialCostRp: line.directMaterialCostRp,
+        linkedInventoryItemId: line.linkedInventoryItemId ?? null,
+        inventoryUsageQty: line.inventoryUsageQty,
+        deadlineDays: editOrderDeadlineDays,
+        deadlineMillis: targetDl,
+        services: [line],
+      },
+    ]);
+  }, [
+    activeCatalogItems,
+    editOrderDeadlineDate,
+    editOrderDeadlineDays,
+    editOrderEntityType,
+    editOrderPartnerId,
+    state.partners,
+    state.templates,
+  ]);
+
+  const updateEditNewShoeServices = useCallback((newShoeIdx: number, nextLines: ShoeServiceLine[]) => {
+    if (nextLines.length === 0) return;
+    setEditNewShoes((prev) =>
+      prev.map((shoe, idx) => (idx === newShoeIdx ? syncShoeWithServices(shoe, nextLines) : shoe))
+    );
+  }, []);
 
   const updateEditShoeServices = useCallback(
     (shoeIndex: number, nextLines: ShoeServiceLine[]) => {
@@ -1088,14 +1158,29 @@ export const OrdersScreen: React.FC = () => {
       showToast('Nama pelanggan atau mitra wajib diisi.', 'warning');
       return;
     }
-    const estimatedTotalBill = Math.max(
-      0,
-      editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
-        editOrderExpressFeeRp +
-        editOrderDeliveryFeeRp -
-        editOrderDiscountRp
-    );
-    if (estimatedTotalBill < (editingOrder.amountPaidRp ?? 0)) {
+    const invalidNewIdx = editNewShoes.findIndex((s) => !s.brand.trim());
+    if (invalidNewIdx >= 0) {
+      showToast(`Merk sepatu baru #${invalidNewIdx + 1} wajib diisi.`, 'warning');
+      return;
+    }
+    const isEditPricePending = editOrderEntityType === 'PARTNER' && editOrderPricePending;
+    const existingShoesTotal = isEditPricePending
+      ? 0
+      : editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0);
+    const addedShoesTotal = isEditPricePending
+      ? 0
+      : editNewShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0);
+    const estimatedTotalBill = isEditPricePending
+      ? 0
+      : Math.max(
+          0,
+          existingShoesTotal +
+            addedShoesTotal +
+            editOrderExpressFeeRp +
+            editOrderDeliveryFeeRp -
+            editOrderDiscountRp
+        );
+    if (!isEditPricePending && estimatedTotalBill < (editingOrder.amountPaidRp ?? 0)) {
       showToast(
         `Total tagihan baru (${formatRupiah(estimatedTotalBill)}) tidak boleh lebih kecil dari pembayaran tercatat (${formatRupiah(editingOrder.amountPaidRp ?? 0)}).`,
         'error'
@@ -1104,6 +1189,7 @@ export const OrdersScreen: React.FC = () => {
     }
     setSavingOrderEdit(true);
     try {
+      const targetDeadlineMs = parseDeadlineDateInput(editOrderDeadlineDate);
       const payload: OrderUpdateInput = {
         entityType: editOrderEntityType,
         customerId: editOrderEntityType === 'CUSTOMER' ? editOrderCustomerId || null : null,
@@ -1113,10 +1199,11 @@ export const OrdersScreen: React.FC = () => {
         partnerOrderNumber: editOrderEntityType === 'PARTNER' ? editOrderPartnerOrderNumber.trim() || null : null,
         notes: editOrderNotes.trim() || null,
         orderSource: editOrderSource,
-        deadlineMillis: parseDeadlineDateInput(editOrderDeadlineDate),
+        deadlineMillis: targetDeadlineMs,
         expressFeeRp: Math.max(0, editOrderExpressFeeRp),
         deliveryFeeRp: Math.max(0, editOrderDeliveryFeeRp),
         discountRp: Math.max(0, editOrderDiscountRp),
+        pricePending: isEditPricePending,
         shoes: editOrderShoes.map((s) => {
           const currentSig = s.serviceLines.map((l) => `${l.serviceCatalogCode}:${l.serviceCode}`).join('|');
           const servicesChanged = currentSig !== s.initialServiceSig;
@@ -1135,13 +1222,29 @@ export const OrdersScreen: React.FC = () => {
             regenerateStages: servicesChanged && s.regenerateStages,
             posPriceRp: Math.max(0, s.posPriceRp),
             directMaterialCostRp: Math.max(0, s.directMaterialCostRp),
-            deadlineMillis: parseDeadlineDateInput(editOrderDeadlineDate),
+            deadlineMillis: targetDeadlineMs,
           };
         }),
+        ...(editNewShoes.length > 0
+          ? {
+              newShoes: editNewShoes.map((ns) => ({
+                ...ns,
+                brand: ns.brand.trim(),
+                model: ns.model.trim(),
+                color: ns.color.trim(),
+                material: ns.material.trim(),
+                initialConditionNotes: ns.initialConditionNotes.trim(),
+                deadlineMillis: targetDeadlineMs,
+                deadlineDays: editOrderDeadlineDays,
+                services: getShoeServices(ns),
+              })),
+            }
+          : {}),
       };
       const res = await updateOrderDetails(editingOrder.id, payload);
       if (res.ok) {
         setEditingOrder(null);
+        setEditNewShoes([]);
       }
     } finally {
       setSavingOrderEdit(false);
@@ -1425,18 +1528,30 @@ export const OrdersScreen: React.FC = () => {
                             label={order.status === 'COMPLETED' ? 'Siap Diambil' : stBadge.label}
                             tone={stBadge.tone}
                           />
-                          <StatusBadge label={payBadge.label} tone={payBadge.tone} />
+                          <StatusBadge
+                            label={order.pricePending ? 'Harga TBD' : payBadge.label}
+                            tone={order.pricePending ? 'gold' : payBadge.tone}
+                          />
                         </div>
                       </td>
                       <td className="px-3.5 py-2.5 text-right align-top">
-                        <div className="font-mono-num font-extrabold">{formatRupiah(order.totalBillRp)}</div>
-                        <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                          Masuk: {formatRupiah(order.amountPaidRp)}
-                        </div>
-                        {remaining > 0 && (
-                          <div className="font-mono-num text-[10px] font-bold text-[var(--error)]">
-                            Sisa: {formatRupiah(remaining)}
-                          </div>
+                        {order.pricePending ? (
+                          <>
+                            <div className="text-xs font-extrabold text-[var(--brand-gold)]">Belum Ditentukan</div>
+                            <div className="text-[10px] font-semibold text-[var(--text-muted)]">Khusus Mitra</div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="font-mono-num font-extrabold">{formatRupiah(order.totalBillRp)}</div>
+                            <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                              Masuk: {formatRupiah(order.amountPaidRp)}
+                            </div>
+                            {remaining > 0 && (
+                              <div className="font-mono-num text-[10px] font-bold text-[var(--error)]">
+                                Sisa: {formatRupiah(remaining)}
+                              </div>
+                            )}
+                          </>
                         )}
                       </td>
                       <td className="px-3.5 py-2.5 text-right align-top">
@@ -1478,21 +1593,71 @@ export const OrdersScreen: React.FC = () => {
                           >
                             <MessageCircle className="h-3.5 w-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPaymentModalOrder(order);
-                              setPaymentAmountVal(remaining > 0 ? remaining : 0);
-                              setPaymentMethodInput(order.paymentMethod || 'QRIS');
-                              setPaymentNotesInput('');
-                              setReverseTxId(null);
-                              setReverseReason('');
-                            }}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
-                            title={remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
-                          >
-                            <CreditCard className="h-3.5 w-3.5" />
-                          </button>
+                          {(() => {
+                            const normPhone = normalizePhoneNumber(order.customerPhone);
+                            if (!normPhone || (order.status !== 'COMPLETED' && remaining <= 0)) return null;
+                            const pickupMsg = buildPickupReadyWhatsAppMessage(
+                              order,
+                              orderShoes,
+                              state.settings.shopName || 'ReShoes Banjarbaru'
+                            );
+                            return (
+                              <a
+                                href={buildWaMeUrl(normPhone, pickupMsg)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={() =>
+                                  void recordWhatsAppLog({
+                                    eventKey: `${order.id}_QUICK_PICKUP_${Date.now()}`,
+                                    orderId: order.id,
+                                    orderNumber: order.orderNumber,
+                                    templateKey: 'RECEIPT_POS',
+                                    recipientPhone: normPhone,
+                                    messageBody: pickupMsg,
+                                    status: 'OPENED_IN_WHATSAPP',
+                                    isResend: true,
+                                  })
+                                }
+                                className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#167942] px-2 text-[11px] font-bold text-white hover:bg-[#126235]"
+                                title={order.status === 'COMPLETED' ? 'WA Siap Diambil' : 'WA Tagihan'}
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                {order.status === 'COMPLETED' ? 'WA Ambil' : 'WA Tagih'}
+                              </a>
+                            );
+                          })()}
+                          {order.pricePending && !order.archived ? (
+                            <button
+                              type="button"
+                              onClick={() => openEditOrderModal(order)}
+                              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-[var(--brand-gold)]/50 bg-[var(--brand-gold)]/15 px-2 text-[11px] font-bold text-[var(--brand-gold)] hover:opacity-90"
+                              title="Tentukan Harga Order Mitra"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              Atur Harga
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPaymentModalOrder(order);
+                                setPaymentAmountVal(remaining > 0 ? remaining : 0);
+                                setPaymentMethodInput(order.paymentMethod || 'QRIS');
+                                setPaymentNotesInput('');
+                                setReverseTxId(null);
+                                setReverseReason('');
+                              }}
+                              className={`inline-flex h-8 items-center justify-center rounded-lg px-2 text-[11px] font-bold ${
+                                remaining > 0
+                                  ? 'bg-[#167942]/15 text-[#15803D] border border-[#15803D]/30 hover:bg-[#167942]/25'
+                                  : 'w-8 border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]'
+                              }`}
+                              title={remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
+                            >
+                              <CreditCard className="h-3.5 w-3.5" />
+                              {remaining > 0 && <span className="ml-1">Lunas</span>}
+                            </button>
+                          )}
                           {!order.archived && (
                             <button
                               type="button"
@@ -1581,7 +1746,10 @@ export const OrdersScreen: React.FC = () => {
                       tone={isPartner ? 'gold' : 'neutral'}
                     />
                     <StatusBadge label={stBadge.label} tone={stBadge.tone} />
-                    <StatusBadge label={payBadge.label} tone={payBadge.tone} />
+                    <StatusBadge
+                      label={order.pricePending ? 'Harga Belum Ditentukan' : payBadge.label}
+                      tone={order.pricePending ? 'gold' : payBadge.tone}
+                    />
                     <StatusBadge label={ORDER_SOURCE_LABELS[order.orderSource]} tone="neutral" />
                   </div>
                   <div className="mt-1 truncate text-xs font-bold text-[var(--text-primary)]">
@@ -1602,15 +1770,28 @@ export const OrdersScreen: React.FC = () => {
                 </div>
 
                 <div className="flex items-baseline justify-between gap-2 border-t border-[var(--divider-subtle)] pt-1.5 sm:block sm:border-0 sm:pt-0 sm:text-right">
-                  <div className="font-mono-num text-sm sm:text-base font-extrabold">{formatRupiah(order.totalBillRp)}</div>
-                  <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                    DP: {formatRupiah(order.downPaymentRp)} • Masuk: {formatRupiah(order.amountPaidRp)}
-                    {remaining > 0 && (
-                      <span className="ml-1 font-bold text-[var(--error)]">
-                        (Sisa {formatRupiah(remaining)})
-                      </span>
-                    )}
-                  </div>
+                  {order.pricePending ? (
+                    <>
+                      <div className="text-sm font-extrabold text-[var(--brand-gold)] sm:text-base">
+                        Belum Ditentukan
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        Order Mitra • Atur harga di Edit Order
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="font-mono-num text-sm sm:text-base font-extrabold">{formatRupiah(order.totalBillRp)}</div>
+                      <div className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                        DP: {formatRupiah(order.downPaymentRp)} • Masuk: {formatRupiah(order.amountPaidRp)}
+                        {remaining > 0 && (
+                          <span className="ml-1 font-bold text-[var(--error)]">
+                            (Sisa {formatRupiah(remaining)})
+                          </span>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1677,7 +1858,8 @@ export const OrdersScreen: React.FC = () => {
                                 key={line.id ?? lineI}
                                 className="rounded-md bg-[var(--surface-secondary)] px-1.5 py-0.5 font-medium"
                               >
-                                {lineI + 1}. {line.catalogDisplayName} ({formatRupiah(line.posPriceRp)})
+                                {lineI + 1}. {line.catalogDisplayName} (
+                                {order.pricePending || shoe.pricePending ? 'TBD' : formatRupiah(line.posPriceRp)})
                               </span>
                             ))}
                           </div>
@@ -1685,7 +1867,7 @@ export const OrdersScreen: React.FC = () => {
                         <div className="text-[11px] text-[var(--text-muted)]">
                           {FINANCIAL_CATEGORY_LABELS[shoe.financialCategory].shortLabel} • Harga:{' '}
                           <span className="font-mono-num font-bold text-[var(--text-primary)]">
-                            {formatRupiah(shoe.posPriceRp)}
+                            {order.pricePending || shoe.pricePending ? 'Belum Ditentukan' : formatRupiah(shoe.posPriceRp)}
                           </span>{' '}
                           • HPP:{' '}
                           <span className="font-mono-num">{formatRupiah(shoe.directMaterialCostRp)}</span>
@@ -1870,6 +2052,38 @@ export const OrdersScreen: React.FC = () => {
                     <MessageCircle className="h-3.5 w-3.5" />
                     Kwitansi & WA
                   </button>
+                  {(() => {
+                    const normPhone = normalizePhoneNumber(order.customerPhone);
+                    if (!normPhone || (order.status !== 'COMPLETED' && remaining <= 0)) return null;
+                    const pickupMsg = buildPickupReadyWhatsAppMessage(
+                      order,
+                      orderShoes,
+                      state.settings.shopName || 'ReShoes Banjarbaru'
+                    );
+                    return (
+                      <a
+                        href={buildWaMeUrl(normPhone, pickupMsg)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() =>
+                          void recordWhatsAppLog({
+                            eventKey: `${order.id}_QUICK_PICKUP_${Date.now()}`,
+                            orderId: order.id,
+                            orderNumber: order.orderNumber,
+                            templateKey: 'RECEIPT_POS',
+                            recipientPhone: normPhone,
+                            messageBody: pickupMsg,
+                            status: 'OPENED_IN_WHATSAPP',
+                            isResend: true,
+                          })
+                        }
+                        className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#0F766E] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#0D5F59]"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        {order.status === 'COMPLETED' ? 'WA Siap Ambil' : 'WA Tagihan'}
+                      </a>
+                    );
+                  })()}
                   {!order.archived && (
                     <button
                       type="button"
@@ -1880,25 +2094,36 @@ export const OrdersScreen: React.FC = () => {
                       Edit Order
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPaymentModalOrder(order);
-                      setPaymentAmountVal(remaining > 0 ? remaining : 0);
-                      setPaymentMethodInput(order.paymentMethod || 'QRIS');
-                      setPaymentNotesInput('');
-                      setReverseTxId(null);
-                      setReverseReason('');
-                    }}
-                    className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-bold ${
-                      remaining > 0
-                        ? 'bg-[#167942] text-white'
-                        : 'border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <CreditCard className="h-3.5 w-3.5" />
-                    {remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
-                  </button>
+                  {order.pricePending && !order.archived ? (
+                    <button
+                      type="button"
+                      onClick={() => openEditOrderModal(order)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--brand-gold)]/50 bg-[var(--brand-gold)]/15 px-3 py-1.5 text-xs font-bold text-[var(--brand-gold)]"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Atur Harga
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentModalOrder(order);
+                        setPaymentAmountVal(remaining > 0 ? remaining : 0);
+                        setPaymentMethodInput(order.paymentMethod || 'QRIS');
+                        setPaymentNotesInput('');
+                        setReverseTxId(null);
+                        setReverseReason('');
+                      }}
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-bold ${
+                        remaining > 0
+                          ? 'bg-[#167942] text-white'
+                          : 'border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <CreditCard className="h-3.5 w-3.5" />
+                      {remaining > 0 ? 'Pelunasan' : 'Kas / Reversal'}
+                    </button>
+                  )}
                 </div>
 
                 <button
@@ -1928,6 +2153,7 @@ export const OrdersScreen: React.FC = () => {
     orderPhotoDocType,
     orderViewMode,
     photosByOrderId,
+    recordWhatsAppLog,
     shoesByOrderId,
     showToast,
     state.inventoryItems,
@@ -1935,6 +2161,7 @@ export const OrdersScreen: React.FC = () => {
     state.settings.deadlineCriticalHours,
     state.settings.deadlineNearHours,
     state.settings.deadlineWarningHours,
+    state.settings.shopName,
     state.settings.slaIncludeHoldTime,
     submitStage,
     uploadingOrderPhotoId,
@@ -1957,19 +2184,53 @@ export const OrdersScreen: React.FC = () => {
         title="Order & Point of Sale (POS)"
         subtitle="Customer Retail / Mitra B2B, multi-layanan per pasang, DP manual fleksibel, & tenggat per hari"
         action={
-          <button
-            type="button"
-            onClick={() => {
-              if (submitStage === 'SUCCESS') {
-                resetCreateForm();
-              }
-              setCreateOpen(true);
-            }}
-            className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
-          >
-            <Plus className="h-4 w-4" />
-            Order Baru POS
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1">
+              <input
+                type="month"
+                aria-label="Pilih bulan ekspor PDF pengerjaan"
+                value={exportMonthKey}
+                onChange={(e) => setExportMonthKey(e.target.value)}
+                className="bg-transparent text-[11px] font-semibold text-[var(--text-primary)] outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const res = exportMonthlyShoeProductionPdf({
+                    monthKey: exportMonthKey,
+                    orders: state.orders,
+                    shoes: state.shoes,
+                    assignments: state.assignments,
+                    qcInspections: state.qcInspections,
+                    shopName: state.settings.shopName || 'ReShoes Banjarbaru',
+                    generatedBy: activeMember?.displayName || 'Admin / Owner',
+                  });
+                  showToast(
+                    `PDF Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap).`,
+                    'success'
+                  );
+                }}
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--surface-secondary)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--text-primary)] hover:bg-[var(--surface-elevated)]"
+                title="Ekspor PDF pengerjaan tiap pasang sepatu per bulan hingga per tahapan & teknisi"
+              >
+                <FileText className="h-3.5 w-3.5 text-[var(--primary)]" />
+                PDF Pengerjaan
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (submitStage === 'SUCCESS') {
+                  resetCreateForm();
+                }
+                setCreateOpen(true);
+              }}
+              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+            >
+              <Plus className="h-4 w-4" />
+              Order Baru POS
+            </button>
+          </div>
         }
       />
 
@@ -2003,10 +2264,14 @@ export const OrdersScreen: React.FC = () => {
             />
             <FilterChipRow
               options={[
-                { value: 'ALL' as const, label: 'Semua Status', count: activeOrdersCount },
+                { value: 'ALL' as const, label: 'Semua', count: orderQuickCounts.total },
+                { value: 'READY_PICKUP' as const, label: 'Siap Diambil', count: orderQuickCounts.readyPickup },
+                { value: 'UNPAID' as const, label: 'Belum Lunas', count: orderQuickCounts.unpaid },
+                ...(orderQuickCounts.pricePending > 0
+                  ? [{ value: 'PRICE_PENDING' as const, label: 'Harga TBD', count: orderQuickCounts.pricePending }]
+                  : []),
                 { value: 'OPEN' as const, label: 'Baru' },
                 { value: 'IN_PROGRESS' as const, label: 'Diproses' },
-                { value: 'COMPLETED' as const, label: 'Siap Diambil' },
               ]}
               selected={statusFilter}
               onSelect={(val) => {
@@ -2045,6 +2310,40 @@ export const OrdersScreen: React.FC = () => {
         </div>
       </div>
 
+      {(statusFilter === 'READY_PICKUP' || statusFilter === 'UNPAID' || statusFilter === 'PRICE_PENDING') && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge
+              label={
+                statusFilter === 'READY_PICKUP'
+                  ? 'Tab Siap Diambil'
+                  : statusFilter === 'PRICE_PENDING'
+                    ? 'Tab Harga Belum Ditentukan'
+                    : 'Tab Piutang / Belum Lunas'
+              }
+              tone={statusFilter === 'READY_PICKUP' ? 'success' : statusFilter === 'PRICE_PENDING' ? 'gold' : 'warning'}
+            />
+            <span className="text-[var(--text-secondary)]">
+              {statusFilter === 'READY_PICKUP'
+                ? `${orderQuickCounts.readyPickup} order selesai QC siap serah terima (${orderQuickCounts.readyUnpaid} masih ada sisa tagihan).`
+                : statusFilter === 'PRICE_PENDING'
+                  ? `${orderQuickCounts.pricePending} order mitra menunggu penetapan harga. Klik Atur Harga pada order untuk menetapkan nominal.`
+                  : `${orderQuickCounts.unpaid} order belum lunas • Total piutang ${formatRupiah(orderQuickCounts.receivablesRp)}.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter('ALL');
+              setVisibleOrderLimit(30);
+            }}
+            className="text-[11px] font-bold text-[var(--primary)] hover:underline"
+          >
+            Tampilkan Semua
+          </button>
+        </div>
+      )}
+
       {ordersListNode}
 
       {/* Create POS Order Modal */}
@@ -2068,6 +2367,7 @@ export const OrdersScreen: React.FC = () => {
                   setEntityType('CUSTOMER');
                   setSelectedPartnerId('');
                   setPartnerOrderNumber('');
+                  setPartnerPricePending(false);
                   applyPartnerPricingToDraftShoes('CUSTOMER', null);
                 }}
                 className={`flex min-h-[40px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-bold transition-colors ${
@@ -2229,6 +2529,29 @@ export const OrdersScreen: React.FC = () => {
                   <strong>{selectedPartner.paymentTerms || 'Sesuai Kesepakatan'}</strong>
                 </div>
               )}
+              <label className="sm:col-span-2 flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--brand-gold)]/50 bg-[var(--surface-primary)] p-2.5 text-xs">
+                <input
+                  type="checkbox"
+                  checked={partnerPricePending}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setPartnerPricePending(checked);
+                    if (checked) {
+                      setAmountPaidRp(0);
+                      setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                    }
+                  }}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded accent-[var(--primary)]"
+                />
+                <span className="space-y-0.5">
+                  <span className="block font-extrabold text-[var(--text-primary)]">
+                    Harga Belum Ditentukan (Khusus Mitra)
+                  </span>
+                  <span className="block text-[11px] leading-snug text-[var(--text-secondary)]">
+                    Sepatu tetap langsung masuk antrean produksi. Harga dapat ditetapkan nanti lewat <strong>Edit Order</strong>; pembayaran/DP dikunci sampai harga ditentukan.
+                  </span>
+                </span>
+              </label>
             </div>
           )}
 
@@ -2330,7 +2653,9 @@ export const OrdersScreen: React.FC = () => {
                       <span className="text-xs font-extrabold">Sepatu #{idx + 1}</span>
                       <StatusBadge label={`${services.length} Layanan`} tone="info" />
                       <span className="font-mono-num text-xs font-bold text-[var(--primary)]">
-                        {formatRupiah(shoe.posPriceRp)}
+                        {entityType === 'PARTNER' && partnerPricePending
+                          ? 'Belum Ditentukan'
+                          : formatRupiah(shoe.posPriceRp)}
                       </span>
                     </div>
                     {draftShoes.length > 1 && (
@@ -2404,7 +2729,11 @@ export const OrdersScreen: React.FC = () => {
                   <div className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] font-bold text-[var(--text-secondary)]">
-                        Layanan Pasang Ini ({services.length} layanan • Total {formatRupiah(shoe.posPriceRp)})
+                        Layanan Pasang Ini ({services.length} layanan •{' '}
+                        {entityType === 'PARTNER' && partnerPricePending
+                          ? 'Harga Belum Ditentukan'
+                          : `Total ${formatRupiah(shoe.posPriceRp)}`}
+                        )
                       </span>
                       <button
                         type="button"
@@ -2521,14 +2850,20 @@ export const OrdersScreen: React.FC = () => {
                               </div>
                               <div>
                                 <label className="mb-0.5 block text-[10px] font-bold">Harga Layanan (Rp)</label>
-                                <NumericInput
-                                  min={0}
-                                  value={line.posPriceRp}
-                                  onChange={(val) =>
-                                    updateShoeServiceField(idx, lineIdx, { posPriceRp: Math.max(0, val) })
-                                  }
-                                  className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs font-bold outline-none"
-                                />
+                                {entityType === 'PARTNER' && partnerPricePending ? (
+                                  <div className="flex h-[34px] items-center rounded-lg border border-dashed border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/10 px-2 text-[11px] font-bold text-[var(--brand-gold)]">
+                                    Belum Ditentukan
+                                  </div>
+                                ) : (
+                                  <NumericInput
+                                    min={0}
+                                    value={line.posPriceRp}
+                                    onChange={(val) =>
+                                      updateShoeServiceField(idx, lineIdx, { posPriceRp: Math.max(0, val) })
+                                    }
+                                    className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2 py-1.5 text-xs font-bold outline-none"
+                                  />
+                                )}
                               </div>
                               <div className="col-span-2 sm:col-span-2">
                                 <label className="mb-0.5 block text-[10px] font-bold">HPP Bahan Layanan Ini (Rp)</label>
@@ -2684,6 +3019,7 @@ export const OrdersScreen: React.FC = () => {
 
           {/* Billing POS */}
           {(() => {
+            const isDraftPricePending = entityType === 'PARTNER' && partnerPricePending;
             const hasExtraFeeValues = expressFeeRp > 0 || deliveryFeeRp > 0 || discountRp > 0;
             const extraFeesExpanded = showExtraFees || hasExtraFeeValues;
             const halfBill = Math.round(totalBillDraft / 2);
@@ -2692,9 +3028,15 @@ export const OrdersScreen: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--divider-subtle)] pb-2.5">
                   <div>
                     <span className="block text-[11px] text-[var(--text-muted)]">Total Tagihan POS</span>
-                    <span className="font-mono-num text-xl font-extrabold text-[var(--text-primary)]">
-                      {formatRupiah(totalBillDraft)}
-                    </span>
+                    {isDraftPricePending ? (
+                      <span className="text-lg font-extrabold text-[var(--brand-gold)]">
+                        Belum Ditentukan (Mitra)
+                      </span>
+                    ) : (
+                      <span className="font-mono-num text-xl font-extrabold text-[var(--text-primary)]">
+                        {formatRupiah(totalBillDraft)}
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -2742,107 +3084,115 @@ export const OrdersScreen: React.FC = () => {
                   </div>
                 )}
 
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-bold">Metode Pembayaran</label>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {POS_PAYMENT_METHODS.map((pm) => {
-                      const active = paymentMethod === pm.value;
-                      return (
-                        <button
-                          key={pm.value}
-                          type="button"
-                          onClick={() => setPaymentMethod(pm.value)}
-                          className={`min-h-[40px] rounded-xl border px-2 py-2 text-xs font-bold transition-colors ${
-                            active
-                              ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
-                              : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:bg-[var(--surface-tertiary)]'
-                          }`}
-                        >
-                          {pm.label}
-                        </button>
-                      );
-                    })}
+                {isDraftPricePending ? (
+                  <div className="rounded-xl border border-dashed border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/10 px-3 py-2.5 text-xs font-semibold text-[var(--text-primary)]">
+                    Pembayaran/DP dikunci sementara karena harga order mitra ini <strong>belum ditentukan</strong>. Anda dapat mengatur harga dan menerima pembayaran setelah harga disepakati lewat menu <strong>Edit Order</strong>.
                   </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-[11px] font-bold">DP Manual / Bayar Awal (Rp)</label>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAmountPaidRp(0);
-                          if (fieldErrors.amountPaidRp) {
-                            setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
-                          }
-                        }}
-                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
-                          amountPaidRp === 0
-                            ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--primary)]'
-                            : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
-                        }`}
-                      >
-                        Rp0
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAmountPaidRp(halfBill);
-                          if (fieldErrors.amountPaidRp) {
-                            setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
-                          }
-                        }}
-                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
-                          totalBillDraft > 0 && amountPaidRp === halfBill
-                            ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--primary)]'
-                            : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
-                        }`}
-                      >
-                        DP 50%
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAmountPaidRp(totalBillDraft);
-                          if (fieldErrors.amountPaidRp) {
-                            setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
-                          }
-                        }}
-                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
-                          totalBillDraft > 0 && amountPaidRp === totalBillDraft
-                            ? 'border-[#15803D] bg-[#15803D] text-white'
-                            : 'border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)]'
-                        }`}
-                      >
-                        Lunas
-                      </button>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-bold">Metode Pembayaran</label>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {POS_PAYMENT_METHODS.map((pm) => {
+                          const active = paymentMethod === pm.value;
+                          return (
+                            <button
+                              key={pm.value}
+                              type="button"
+                              onClick={() => setPaymentMethod(pm.value)}
+                              className={`min-h-[40px] rounded-xl border px-2 py-2 text-xs font-bold transition-colors ${
+                                active
+                                  ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
+                                  : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:bg-[var(--surface-tertiary)]'
+                              }`}
+                            >
+                              {pm.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                  <NumericInput
-                    min={0}
-                    max={totalBillDraft}
-                    value={amountPaidRp}
-                    onChange={(val) => {
-                      setAmountPaidRp(Math.max(0, val));
-                      if (fieldErrors.amountPaidRp) {
-                        setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
-                      }
-                    }}
-                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-sm font-bold"
-                  />
-                  {fieldErrors.amountPaidRp && (
-                    <p className="mt-1 text-[11px] font-semibold text-[var(--error)]">{fieldErrors.amountPaidRp}</p>
-                  )}
-                  <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                    Status:{' '}
-                    {amountPaidRp <= 0
-                      ? 'Belum Bayar (Rp0)'
-                      : amountPaidRp >= totalBillDraft
-                        ? 'Lunas'
-                        : `DP • Sisa ${formatRupiah(Math.max(0, totalBillDraft - amountPaidRp))}`}
-                  </div>
-                </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="text-[11px] font-bold">DP Manual / Bayar Awal (Rp)</label>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAmountPaidRp(0);
+                              if (fieldErrors.amountPaidRp) {
+                                setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                              }
+                            }}
+                            className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                              amountPaidRp === 0
+                                ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--primary)]'
+                                : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            Rp0
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAmountPaidRp(halfBill);
+                              if (fieldErrors.amountPaidRp) {
+                                setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                              }
+                            }}
+                            className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                              totalBillDraft > 0 && amountPaidRp === halfBill
+                                ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--primary)]'
+                                : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            DP 50%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAmountPaidRp(totalBillDraft);
+                              if (fieldErrors.amountPaidRp) {
+                                setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                              }
+                            }}
+                            className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                              totalBillDraft > 0 && amountPaidRp === totalBillDraft
+                                ? 'border-[#15803D] bg-[#15803D] text-white'
+                                : 'border-[var(--primary)]/40 bg-[var(--primary)]/10 text-[var(--primary)]'
+                            }`}
+                          >
+                            Lunas
+                          </button>
+                        </div>
+                      </div>
+                      <NumericInput
+                        min={0}
+                        max={totalBillDraft}
+                        value={amountPaidRp}
+                        onChange={(val) => {
+                          setAmountPaidRp(Math.max(0, val));
+                          if (fieldErrors.amountPaidRp) {
+                            setFieldErrors((prev) => ({ ...prev, amountPaidRp: undefined }));
+                          }
+                        }}
+                        className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-sm font-bold"
+                      />
+                      {fieldErrors.amountPaidRp && (
+                        <p className="mt-1 text-[11px] font-semibold text-[var(--error)]">{fieldErrors.amountPaidRp}</p>
+                      )}
+                      <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                        Status:{' '}
+                        {amountPaidRp <= 0
+                          ? 'Belum Bayar (Rp0)'
+                          : amountPaidRp >= totalBillDraft
+                            ? 'Lunas'
+                            : `DP • Sisa ${formatRupiah(Math.max(0, totalBillDraft - amountPaidRp))}`}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             );
           })()}
@@ -2989,7 +3339,9 @@ export const OrdersScreen: React.FC = () => {
             <div className="rounded-xl bg-[var(--surface-secondary)] p-3 text-xs">
               <div className="flex justify-between">
                 <span>Total Tagihan</span>
-                <span className="font-mono-num font-bold">{formatRupiah(activePaymentOrderLive.totalBillRp)}</span>
+                <span className="font-mono-num font-bold">
+                  {activePaymentOrderLive.pricePending ? 'Belum Ditentukan' : formatRupiah(activePaymentOrderLive.totalBillRp)}
+                </span>
               </div>
               <div className="mt-1 flex justify-between">
                 <span>Kas Masuk Bersih</span>
@@ -3000,36 +3352,78 @@ export const OrdersScreen: React.FC = () => {
               <div className="mt-1 flex justify-between font-bold text-[var(--error)]">
                 <span>Sisa Tagihan</span>
                 <span className="font-mono-num">
-                  {formatRupiah(Math.max(0, activePaymentOrderLive.totalBillRp - activePaymentOrderLive.amountPaidRp))}
+                  {activePaymentOrderLive.pricePending
+                    ? 'Belum Ditentukan'
+                    : formatRupiah(Math.max(0, activePaymentOrderLive.totalBillRp - activePaymentOrderLive.amountPaidRp))}
                 </span>
               </div>
             </div>
 
-            {activePaymentOrderLive.totalBillRp - activePaymentOrderLive.amountPaidRp > 0 && (
+            {activePaymentOrderLive.pricePending ? (
+              <div className="space-y-2.5 rounded-xl border border-dashed border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/10 p-3 text-xs">
+                <p className="font-semibold text-[var(--text-primary)]">
+                  Harga order mitra ini belum ditentukan. Tetapkan harga layanan melalui <strong>Edit Order</strong> sebelum mencatat pembayaran.
+                </p>
+                {!activePaymentOrderLive.archived && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = activePaymentOrderLive;
+                      setPaymentModalOrder(null);
+                      openEditOrderModal(target);
+                    }}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)]"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                    Buka Edit Order & Atur Harga
+                  </button>
+                )}
+              </div>
+            ) : activePaymentOrderLive.totalBillRp - activePaymentOrderLive.amountPaidRp > 0 ? (
               <div className="space-y-2.5 rounded-xl border border-[var(--border-default)] p-3">
-                <div className="text-xs font-bold">Tambah Pembayaran / Cicilan</div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold">Nominal (Rp)</label>
-                    <NumericInput
-                      min={1}
-                      value={paymentAmountVal}
-                      onChange={setPaymentAmountVal}
-                      className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-bold">Metode</label>
-                    <select
-                      value={paymentMethodInput}
-                      onChange={(e) => setPaymentMethodInput(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-                    >
-                      <option value="QRIS">QRIS</option>
-                      <option value="Tunai">Tunai</option>
-                      <option value="Transfer Bank">Transfer Bank</option>
-                      <option value="Debit / EDC">Debit / EDC</option>
-                    </select>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold">Tambah Pembayaran / Pelunasan</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPaymentAmountVal(
+                        Math.max(0, activePaymentOrderLive.totalBillRp - activePaymentOrderLive.amountPaidRp)
+                      )
+                    }
+                    className="rounded-lg border border-[#15803D]/30 bg-[#15803D]/10 px-2.5 py-1 text-[11px] font-bold text-[#15803D]"
+                  >
+                    Isi Penuh
+                  </button>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Nominal (Rp)</label>
+                  <NumericInput
+                    min={1}
+                    value={paymentAmountVal}
+                    onChange={setPaymentAmountVal}
+                    className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-sm font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold">Metode Pembayaran</label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {POS_PAYMENT_METHODS.map((pm) => {
+                      const active = paymentMethodInput === pm.value;
+                      return (
+                        <button
+                          key={pm.value}
+                          type="button"
+                          onClick={() => setPaymentMethodInput(pm.value)}
+                          className={`min-h-[38px] rounded-xl border px-2 py-1.5 text-xs font-bold transition-colors ${
+                            active
+                              ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
+                              : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {pm.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
                 <input
@@ -3039,23 +3433,72 @@ export const OrdersScreen: React.FC = () => {
                   placeholder="Catatan kasir (opsional)..."
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs"
                 />
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await recordOrderPosPayment(
+                        activePaymentOrderLive.id,
+                        paymentAmountVal,
+                        paymentMethodInput,
+                        paymentNotesInput
+                      );
+                      if (res.ok) {
+                        setPaymentAmountVal(0);
+                        setPaymentNotesInput('');
+                      }
+                    }}
+                    className="min-h-[40px] w-full rounded-xl bg-[#167942] px-3 py-2 text-xs font-bold text-white"
+                  >
+                    Simpan Pembayaran
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const targetOrder = activePaymentOrderLive;
+                      const res = await recordOrderPosPayment(
+                        targetOrder.id,
+                        paymentAmountVal,
+                        paymentMethodInput,
+                        paymentNotesInput
+                      );
+                      if (res.ok) {
+                        const updatedOrder =
+                          state.orders.find((o) => o.id === targetOrder.id) ?? {
+                            ...targetOrder,
+                            amountPaidRp: targetOrder.amountPaidRp + paymentAmountVal,
+                            paymentStatus:
+                              targetOrder.amountPaidRp + paymentAmountVal >= targetOrder.totalBillRp
+                                ? ('PAID' as const)
+                                : ('PARTIAL' as const),
+                          };
+                        setPaymentModalOrder(null);
+                        setPaymentAmountVal(0);
+                        setPaymentNotesInput('');
+                        openReceiptModal(updatedOrder);
+                      }
+                    }}
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-[#06243A] px-3 py-2 text-xs font-bold text-white"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    Bayar &amp; Kirim WA
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#15803D]/30 bg-[var(--success-bg)]/50 p-3 text-xs">
+                <span className="font-bold text-[#15803D]">Order ini sudah LUNAS.</span>
                 <button
                   type="button"
-                  onClick={async () => {
-                    const res = await recordOrderPosPayment(
-                      activePaymentOrderLive.id,
-                      paymentAmountVal,
-                      paymentMethodInput,
-                      paymentNotesInput
-                    );
-                    if (res.ok) {
-                      setPaymentAmountVal(0);
-                      setPaymentNotesInput('');
-                    }
+                  onClick={() => {
+                    const target = activePaymentOrderLive;
+                    setPaymentModalOrder(null);
+                    openReceiptModal(target);
                   }}
-                  className="min-h-[40px] w-full rounded-xl bg-[#167942] py-2 text-xs font-bold text-white"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#167942] px-3 py-1.5 font-bold text-white"
                 >
-                  Simpan Pembayaran
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  Kirim Kwitansi WA
                 </button>
               </div>
             )}
@@ -3622,9 +4065,12 @@ export const OrdersScreen: React.FC = () => {
       {/* Full Edit Order Modal */}
       <ModalDialog
         open={Boolean(editingOrder)}
-        onClose={() => setEditingOrder(null)}
+        onClose={() => {
+          setEditingOrder(null);
+          setEditNewShoes([]);
+        }}
         title={`Edit Order • ${editingOrder?.orderNumber ?? ''}`}
-        subtitle="Perbarui data pelanggan/mitra, tenggat, biaya tambahan, maupun detail & harga per pasang sepatu"
+        subtitle="Perbarui data pelanggan/mitra, tenggat, tambah pasang sepatu baru, maupun detail & harga per pasang"
         maxWidthClass="max-w-3xl"
       >
         {editingOrder && (
@@ -3635,6 +4081,7 @@ export const OrdersScreen: React.FC = () => {
                 onClick={() => {
                   setEditOrderEntityType('CUSTOMER');
                   setEditOrderPartnerId('');
+                  setEditOrderPricePending(false);
                 }}
                 className={`min-h-[38px] rounded-xl border px-3 py-2 font-bold ${
                   editOrderEntityType === 'CUSTOMER'
@@ -3694,6 +4141,73 @@ export const OrdersScreen: React.FC = () => {
                     className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                   />
                 </div>
+                <label className="sm:col-span-2 flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--brand-gold)]/50 bg-[var(--primary-tint)]/25 p-2.5">
+                  <input
+                    type="checkbox"
+                    checked={editOrderPricePending}
+                    disabled={(editingOrder.amountPaidRp ?? 0) > 0}
+                    onChange={(e) => {
+                      setEditOrderPricePending(e.target.checked);
+                    }}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded accent-[var(--primary)] disabled:opacity-50"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-extrabold text-[var(--text-primary)]">
+                      Harga Belum Ditentukan (Khusus Mitra)
+                    </span>
+                    <span className="block text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {(editingOrder.amountPaidRp ?? 0) > 0
+                        ? 'Tidak dapat diaktifkan karena pembayaran sudah tercatat pada order ini.'
+                        : 'Matikan centang ini lalu isi harga tiap layanan ketika harga sudah disepakati bersama mitra.'}
+                    </span>
+                  </span>
+                </label>
+                {!editOrderPricePending && editingOrder.pricePending && (
+                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--info)]/40 bg-[var(--info-bg)]/50 px-3 py-2 text-[11px]">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      Silakan isi harga tiap layanan di bawah, atau isi otomatis sesuai tarif mitra/katalog.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const partnerObj = state.partners.find((p) => p.id === editOrderPartnerId) ?? null;
+                        setEditOrderShoes((prev) =>
+                          prev.map((row) => {
+                            const nextLines = row.serviceLines.map((line) => {
+                              const cat = state.catalogItems.find((c) => c.catalogCode === line.serviceCatalogCode);
+                              if (!cat) return line;
+                              return {
+                                ...line,
+                                posPriceRp: resolveCatalogPriceForPartner(cat, 'PARTNER', partnerObj),
+                              };
+                            });
+                            return {
+                              ...row,
+                              serviceLines: nextLines,
+                              posPriceRp: nextLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0),
+                            };
+                          })
+                        );
+                        setEditNewShoes((prev) =>
+                          prev.map((ns) => {
+                            const lines = getShoeServices(ns).map((line) => {
+                              const cat = state.catalogItems.find((c) => c.catalogCode === line.serviceCatalogCode);
+                              if (!cat) return line;
+                              return {
+                                ...line,
+                                posPriceRp: resolveCatalogPriceForPartner(cat, 'PARTNER', partnerObj),
+                              };
+                            });
+                            return syncShoeWithServices(ns, lines);
+                          })
+                        );
+                      }}
+                      className="rounded-lg border border-[var(--primary)]/40 bg-[var(--surface-primary)] px-2.5 py-1 font-bold text-[var(--primary)]"
+                    >
+                      Isi Harga Mitra Otomatis
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div>
@@ -3827,20 +4341,40 @@ export const OrdersScreen: React.FC = () => {
               />
             </div>
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between font-bold">
-                <span>Detail Sepatu ({editOrderShoes.length} Pasang)</span>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    Detail Sepatu ({editOrderShoes.length + editNewShoes.length} Pasang)
+                    {editNewShoes.length > 0 && (
+                      <span className="ml-1.5 rounded-md bg-[var(--success-bg)] px-1.5 py-0.5 text-[10px] font-extrabold text-[var(--success)]">
+                        +{editNewShoes.length} Baru
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={addEditNewShoe}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--primary)]/50 bg-[var(--primary-tint)]/30 px-2.5 py-1 text-[11px] font-bold text-[var(--primary)] hover:opacity-90"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Tambah Sepatu
+                  </button>
+                </div>
                 <span className="font-mono-num text-[var(--primary)]">
                   Estimasi Tagihan Baru:{' '}
-                  {formatRupiah(
-                    Math.max(
-                      0,
-                      editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
-                        editOrderExpressFeeRp +
-                        editOrderDeliveryFeeRp -
-                        editOrderDiscountRp
-                    )
-                  )}
+                  {editOrderEntityType === 'PARTNER' && editOrderPricePending
+                    ? 'Belum Ditentukan'
+                    : formatRupiah(
+                        Math.max(
+                          0,
+                          editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
+                            editNewShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
+                            editOrderExpressFeeRp +
+                            editOrderDeliveryFeeRp -
+                            editOrderDiscountRp
+                        )
+                      )}
                 </span>
               </div>
 
@@ -3914,18 +4448,24 @@ export const OrdersScreen: React.FC = () => {
                             </select>
                           </div>
                           <div className="sm:col-span-3">
-                            <NumericInput
-                              min={0}
-                              value={line.posPriceRp}
-                              onChange={(val) => {
-                                const nextLines = s.serviceLines.map((row, ri) =>
-                                  ri === lineIdx ? { ...row, posPriceRp: val } : row
-                                );
-                                updateEditShoeServices(idx, nextLines);
-                              }}
-                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px]"
-                              placeholder="Harga Rp"
-                            />
+                            {editOrderEntityType === 'PARTNER' && editOrderPricePending ? (
+                              <div className="flex h-[28px] items-center rounded-lg border border-dashed border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/10 px-2 text-[10px] font-bold text-[var(--brand-gold)]">
+                                Belum Ditentukan
+                              </div>
+                            ) : (
+                              <NumericInput
+                                min={0}
+                                value={line.posPriceRp}
+                                onChange={(val) => {
+                                  const nextLines = s.serviceLines.map((row, ri) =>
+                                    ri === lineIdx ? { ...row, posPriceRp: val } : row
+                                  );
+                                  updateEditShoeServices(idx, nextLines);
+                                }}
+                                className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px]"
+                                placeholder="Harga Rp"
+                              />
+                            )}
                           </div>
                           <div className="sm:col-span-2">
                             <NumericInput
@@ -4079,10 +4619,248 @@ export const OrdersScreen: React.FC = () => {
                   </div>
                 );
               })}
+              {editNewShoes.map((ns, newIdx) => {
+                const editPartnerObj =
+                  editOrderEntityType === 'PARTNER'
+                    ? state.partners.find((p) => p.id === editOrderPartnerId) ?? null
+                    : null;
+                const lines = getShoeServices(ns);
+                return (
+                  <div
+                    key={`edit-new-${newIdx}`}
+                    className="space-y-2.5 rounded-xl border-2 border-dashed border-[var(--primary)]/50 bg-[var(--primary-tint)]/15 p-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-[var(--primary)] px-1.5 py-0.5 text-[10px] font-extrabold text-[var(--text-inverted)]">
+                          SEPATU BARU #{newIdx + 1}
+                        </span>
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {ns.catalogDisplayName}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const existingCodes = new Set(lines.map((l) => l.serviceCatalogCode));
+                            const nextCat =
+                              activeCatalogItems.find((c) => !existingCodes.has(c.catalogCode)) ??
+                              activeCatalogItems[0] ??
+                              defaultCatalogForServiceCode('REGLUE');
+                            const newLine = makeServiceLineFromCatalog(
+                              nextCat,
+                              editOrderEntityType,
+                              editPartnerObj,
+                              state.templates
+                            );
+                            updateEditNewShoeServices(newIdx, [...lines, newLine]);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--primary)]/40 bg-[var(--surface-primary)] px-2 py-1 text-[11px] font-bold text-[var(--primary)]"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Tambah Layanan
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditNewShoes((prev) => prev.filter((_, i) => i !== newIdx))}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--error)]/40 bg-[var(--error-bg)] px-2 py-1 text-[11px] font-bold text-[var(--error)]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Hapus
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 rounded-lg border border-[var(--divider-subtle)] bg-[var(--surface-primary)] p-2">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                        Layanan POS ({lines.length})
+                      </div>
+                      {lines.map((line, lineIdx) => (
+                        <div key={`${line.serviceCatalogCode}-${lineIdx}`} className="grid grid-cols-1 gap-1.5 sm:grid-cols-12 sm:items-center">
+                          <div className="sm:col-span-6">
+                            <select
+                              value={line.serviceCatalogCode}
+                              onChange={(e) => {
+                                const cat = state.catalogItems.find((c) => c.catalogCode === e.target.value);
+                                if (!cat) return;
+                                const rebuilt = makeServiceLineFromCatalog(cat, editOrderEntityType, editPartnerObj, state.templates);
+                                const nextLines = lines.map((row, ri) =>
+                                  ri === lineIdx ? { ...rebuilt, id: row.id } : row
+                                );
+                                updateEditNewShoeServices(newIdx, nextLines);
+                              }}
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1.5 text-[11px] font-semibold"
+                            >
+                              {activeCatalogItems.map((cat) => (
+                                <option key={cat.catalogCode} value={cat.catalogCode}>
+                                  {cat.displayName} ({getServiceCategoryLabel(cat.workshopServiceCode, state.settings.workflowCategoryLabels)}) —{' '}
+                                  {formatRupiah(resolveCatalogPriceForPartner(cat, editOrderEntityType, editPartnerObj))}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="sm:col-span-3">
+                            {editOrderEntityType === 'PARTNER' && editOrderPricePending ? (
+                              <div className="flex h-[28px] items-center rounded-lg border border-dashed border-[var(--brand-gold)]/60 bg-[var(--brand-gold)]/10 px-2 text-[10px] font-bold text-[var(--brand-gold)]">
+                                Belum Ditentukan
+                              </div>
+                            ) : (
+                              <NumericInput
+                                min={0}
+                                value={line.posPriceRp}
+                                onChange={(val) => {
+                                  const nextLines = lines.map((row, ri) =>
+                                    ri === lineIdx ? { ...row, posPriceRp: val } : row
+                                  );
+                                  updateEditNewShoeServices(newIdx, nextLines);
+                                }}
+                                className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px]"
+                                placeholder="Harga Rp"
+                              />
+                            )}
+                          </div>
+                          <div className="sm:col-span-2">
+                            <NumericInput
+                              min={0}
+                              value={line.directMaterialCostRp}
+                              onChange={(val) => {
+                                const nextLines = lines.map((row, ri) =>
+                                  ri === lineIdx ? { ...row, directMaterialCostRp: val } : row
+                                );
+                                updateEditNewShoeServices(newIdx, nextLines);
+                              }}
+                              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px]"
+                              placeholder="HPP"
+                            />
+                          </div>
+                          <div className="flex justify-end sm:col-span-1">
+                            {lines.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextLines = lines.filter((_, ri) => ri !== lineIdx);
+                                  updateEditNewShoeServices(newIdx, nextLines);
+                                }}
+                                className="rounded-lg p-1 text-[var(--error)] hover:bg-[var(--error-bg)]"
+                                title="Hapus layanan"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Merk *</label>
+                        <input
+                          type="text"
+                          required
+                          value={ns.brand}
+                          placeholder="Nike / Adidas / NB"
+                          onChange={(e) =>
+                            setEditNewShoes((prev) =>
+                              prev.map((row, i) => (i === newIdx ? { ...row, brand: e.target.value } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Model</label>
+                        <input
+                          type="text"
+                          value={ns.model}
+                          placeholder="Air Force 1 / Samba"
+                          onChange={(e) =>
+                            setEditNewShoes((prev) =>
+                              prev.map((row, i) => (i === newIdx ? { ...row, model: e.target.value } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Warna</label>
+                        <input
+                          type="text"
+                          value={ns.color}
+                          placeholder="Putih / Hitam"
+                          onChange={(e) =>
+                            setEditNewShoes((prev) =>
+                              prev.map((row, i) => (i === newIdx ? { ...row, color: e.target.value } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Material</label>
+                        <input
+                          type="text"
+                          value={ns.material}
+                          placeholder="Canvas / Suede / Leather"
+                          onChange={(e) =>
+                            setEditNewShoes((prev) =>
+                              prev.map((row, i) => (i === newIdx ? { ...row, material: e.target.value } : row))
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Total Harga POS (Rp)</label>
+                        <div className="font-mono-num rounded-lg border border-[var(--divider-subtle)] bg-[var(--surface-secondary)] px-2.5 py-1.5 font-extrabold text-[var(--primary)]">
+                          {formatRupiah(ns.posPriceRp)}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Total HPP Bahan (Rp)</label>
+                        <div className="font-mono-num rounded-lg border border-[var(--divider-subtle)] bg-[var(--surface-secondary)] px-2.5 py-1.5 font-semibold">
+                          {formatRupiah(ns.directMaterialCostRp)}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold">Catatan Kondisi Awal</label>
+                        <input
+                          type="text"
+                          value={ns.initialConditionNotes}
+                          placeholder="Noda membandel / sol menguning..."
+                          onChange={(e) =>
+                            setEditNewShoes((prev) =>
+                              prev.map((row, i) =>
+                                i === newIdx ? { ...row, initialConditionNotes: e.target.value } : row
+                              )
+                            )
+                          }
+                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1.5"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={addEditNewShoe}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--primary)]/50 bg-[var(--surface-secondary)] py-2 text-xs font-bold text-[var(--primary)] hover:bg-[var(--primary-tint)]/20"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Tambah Pasang Sepatu ke Order Ini
+              </button>
+
               {(() => {
                 const newBill = Math.max(
                   0,
                   editOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
+                    editNewShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0) +
                     editOrderExpressFeeRp +
                     editOrderDeliveryFeeRp -
                     editOrderDiscountRp
@@ -4102,7 +4880,10 @@ export const OrdersScreen: React.FC = () => {
             <div className="flex justify-end gap-2 border-t border-[var(--divider-subtle)] pt-3">
               <button
                 type="button"
-                onClick={() => setEditingOrder(null)}
+                onClick={() => {
+                  setEditingOrder(null);
+                  setEditNewShoes([]);
+                }}
                 className="min-h-[38px] rounded-xl border border-[var(--border-default)] px-4 py-2 font-semibold"
               >
                 Batal
@@ -4631,15 +5412,27 @@ export const OrdersScreen: React.FC = () => {
                 </div>
                 <div>
                   <div className="text-[10px] text-[var(--text-muted)]">Total Tagihan</div>
-                  <div className="font-mono-num font-extrabold">{formatRupiah(liveOrder.totalBillRp)}</div>
+                  <div className="font-mono-num font-extrabold">
+                    {liveOrder.pricePending ? (
+                      <span className="text-[var(--brand-gold)]">Belum Ditentukan</span>
+                    ) : (
+                      formatRupiah(liveOrder.totalBillRp)
+                    )}
+                  </div>
                 </div>
                 <div>
                   <div className="text-[10px] text-[var(--text-muted)]">Dibayar / Sisa</div>
                   <div className="font-mono-num font-bold">
-                    {formatRupiah(liveOrder.amountPaidRp)} /{' '}
-                    <span className="text-[var(--error)]">
-                      {formatRupiah(Math.max(0, liveOrder.totalBillRp - liveOrder.amountPaidRp))}
-                    </span>
+                    {liveOrder.pricePending ? (
+                      <span className="text-[var(--text-muted)]">Menunggu harga mitra</span>
+                    ) : (
+                      <>
+                        {formatRupiah(liveOrder.amountPaidRp)} /{' '}
+                        <span className="text-[var(--error)]">
+                          {formatRupiah(Math.max(0, liveOrder.totalBillRp - liveOrder.amountPaidRp))}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -4725,7 +5518,8 @@ export const OrdersScreen: React.FC = () => {
                           {shoe.brand} {shoe.model} • {shoe.serviceName}
                         </div>
                         <div className="text-[11px] text-[var(--text-muted)]">
-                          Tahap {shoe.currentStageIndex}/{shoe.totalStages} • Harga {formatRupiah(shoe.posPriceRp)}
+                          Tahap {shoe.currentStageIndex}/{shoe.totalStages} • Harga{' '}
+                          {liveOrder.pricePending || shoe.pricePending ? 'Belum Ditentukan' : formatRupiah(shoe.posPriceRp)}
                         </div>
                       </div>
                       <div className="flex flex-wrap gap-1.5">

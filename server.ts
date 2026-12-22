@@ -17,6 +17,19 @@ import {
 import { scrubHrisAndKasForMemberRole, type HrisKasSnapshotSlice } from './server/hrisAndKasDapurEngine.ts';
 import { createUwsaeRouter } from './server/uwsaeRouter.ts';
 import {
+  buildInboundStatusReply,
+  createPartnerPortalToken,
+  extractWebhookInboundMessages,
+  extractWebhookStatusEvents,
+  getWhatsAppAgentEnvStatus,
+  parseOrderNumberFromInboundText,
+  readWhatsAppEnv,
+  sendWhatsAppCloudMessage,
+  verifyMetaWebhookSignature,
+  verifyMetaWebhookToken,
+  verifyPartnerPortalToken,
+} from './server/whatsappBusinessAgent.ts';
+import {
   fetchLatestPopulatedSupabaseBackup,
   fetchSupabaseBackupById,
   getSupabaseBackupStatus,
@@ -89,6 +102,7 @@ import type {
   ServiceTemplate,
   ShoeQueueStatus,
   ShoeStageEditItem,
+  WhatsAppTemplateKey,
   WorkshopInvite,
   WorkshopMember,
 } from './src/types/models.ts';
@@ -130,6 +144,7 @@ interface SessionPayload {
 
 interface AuthenticatedRequest extends Request {
   authSession?: SessionPayload;
+  rawBody?: Buffer;
 }
 
 function createSessionToken(
@@ -199,6 +214,15 @@ app.use(compression({ threshold: 1024 }));
 app.use('/api/backup/restore', express.json({ limit: '500mb' }));
 app.use('/api/backup/restore-append', express.json({ limit: '500mb' }));
 app.use('/api/backup/hydrate-production', express.json({ limit: '500mb' }));
+app.use(
+  '/api/webhooks/whatsapp',
+  express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      (req as AuthenticatedRequest).rawBody = Buffer.from(buf);
+    },
+  }),
+);
 app.use(express.json({ limit: '25mb' }));
 function isAllowedProductionOrigin(origin: string, reqHost?: string): boolean {
   const normalized = origin.trim().replace(/\/+$/, '');
@@ -854,7 +878,7 @@ app.get('/api/auth/accounts', (_req, res) => {
   }
 });
 
-app.get('/api/public/track/:orderNumber', (req, res) => {
+app.get('/api/public/track/:orderNumber', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const rawOrderNumber = decodeURIComponent(String(req.params.orderNumber ?? '')).trim();
@@ -862,12 +886,135 @@ app.get('/api/public/track/:orderNumber', (req, res) => {
       res.status(400).json({ error: 'Nomor order tidak valid.' });
       return;
     }
-    const tracking = queueEngine.getPublicOrderTracking(rawOrderNumber);
+    let tracking = queueEngine.getPublicOrderTracking(rawOrderNumber);
+    if (!tracking && queueEngine.getSnapshotFreshness().ordersCount === 0) {
+      await ensureLatestServerStateRestoredBeforeAuth('public_track', { fast: true });
+      tracking = queueEngine.getPublicOrderTracking(rawOrderNumber);
+    }
     if (!tracking) {
       res.status(404).json({ error: 'Nomor order tidak ditemukan. Pastikan kode order sesuai nota Anda.' });
       return;
     }
     res.json(tracking);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// Meta WhatsApp Business Cloud API Webhook (verified by hub.verify_token on GET & X-Hub-Signature-256 HMAC on POST)
+app.get('/api/webhooks/whatsapp', (req, res) => {
+  const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : '';
+  const token = typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
+  const challenge = typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
+  const env = readWhatsAppEnv();
+  if (!env.webhookVerifyToken) {
+    res.status(503).send('Webhook verify token belum dikonfigurasi.');
+    return;
+  }
+  if (mode === 'subscribe' && verifyMetaWebhookToken(token, env.webhookVerifyToken)) {
+    res.status(200).type('text/plain').send(challenge);
+    return;
+  }
+  res.status(403).send('Forbidden');
+});
+
+app.post('/api/webhooks/whatsapp', (req, res) => {
+  const env = readWhatsAppEnv();
+  if (!env.appSecret) {
+    res.status(503).json({ error: 'WHATSAPP_APP_SECRET belum dikonfigurasi di server.' });
+    return;
+  }
+  const signature = req.header('x-hub-signature-256');
+  const rawBody = (req as AuthenticatedRequest).rawBody;
+  if (!verifyMetaWebhookSignature(rawBody, signature, env.appSecret)) {
+    res.status(401).json({ error: 'Signature webhook tidak valid.' });
+    return;
+  }
+  try {
+    const events = extractWebhookStatusEvents(req.body);
+    if (events.length > 0) {
+      const { updatedCount } = queueEngine.applyWhatsAppWebhookStatuses(events);
+      if (updatedCount > 0) {
+        broadcastSnapshot('whatsapp:agent_updated', queueEngine.getFullSnapshot());
+      }
+    }
+
+    const inboundMessages = extractWebhookInboundMessages(req.body);
+    const agentCfg = queueEngine.getWhatsAppAgentConfig();
+    if (inboundMessages.length > 0 && agentCfg.enabled && agentCfg.autoReplyInbound !== false) {
+      const origin = resolveRequestOrigin(req);
+      setImmediate(async () => {
+        for (const msg of inboundMessages) {
+          try {
+            if (queueEngine.hasProcessedInboundWhatsAppMessage(msg.messageId)) continue;
+            const requestedOrderNumber = parseOrderNumberFromInboundText(msg.textBody);
+            const { matches, shopName } = queueEngine.getOrdersForInboundWhatsAppBot({
+              senderPhone: msg.fromPhone,
+              requestedOrderNumber,
+            });
+            const replyBody = buildInboundStatusReply({
+              matches,
+              requestedOrderNumber,
+              shopName,
+              trackingBaseUrl: origin,
+            });
+            const replyRes = await sendWhatsAppCloudMessage({
+              toPhone: msg.fromPhone,
+              bodyText: replyBody,
+              orderNumber: matches[0]?.orderNumber || requestedOrderNumber || 'CEK-STATUS',
+              customerName: matches[0]?.partnerName || matches[0]?.customerName || 'Pelanggan',
+              billingSummary: '-',
+              trackingUrl: origin,
+              config: { ...agentCfg, useMetaTemplate: false },
+            });
+            queueEngine.recordInboundAutoReplyLog({
+              inboundMessageId: msg.messageId,
+              senderPhone: msg.fromPhone,
+              orderNumber: matches[0]?.orderNumber || requestedOrderNumber || 'BOT-CEK-STATUS',
+              replyBody,
+              status:
+                replyRes.outcome === 'SENT'
+                  ? 'SENT_AUTO'
+                  : replyRes.outcome === 'SKIPPED_UNCONFIGURED'
+                    ? 'SKIPPED_UNCONFIGURED'
+                    : 'FAILED_AUTO',
+              providerMessageId: replyRes.providerMessageId,
+              errorMessage: replyRes.errorMessage,
+            });
+            broadcastSnapshot('whatsapp:agent_updated', queueEngine.getFullSnapshot());
+          } catch (err) {
+            console.error('[WA-Bot] Inbound reply error:', err instanceof Error ? err.message : err);
+          }
+        }
+      });
+    }
+
+    res.status(200).json({ ok: true });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+// Public read-only Partner Portal (verified strictly via HMAC-signed token; zero DB schema changes)
+app.get('/api/public/partner-portal', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    const partnerId = verifyPartnerPortalToken(token, SESSION_SECRET);
+    if (!partnerId) {
+      res.status(401).json({ error: 'Link portal mitra tidak valid atau sudah tidak berlaku.' });
+      return;
+    }
+    let portal = queueEngine.getPublicPartnerPortal(partnerId);
+    if (!portal && queueEngine.getSnapshotFreshness().ordersCount === 0) {
+      await ensureLatestServerStateRestoredBeforeAuth('public_partner_portal', { fast: true });
+      portal = queueEngine.getPublicPartnerPortal(partnerId);
+    }
+    if (!portal) {
+      res.status(404).json({ error: 'Data mitra tidak ditemukan.' });
+      return;
+    }
+    res.json(portal);
   } catch (err) {
     handleRouteError(res, err);
   }
@@ -1330,7 +1477,9 @@ app.use('/api', (req, res, next) => {
     req.path === '/auth/setup-owner-pin' ||
     req.path === '/auth/login' ||
     req.path === '/auth/login-email' ||
-    req.path === '/auth/login-google'
+    req.path === '/auth/login-google' ||
+    req.path === '/webhooks/whatsapp' ||
+    req.path === '/public/partner-portal'
   ) {
     next();
     return;
@@ -1649,6 +1798,9 @@ app.patch('/api/orders/:id/status', (req, res) => {
     const { status } = req.body as { status: OrderStatus };
     const snapshot = queueEngine.updateOrderStatus(actorIdFromReq(req), req.params.id, status);
     broadcastSnapshot('order:status', snapshot);
+    if (status === 'COMPLETED') {
+      triggerWhatsAppAgentDispatchAsync('order_status_completed', resolveRequestOrigin(req));
+    }
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1660,6 +1812,7 @@ app.put('/api/shoes/:id/stages', (req, res) => {
     const { stages } = (req.body as { stages?: ShoeStageEditItem[] }) ?? {};
     const snapshot = queueEngine.updateShoeStages(actorIdFromReq(req), req.params.id, stages ?? []);
     broadcastSnapshot('shoe:stages_updated', snapshot);
+    triggerWhatsAppAgentDispatchAsync('shoe_stages_updated', resolveRequestOrigin(req));
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -1935,6 +2088,7 @@ app.post('/api/queue/complete', (req, res) => {
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('queue:completed', result.snapshot);
+    triggerWhatsAppAgentDispatchAsync('queue_stage_completed', resolveRequestOrigin(req));
     res.json(result);
   } catch (err) {
     handleRouteError(res, err);
@@ -1976,6 +2130,9 @@ app.post('/api/queue/qc', (req, res) => {
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('queue:qc', snapshot);
+    if (approved) {
+      triggerWhatsAppAgentDispatchAsync('queue_qc_approved', resolveRequestOrigin(req));
+    }
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);
@@ -2205,6 +2362,8 @@ app.get('/api/backup/export', (req, res) => {
         : rawIncludePhotos === 'false' || rawIncludePhotos === '0'
           ? false
           : undefined;
+    const rawForceAll = String(req.query.forceAll ?? '').trim().toLowerCase();
+    const forceAll = rawForceAll === 'true' || rawForceAll === '1';
     const rawMode = String(req.query.photoMode ?? '').trim().toUpperCase();
     const photoResolutionMode =
       rawMode === 'ALL_VARIANTS' || rawMode === 'ORIGINAL_ONLY' || rawMode === 'MEDIUM_COMPACT'
@@ -2213,6 +2372,7 @@ app.get('/api/backup/export', (req, res) => {
     const backup = queueEngine.exportPortableBackup(actorIdFromReq(req), {
       includePhotos,
       photoResolutionMode,
+      forceAll,
     });
     res.json(backup);
   } catch (err) {
@@ -2658,6 +2818,278 @@ app.post('/api/system-architecture/ai-research', async (req, res) => {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Gagal menyusun riset arsitektur dan alur kerja AI.';
     res.status(500).json({ error: message });
+  }
+});
+
+// =========================================================================
+// WHATSAPP BUSINESS AUTO-AGENT (META CLOUD API)
+// =========================================================================
+
+function resolveRequestOrigin(req: Request): string {
+  const host = (req.header('x-forwarded-host') || req.header('host') || '').split(',')[0].trim();
+  const proto = (req.header('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  if (host) {
+    lastKnownPublicOrigin = `${proto}://${host}`;
+    return lastKnownPublicOrigin;
+  }
+  return lastKnownPublicOrigin || (process.env.VITE_SERVER_URL || 'https://reshoesbanjarbaru.ai.studio');
+}
+
+function requireManagerSession(req: Request, res: Response): SessionPayload | null {
+  const session = (req as AuthenticatedRequest).authSession;
+  if (!session || (session.role !== 'OWNER' && session.role !== 'ADMIN' && !session.isOwnerSession)) {
+    res.status(403).json({
+      error: 'Akses ditolak: Pengaturan Agent WhatsApp Business khusus untuk Admin / Owner.',
+      code: 'FORBIDDEN_MANAGER_ONLY',
+    });
+    return null;
+  }
+  return session;
+}
+
+const waDispatchInFlight = new Set<string>();
+let waAutoScanRunning = false;
+
+async function dispatchSingleOrderWhatsApp(params: {
+  orderId: string;
+  trackingBaseUrl?: string | null;
+  forceResend?: boolean;
+  dryRun?: boolean;
+  actorId?: string | null;
+  actorName?: string | null;
+}): Promise<{
+  orderId: string;
+  orderNumber: string;
+  outcome: 'SENT' | 'DRY_RUN' | 'SKIPPED_ALREADY_SENT' | 'SKIPPED_INVALID_PHONE' | 'SKIPPED_UNCONFIGURED' | 'FAILED';
+  errorMessage?: string | null;
+  providerMessageId?: string | null;
+}> {
+  const payload = queueEngine.buildOrderWhatsAppPayload(params.orderId, params.trackingBaseUrl);
+  if (!payload) {
+    return {
+      orderId: params.orderId,
+      orderNumber: params.orderId,
+      outcome: 'FAILED',
+      errorMessage: 'Order tidak ditemukan.',
+    };
+  }
+  if (payload.alreadySent && !params.forceResend && !params.dryRun) {
+    return {
+      orderId: payload.order.id,
+      orderNumber: payload.order.orderNumber,
+      outcome: 'SKIPPED_ALREADY_SENT',
+    };
+  }
+  if (!payload.normalizedPhone) {
+    return {
+      orderId: payload.order.id,
+      orderNumber: payload.order.orderNumber,
+      outcome: 'SKIPPED_INVALID_PHONE',
+      errorMessage: `Nomor WhatsApp pelanggan tidak valid (${payload.recipientPhone || 'kosong'}).`,
+    };
+  }
+  if (params.dryRun) {
+    return {
+      orderId: payload.order.id,
+      orderNumber: payload.order.orderNumber,
+      outcome: 'DRY_RUN',
+    };
+  }
+  if (waDispatchInFlight.has(payload.order.id)) {
+    return {
+      orderId: payload.order.id,
+      orderNumber: payload.order.orderNumber,
+      outcome: 'SKIPPED_ALREADY_SENT',
+    };
+  }
+
+  waDispatchInFlight.add(payload.order.id);
+  try {
+    const sendRes = await sendWhatsAppCloudMessage({
+      toPhone: payload.normalizedPhone,
+      bodyText: payload.messageBody,
+      orderNumber: payload.order.orderNumber,
+      customerName: payload.customerName,
+      billingSummary: payload.billingSummary,
+      trackingUrl: payload.trackingUrl,
+      config: payload.config,
+    });
+
+    const mappedStatus =
+      sendRes.outcome === 'SENT'
+        ? 'SENT_AUTO'
+        : sendRes.outcome === 'SKIPPED_UNCONFIGURED'
+          ? 'SKIPPED_UNCONFIGURED'
+          : 'FAILED_AUTO';
+
+    const recorded = queueEngine.recordAutoWhatsAppAttempt({
+      orderId: payload.order.id,
+      orderNumber: payload.order.orderNumber,
+      recipientPhone: payload.normalizedPhone,
+      messageBody: payload.messageBody,
+      status: mappedStatus,
+      providerMessageId: sendRes.providerMessageId,
+      providerStatus: sendRes.providerStatus,
+      errorMessage: sendRes.errorMessage,
+      isResend: Boolean(params.forceResend),
+      actorId: params.actorId,
+      actorName: params.actorName,
+    });
+    broadcastSnapshot('whatsapp:agent_updated', recorded.snapshot);
+
+    return {
+      orderId: payload.order.id,
+      orderNumber: payload.order.orderNumber,
+      outcome: sendRes.outcome,
+      errorMessage: sendRes.errorMessage,
+      providerMessageId: sendRes.providerMessageId,
+    };
+  } finally {
+    waDispatchInFlight.delete(payload.order.id);
+  }
+}
+
+function triggerWhatsAppAgentDispatchAsync(_reason: string, trackingBaseUrl?: string | null): void {
+  const cfg = queueEngine.getWhatsAppAgentConfig();
+  if (!cfg.enabled || !cfg.autoSendOnAllCompleted) return;
+  if (waAutoScanRunning) return;
+  waAutoScanRunning = true;
+  setImmediate(async () => {
+    try {
+      const candidateIds = queueEngine.getWhatsAppAgentCandidateOrderIds(false);
+      for (const orderId of candidateIds) {
+        await dispatchSingleOrderWhatsApp({
+          orderId,
+          trackingBaseUrl,
+          forceResend: false,
+          actorId: 'wa_business_agent',
+          actorName: 'Agent WA Business',
+        });
+      }
+    } catch (err) {
+      console.error('[WA-Agent] Auto dispatch error:', err instanceof Error ? err.message : err);
+    } finally {
+      waAutoScanRunning = false;
+    }
+  });
+}
+
+app.get('/api/whatsapp-agent/status', (req, res) => {
+  const session = requireManagerSession(req, res);
+  if (!session) return;
+  try {
+    const overview = queueEngine.getWhatsAppAgentOverview(
+      actorIdFromReq(req),
+      resolveRequestOrigin(req),
+    );
+    res.json({
+      ...overview,
+      env: getWhatsAppAgentEnvStatus(),
+      webhookPath: '/api/webhooks/whatsapp',
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.put('/api/whatsapp-agent/config', (req, res) => {
+  const session = requireManagerSession(req, res);
+  if (!session) return;
+  try {
+    const body = (req.body as Record<string, unknown>) ?? {};
+    const { config, snapshot } = queueEngine.updateWhatsAppAgentConfig(actorIdFromReq(req), {
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      autoSendOnAllCompleted:
+        typeof body.autoSendOnAllCompleted === 'boolean' ? body.autoSendOnAllCompleted : undefined,
+      autoReplyInbound:
+        typeof body.autoReplyInbound === 'boolean' ? body.autoReplyInbound : undefined,
+      sendToPartners: typeof body.sendToPartners === 'boolean' ? body.sendToPartners : undefined,
+      templateKey: typeof body.templateKey === 'string' ? (body.templateKey as WhatsAppTemplateKey) : undefined,
+      useMetaTemplate: typeof body.useMetaTemplate === 'boolean' ? body.useMetaTemplate : undefined,
+      metaTemplateName: typeof body.metaTemplateName === 'string' ? body.metaTemplateName : undefined,
+      metaTemplateLanguage:
+        typeof body.metaTemplateLanguage === 'string' ? body.metaTemplateLanguage : undefined,
+      shopNameOverride: typeof body.shopNameOverride === 'string' ? body.shopNameOverride : undefined,
+    });
+    broadcastSnapshot('whatsapp:agent_updated', snapshot);
+    res.json({
+      config,
+      env: getWhatsAppAgentEnvStatus(),
+      snapshot,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.get('/api/partners/:id/portal-link', (req, res) => {
+  const session = requireManagerSession(req, res);
+  if (!session) return;
+  try {
+    const partnerId = String(req.params.id || '').trim();
+    const exists = queueEngine.getPublicPartnerPortal(partnerId);
+    if (!exists) {
+      res.status(404).json({ error: 'Mitra tidak ditemukan.' });
+      return;
+    }
+    const token = createPartnerPortalToken(partnerId, SESSION_SECRET);
+    const origin = resolveRequestOrigin(req);
+    res.json({
+      partnerId,
+      partnerName: exists.partnerName,
+      url: `${origin}/?partner_portal=${encodeURIComponent(token)}`,
+    });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/whatsapp-agent/dispatch', async (req, res) => {
+  const session = requireManagerSession(req, res);
+  if (!session) return;
+  try {
+    const { orderId, forceResend, dryRun } = (req.body as {
+      orderId?: string;
+      forceResend?: boolean;
+      dryRun?: boolean;
+    }) ?? {};
+    const origin = resolveRequestOrigin(req);
+    const actorId = actorIdFromReq(req) ?? session.memberId;
+    const actorRow = queueEngine
+      .getFullSnapshot()
+      .members.find((m) => m.id === actorId);
+    const actorName = actorRow?.displayName || 'Admin';
+
+    const targetIds =
+      typeof orderId === 'string' && orderId.trim()
+        ? [orderId.trim()]
+        : queueEngine.getWhatsAppAgentCandidateOrderIds(true);
+
+    const results = [];
+    for (const id of targetIds) {
+      results.push(
+        await dispatchSingleOrderWhatsApp({
+          orderId: id,
+          trackingBaseUrl: origin,
+          forceResend: Boolean(forceResend),
+          dryRun: Boolean(dryRun),
+          actorId,
+          actorName,
+        }),
+      );
+    }
+
+    const overview = queueEngine.getWhatsAppAgentOverview(actorId, origin);
+    res.json({
+      results,
+      status: {
+        ...overview,
+        env: getWhatsAppAgentEnvStatus(),
+        webhookPath: '/api/webhooks/whatsapp',
+      },
+    });
+  } catch (err) {
+    handleRouteError(res, err);
   }
 });
 

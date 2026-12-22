@@ -49,6 +49,7 @@ import {
   AppRole,
   AppearanceMode,
   AuditLog,
+  BackupClientPreferences,
   BackupPhotoResolutionMode,
   BackupSettings,
   WAGE_POLICY_METHOD_LABELS,
@@ -143,10 +144,14 @@ export const AuditAndProfileScreen: React.FC = () => {
     photosCount?: number;
     mediaPayloadsCount?: number;
     photoResolutionMode?: string;
+    hasClientPreferences?: boolean;
+    hasSettings?: boolean;
     fileSizeMb?: string;
     raw: unknown;
+    clientPreferences?: BackupClientPreferences;
   } | null>(null);
   const [restoringDb, setRestoringDb] = useState(false);
+  const [exportingFullBackup, setExportingFullBackup] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [driveBackingUp, setDriveBackingUp] = useState(false);
   const [driveBackupModalOpen, setDriveBackupModalOpen] = useState(false);
@@ -333,25 +338,118 @@ export const AuditAndProfileScreen: React.FC = () => {
     }
   };
 
-  const handleDownloadBackup = async () => {
-    const res = await exportDatabaseBackup({
-      includePhotos: backupSettings.includeAllPhotos,
-      photoResolutionMode: backupSettings.photoResolutionMode,
-    });
-    if (!res.ok || !res.backup) return;
-    const jsonText = JSON.stringify(res.backup);
+  const collectClientPreferences = (): BackupClientPreferences => {
+    const readJson = <T,>(key: string): T | null => {
+      try {
+        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+        return raw ? (JSON.parse(raw) as T) : null;
+      } catch {
+        return null;
+      }
+    };
+    const readStr = (key: string): string | null => {
+      try {
+        return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+      } catch {
+        return null;
+      }
+    };
+    const focusRaw = readStr('reshoes_nav_focus_mode_v1');
+    return {
+      appearanceMode: state.appearanceMode,
+      uiPrefs: readJson<Record<string, unknown>>('reshoes_ui_prefs_v1'),
+      sidebarGroups: readJson<Record<string, boolean>>('reshoes_sidebar_groups_v1'),
+      navFocusMode: focusRaw === '1' ? true : focusRaw === '0' ? false : null,
+      serverUrl: readStr('reshoes_server_url'),
+      exportedFrom: isStandaloneApp ? 'ANDROID_APK' : 'WEB',
+    };
+  };
+
+  const applyClientPreferences = (prefs: BackupClientPreferences | undefined) => {
+    if (!prefs || typeof prefs !== 'object') return;
+    try {
+      if (prefs.appearanceMode === 'light' || prefs.appearanceMode === 'dark' || prefs.appearanceMode === 'system') {
+        setAppearanceMode(prefs.appearanceMode);
+      }
+      if (prefs.uiPrefs && typeof prefs.uiPrefs === 'object') {
+        localStorage.setItem('reshoes_ui_prefs_v1', JSON.stringify(prefs.uiPrefs));
+      }
+      if (prefs.sidebarGroups && typeof prefs.sidebarGroups === 'object') {
+        localStorage.setItem('reshoes_sidebar_groups_v1', JSON.stringify(prefs.sidebarGroups));
+      }
+      if (typeof prefs.navFocusMode === 'boolean') {
+        localStorage.setItem('reshoes_nav_focus_mode_v1', prefs.navFocusMode ? '1' : '0');
+      }
+      if (typeof prefs.serverUrl === 'string' && prefs.serverUrl.trim()) {
+        setServerUrl(prefs.serverUrl.trim());
+      }
+    } catch {
+      // Ignore storage errors on restricted webviews
+    }
+  };
+
+  const triggerJsonDownload = (payload: unknown, fileName: string) => {
+    const jsonText = JSON.stringify(payload);
     const blob = new Blob([jsonText], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
-    const stamp = new Date().toISOString().slice(0, 10);
-    const suffix = backupSettings.includeAllPhotos ? 'full-photos' : 'data-only';
     const link = document.createElement('a');
     link.href = url;
-    link.download = `reshoes-backup-${suffix}-${stamp}.json`;
+    link.download = fileName;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-    void handleRefreshDbInfo();
+  };
+
+  const handleDownloadFullCompleteBackup = async () => {
+    setExportingFullBackup(true);
+    try {
+      const res = await exportDatabaseBackup({
+        forceAll: true,
+        includePhotos: true,
+        photoResolutionMode: 'ALL_VARIANTS',
+      });
+      if (!res.ok || !res.backup) return;
+      const base =
+        res.backup && typeof res.backup === 'object'
+          ? (res.backup as Record<string, unknown>)
+          : { data: res.backup };
+      const fullPackage = {
+        ...base,
+        backupKind: 'RESHOES_FULL_COMPLETE_BACKUP',
+        clientPreferences: collectClientPreferences(),
+      };
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+      triggerJsonDownload(fullPackage, `reshoes-backup-SEMUA-${stamp}.json`);
+      void handleRefreshDbInfo();
+    } finally {
+      setExportingFullBackup(false);
+    }
+  };
+
+  const handleDownloadBackup = async () => {
+    setExportingFullBackup(true);
+    try {
+      const res = await exportDatabaseBackup({
+        includePhotos: backupSettings.includeAllPhotos,
+        photoResolutionMode: backupSettings.photoResolutionMode,
+      });
+      if (!res.ok || !res.backup) return;
+      const base =
+        res.backup && typeof res.backup === 'object'
+          ? (res.backup as Record<string, unknown>)
+          : { data: res.backup };
+      const fullPackage = {
+        ...base,
+        clientPreferences: collectClientPreferences(),
+      };
+      const stamp = new Date().toISOString().slice(0, 10);
+      const suffix = backupSettings.includeAllPhotos ? 'full-photos' : 'data-only';
+      triggerJsonDownload(fullPackage, `reshoes-backup-${suffix}-${stamp}.json`);
+      void handleRefreshDbInfo();
+    } finally {
+      setExportingFullBackup(false);
+    }
   };
 
   const handleCreateCheckpoint = async () => {
@@ -424,6 +522,8 @@ export const AuditAndProfileScreen: React.FC = () => {
     photosCount: number;
     mediaPayloadsCount: number;
     photoResolutionMode?: string;
+    hasSettings?: boolean;
+    clientPreferences?: BackupClientPreferences;
   } | null => {
     const countSnapshotPhotos = (snap: Record<string, unknown>, mediaList: unknown[]): number => {
       const manifestObj = snap.backupManifest as { photoInventory?: { totalPhotosCount?: number } } | undefined;
@@ -474,6 +574,10 @@ export const AuditAndProfileScreen: React.FC = () => {
             obj.backupManifest && typeof obj.backupManifest === 'object'
               ? (obj.backupManifest as Record<string, unknown>)
               : undefined;
+          const clientPrefs =
+            obj.clientPreferences && typeof obj.clientPreferences === 'object'
+              ? (obj.clientPreferences as BackupClientPreferences)
+              : undefined;
           return {
             normalized: {
               ...obj,
@@ -487,6 +591,8 @@ export const AuditAndProfileScreen: React.FC = () => {
             photosCount: countSnapshotPhotos(snap, mediaList),
             mediaPayloadsCount: mediaList.length,
             photoResolutionMode: typeof manifest?.photoResolutionMode === 'string' ? manifest.photoResolutionMode : undefined,
+            hasSettings: Boolean(snap.settings && typeof snap.settings === 'object'),
+            clientPreferences: clientPrefs,
           };
         }
       }
@@ -576,6 +682,9 @@ export const AuditAndProfileScreen: React.FC = () => {
         photosCount: extracted.photosCount,
         mediaPayloadsCount: extracted.mediaPayloadsCount,
         photoResolutionMode: extracted.photoResolutionMode,
+        hasSettings: extracted.hasSettings,
+        hasClientPreferences: Boolean(extracted.clientPreferences),
+        clientPreferences: extracted.clientPreferences,
         fileSizeMb: `${(file.size / (1024 * 1024)).toFixed(2)} MB`,
         raw: extracted.normalized,
       });
@@ -1301,6 +1410,91 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
               </div>
             )}
+
+            {/* 1-Klik Backup Semua Data, Foto, Settingan & Preferensi */}
+            <div className="space-y-3 rounded-2xl border border-[var(--primary)]/25 bg-[var(--primary-tint)]/35 p-3.5 dark:bg-[var(--surface-secondary)]">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h4 className="text-sm font-extrabold text-[var(--text-primary)]">
+                      Backup Semua Data (Termasuk Foto &amp; Settingan)
+                    </h4>
+                    <StatusBadge label="1-Klik Lengkap" tone="success" />
+                  </div>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Mencadangkan seluruh data transaksi, semua foto &amp; lampiran kualitas penuh, settingan workshop, printer, template WA, akun &amp; PIN, HRIS, Kas Dapur, SOP, serta tema/preferensi aplikasi dalam 1 file.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2">
+                  <div className="font-bold text-[var(--text-primary)]">Order &amp; Produksi</div>
+                  <div className="font-mono-num text-[var(--text-muted)]">
+                    {state.orders.length} order · {state.shoes.length} sepatu · {state.customers.length} pelanggan
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2">
+                  <div className="font-bold text-[var(--text-primary)]">Keuangan &amp; Tim</div>
+                  <div className="font-mono-num text-[var(--text-muted)]">
+                    {state.operatingExpenses.length} OPEX · {state.payrollPayments.length} gaji · {state.members.length} akun
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2">
+                  <div className="font-bold text-[var(--text-primary)]">HRIS, Kas &amp; SOP</div>
+                  <div className="font-mono-num text-[var(--text-muted)]">
+                    {(state.attendanceRecords || []).length} absen · {(state.sopDocuments || []).length} SOP · {state.whatsappTemplates.length} WA
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2">
+                  <div className="font-bold text-[var(--text-primary)]">Semua Foto &amp; Bukti</div>
+                  <div className="font-mono-num text-[var(--text-muted)]">
+                    {dbInfo?.photoInventory
+                      ? `${dbInfo.photoInventory.totalPhotosCount} foto (${formatBytesLabel(dbInfo.photoInventory.estimatedTotalBytes)})`
+                      : 'Order, kerja, struk, selfie'}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2">
+                  <div className="font-bold text-[var(--text-primary)]">Settingan &amp; Tarif</div>
+                  <div className="text-[var(--text-muted)]">Workshop, printer, target, katalog</div>
+                </div>
+                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-2">
+                  <div className="font-bold text-[var(--text-primary)]">Preferensi UI &amp; PIN</div>
+                  <div className="text-[var(--text-muted)]">Tema, menu, server APK, hash PIN</div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  data-rn-haptic="medium"
+                  disabled={exportingFullBackup}
+                  onClick={() => void handleDownloadFullCompleteBackup()}
+                  className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-extrabold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60 sm:flex-initial"
+                >
+                  <Download className={`h-4 w-4 shrink-0 ${exportingFullBackup ? 'animate-bounce' : ''}`} />
+                  <span>{exportingFullBackup ? 'Menyiapkan Backup...' : 'Backup Semua (.json)'}</span>
+                </button>
+                <button
+                  type="button"
+                  data-rn-haptic="light"
+                  onClick={() => restoreInputRef.current?.click()}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-4 py-2.5 text-xs font-bold text-[var(--text-primary)] hover:bg-[var(--surface-secondary)]"
+                >
+                  <Upload className="h-4 w-4 shrink-0" />
+                  <span>Pulihkan Semua (.json)</span>
+                </button>
+                <button
+                  type="button"
+                  data-rn-haptic="light"
+                  onClick={() => void handleCreateCheckpoint()}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-secondary)]"
+                >
+                  <Database className="h-4 w-4 shrink-0 text-[var(--success)]" />
+                  <span>Simpan Checkpoint Server</span>
+                </button>
+              </div>
+            </div>
 
             {/* Settingan Backup & Semua Foto (Tanpa Terkecuali) */}
             <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
@@ -2223,6 +2417,18 @@ export const AuditAndProfileScreen: React.FC = () => {
                     : ''}
                 </>
               )}
+              {(pendingRestorePayload.hasSettings || pendingRestorePayload.hasClientPreferences) && (
+                <>
+                  {' · '}
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    {pendingRestorePayload.hasSettings && pendingRestorePayload.hasClientPreferences
+                      ? 'Termasuk settingan & preferensi UI'
+                      : pendingRestorePayload.hasSettings
+                        ? 'Termasuk settingan sistem'
+                        : 'Termasuk preferensi UI'}
+                  </span>
+                </>
+              )}
               . Server akan membuat backup pengaman otomatis sebelum memulihkan data ini.
             </p>
             {restoreError && (
@@ -2248,9 +2454,13 @@ export const AuditAndProfileScreen: React.FC = () => {
                 onClick={async () => {
                   setRestoreError(null);
                   setRestoringDb(true);
+                  const prefsToApply = pendingRestorePayload.clientPreferences;
                   const res = await restoreDatabaseBackup(pendingRestorePayload.raw);
                   setRestoringDb(false);
                   if (res.ok) {
+                    if (prefsToApply) {
+                      applyClientPreferences(prefsToApply);
+                    }
                     setPendingRestorePayload(null);
                     setRestoreError(null);
                     void handleRefreshDbInfo();

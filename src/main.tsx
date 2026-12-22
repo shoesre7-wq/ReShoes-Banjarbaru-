@@ -10,12 +10,33 @@ const PublicOrderTrackingScreen = lazy(() =>
   }))
 );
 
-const trackOrderParam =
-  typeof window !== 'undefined'
-    ? (new URLSearchParams(window.location.search).get('track') ?? '').trim()
-    : '';
+const PublicPartnerPortalScreen = lazy(() =>
+  import('./screens/PublicPartnerPortalScreen').then((m) => ({
+    default: m.PublicPartnerPortalScreen,
+  }))
+);
 
-if (typeof window !== 'undefined' && import.meta.env.PROD && !trackOrderParam) {
+const trackOrderParam = (() => {
+  if (typeof window === 'undefined') return '';
+  const fromQuery = (new URLSearchParams(window.location.search).get('track') ?? '').trim();
+  if (fromQuery) return fromQuery;
+  const pathMatch = window.location.pathname.match(/^\/track\/([^/?#]+)/i);
+  if (pathMatch?.[1]) {
+    try {
+      return decodeURIComponent(pathMatch[1]).trim();
+    } catch {
+      return pathMatch[1].trim();
+    }
+  }
+  return '';
+})();
+
+const partnerPortalToken = (() => {
+  if (typeof window === 'undefined') return '';
+  return (new URLSearchParams(window.location.search).get('partner_portal') ?? '').trim();
+})();
+
+if (typeof window !== 'undefined' && import.meta.env.PROD && !trackOrderParam && !partnerPortalToken) {
   const host = window.location.hostname;
   const isNativeShell =
     host === 'appassets.androidplatform.net' ||
@@ -28,7 +49,17 @@ if (typeof window !== 'undefined' && import.meta.env.PROD && !trackOrderParam) {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {trackOrderParam ? (
+    {partnerPortalToken ? (
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-[#F4F6F7] text-xs font-semibold text-[#667887]">
+            Memuat portal mitra...
+          </div>
+        }
+      >
+        <PublicPartnerPortalScreen token={partnerPortalToken} />
+      </Suspense>
+    ) : trackOrderParam ? (
       <Suspense
         fallback={
           <div className="flex min-h-screen items-center justify-center bg-[#F4F6F7] text-xs font-semibold text-[#667887]">

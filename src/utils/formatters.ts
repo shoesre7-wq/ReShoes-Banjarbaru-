@@ -416,7 +416,8 @@ export function buildReceiptWhatsAppMessage(
     : shoes
         .map((s) => {
           const modelPart = s.model ? ` ${s.model}` : '';
-          return `• ${s.shoeCode} (${s.brand}${modelPart}) - ${s.serviceName}: ${formatRupiah(s.posPriceRp)}`;
+          const priceTxt = order.pricePending || s.pricePending ? 'Belum Ditentukan' : formatRupiah(s.posPriceRp);
+          return `• ${s.shoeCode} (${s.brand}${modelPart}) - ${s.serviceName}: ${priceTxt}`;
         })
         .join('\n');
 
@@ -426,8 +427,10 @@ export function buildReceiptWhatsAppMessage(
     nama_pelanggan: order.customerName || 'Pelanggan',
     nomor_order: order.orderNumber,
     tanggal_order: formatDateTime(order.createdAt),
-    total_transaksi: formatRupiah(order.totalBillRp),
-    status_pembayaran: ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus] ?? order.paymentStatus,
+    total_transaksi: order.pricePending ? 'Belum Ditentukan' : formatRupiah(order.totalBillRp),
+    status_pembayaran: order.pricePending
+      ? 'Harga Belum Ditentukan'
+      : ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus] ?? order.paymentStatus,
     daftar_layanan: serviceSummary,
   });
 }
@@ -500,26 +503,33 @@ export function buildPlainTextReceipt(
       lines.push(`${qLabel}${s.shoeCode} • ${s.brand}${s.model ? ` ${s.model}` : ''}`);
       if (s.serviceLines && s.serviceLines.length > 1) {
         s.serviceLines.forEach((line, lIdx) => {
-          lines.push(`  ${lIdx + 1}. ${line.catalogDisplayName}: ${formatRupiah(line.posPriceRp)}`);
+          const linePriceTxt = order.pricePending || s.pricePending ? 'Belum Ditentukan' : formatRupiah(line.posPriceRp);
+          lines.push(`  ${lIdx + 1}. ${line.catalogDisplayName}: ${linePriceTxt}`);
         });
-        lines.push(`  Total Pasang: ${formatRupiah(s.posPriceRp)}`);
+        lines.push(`  Total Pasang: ${order.pricePending || s.pricePending ? 'Belum Ditentukan' : formatRupiah(s.posPriceRp)}`);
       } else {
         lines.push(`  ${s.serviceName}`);
-        lines.push(`  Harga: ${formatRupiah(s.posPriceRp)}`);
+        lines.push(`  Harga: ${order.pricePending || s.pricePending ? 'Belum Ditentukan' : formatRupiah(s.posPriceRp)}`);
       }
     });
   }
   lines.push(divider);
-  lines.push(`Subtotal   : ${formatRupiah(order.posSubtotalRp)}`);
-  if (order.expressFeeRp > 0) lines.push(`Express    : ${formatRupiah(order.expressFeeRp)}`);
-  if (order.deliveryFeeRp > 0) lines.push(`Antar/Jmpt : ${formatRupiah(order.deliveryFeeRp)}`);
-  if (order.discountRp > 0) lines.push(`Diskon     : -${formatRupiah(order.discountRp)}`);
-  lines.push(`TOTAL      : ${formatRupiah(order.totalBillRp)}`);
-  lines.push(`DP Awal    : ${formatRupiah(order.downPaymentRp)}`);
-  lines.push(`Dibayar    : ${formatRupiah(order.amountPaidRp)} (${order.paymentMethod || 'Tunai'})`);
-  const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
-  lines.push(`Sisa       : ${formatRupiah(remaining)}`);
-  lines.push(`Status     : ${ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus]}`);
+  if (order.pricePending) {
+    lines.push('Subtotal   : Belum Ditentukan');
+    lines.push('TOTAL      : Belum Ditentukan');
+    lines.push('Status     : Harga Belum Ditentukan');
+  } else {
+    lines.push(`Subtotal   : ${formatRupiah(order.posSubtotalRp)}`);
+    if (order.expressFeeRp > 0) lines.push(`Express    : ${formatRupiah(order.expressFeeRp)}`);
+    if (order.deliveryFeeRp > 0) lines.push(`Antar/Jmpt : ${formatRupiah(order.deliveryFeeRp)}`);
+    if (order.discountRp > 0) lines.push(`Diskon     : -${formatRupiah(order.discountRp)}`);
+    lines.push(`TOTAL      : ${formatRupiah(order.totalBillRp)}`);
+    lines.push(`DP Awal    : ${formatRupiah(order.downPaymentRp)}`);
+    lines.push(`Dibayar    : ${formatRupiah(order.amountPaidRp)} (${order.paymentMethod || 'Tunai'})`);
+    const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
+    lines.push(`Sisa       : ${formatRupiah(remaining)}`);
+    lines.push(`Status     : ${ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus]}`);
+  }
   if (settings.policyNotes) {
     lines.push(divider);
     lines.push(settings.policyNotes);
@@ -561,14 +571,19 @@ export function buildPartnerDocumentText(params: {
     lines.push(
       `${idx + 1}. [${s.queueCode || s.shoeCode}] ${s.shoeCode} | ${s.brand} ${s.model || ''} (${s.color || '-'})`
     );
-    lines.push(`   Layanan: ${s.serviceName} -> ${formatRupiah(s.posPriceRp)}`);
+    lines.push(`   Layanan: ${s.serviceName} -> ${order.pricePending || s.pricePending ? 'Belum Ditentukan' : formatRupiah(s.posPriceRp)}`);
   });
   lines.push('------------------------------------------');
-  lines.push(`Total Tagihan    : ${formatRupiah(order.totalBillRp)}`);
-  lines.push(`DP Tercatat      : ${formatRupiah(order.downPaymentRp)}`);
-  lines.push(`Uang Diterima    : ${formatRupiah(actualCash)}`);
-  lines.push(`Sisa Tagihan     : ${formatRupiah(remaining)}`);
-  lines.push(`Status Pembayaran: ${ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus]}`);
+  if (order.pricePending) {
+    lines.push('Total Tagihan    : Belum Ditentukan');
+    lines.push('Status Pembayaran: Harga Belum Ditentukan');
+  } else {
+    lines.push(`Total Tagihan    : ${formatRupiah(order.totalBillRp)}`);
+    lines.push(`DP Tercatat      : ${formatRupiah(order.downPaymentRp)}`);
+    lines.push(`Uang Diterima    : ${formatRupiah(actualCash)}`);
+    lines.push(`Sisa Tagihan     : ${formatRupiah(remaining)}`);
+    lines.push(`Status Pembayaran: ${ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus]}`);
+  }
   if (docType === 'KWITANSI') {
     lines.push('------------------------------------------');
     lines.push('KWITANSI INI MENCERMINKAN UANG YANG BENAR-BENAR DITERIMA:');
@@ -1337,5 +1352,114 @@ export function computeStageWagesForTemplateLine(params: {
     serviceLinePriceRp: safePrice,
   }));
 }
+
+export const PUBLIC_TRACKING_FALLBACK_URL = 'https://reshoesbanjarbaru.ai.studio';
+
+export function buildOrderTrackingUrl(orderNumber: string): string {
+  const encoded = encodeURIComponent(orderNumber.trim());
+  if (typeof window === 'undefined') {
+    return `${PUBLIC_TRACKING_FALLBACK_URL}/?track=${encoded}`;
+  }
+  const win = window as unknown as { __RESHOES_NATIVE_APK__?: boolean };
+  const host = window.location.hostname;
+  const isNative =
+    host === 'appassets.androidplatform.net' ||
+    window.location.protocol === 'file:' ||
+    Boolean(win.__RESHOES_NATIVE_APK__);
+  const isPrivateDevPreview = host.startsWith('ais-dev-');
+  const base = isNative
+    ? (import.meta.env.VITE_SERVER_URL || PUBLIC_TRACKING_FALLBACK_URL).trim().replace(/\/+$/, '')
+    : isPrivateDevPreview
+      ? PUBLIC_TRACKING_FALLBACK_URL
+      : window.location.origin.replace(/\/+$/, '');
+  return `${base}/?track=${encoded}`;
+}
+
+export function buildPickupReadyWhatsAppMessage(
+  order: Order,
+  shoes: Shoe[],
+  shopName = 'ReShoes Banjarbaru'
+): string {
+  const trackingUrl = buildOrderTrackingUrl(order.orderNumber);
+  const remainingRp = Math.max(0, (order.totalBillRp || 0) - (order.amountPaidRp || 0));
+  const doneCount = shoes.filter((s) => s.status === 'COMPLETED').length;
+  const totalPairs = order.totalShoes || shoes.length;
+  const allCompleted = order.status === 'COMPLETED' || (totalPairs > 0 && doneCount >= totalPairs);
+  const shoeLines = shoes
+    .slice(0, 5)
+    .map((s) => {
+      const modelPart = s.model ? ` ${s.model}` : '';
+      return `• ${s.brand}${modelPart} (${s.serviceName})`;
+    })
+    .join('\n');
+  const extraLine = shoes.length > 5 ? `\n• +${shoes.length - 5} pasang lainnya` : '';
+
+  const billingLines = order.pricePending
+    ? ['Status Harga: *BELUM DITENTUKAN* (akan dikonfirmasi lebih lanjut)']
+    : remainingRp > 0
+      ? [
+          `Total Tagihan: ${formatRupiah(order.totalBillRp)}`,
+          `Sudah Dibayar: ${formatRupiah(order.amountPaidRp)}`,
+          `*Sisa Tagihan: ${formatRupiah(remainingRp)}*`,
+        ]
+      : ['Status Pembayaran: *LUNAS*'];
+
+  const headerLine = allCompleted
+    ? `Kabar baik! Sepatu pesanan *${order.orderNumber}* di ${shopName} sudah *SELESAI & SIAP DIAMBIL*.`
+    : `Pengingat pesanan *${order.orderNumber}* di ${shopName} (${doneCount}/${totalPairs} selesai):`;
+
+  return [
+    `Halo Kak ${order.partnerName || order.customerName},`,
+    headerLine,
+    shoeLines ? `\nRingkasan layanan:\n${shoeLines}${extraLine}` : '',
+    '',
+    ...billingLines,
+    '',
+    'Cek progres & detail status sepatu:',
+    trackingUrl,
+    '',
+    'Terima kasih!',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export type OrdersQuickFilterPreset = 'ALL' | 'READY_PICKUP' | 'UNPAID' | 'PRICE_PENDING' | 'OPEN' | 'IN_PROGRESS';
+
+const PENDING_ORDERS_FILTER_KEY = 'reshoes_pending_orders_filter_v1';
+
+export function setPendingOrdersFilter(preset: OrdersQuickFilterPreset): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(PENDING_ORDERS_FILTER_KEY, preset);
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+export function consumePendingOrdersFilter(): OrdersQuickFilterPreset | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_ORDERS_FILTER_KEY);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(PENDING_ORDERS_FILTER_KEY);
+    if (
+      raw === 'ALL' ||
+      raw === 'READY_PICKUP' ||
+      raw === 'UNPAID' ||
+      raw === 'PRICE_PENDING' ||
+      raw === 'OPEN' ||
+      raw === 'IN_PROGRESS'
+    ) {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 
 

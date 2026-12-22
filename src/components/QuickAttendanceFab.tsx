@@ -258,9 +258,10 @@ export const QuickAttendanceFab: React.FC = () => {
   return (
     <>
       {/* Static pinned quick attendance trigger on the initial home screen */}
-      <div className="no-print fixed bottom-[calc(3.6rem+env(safe-area-inset-bottom))] left-2.5 right-2.5 z-30 lg:bottom-6 lg:left-auto lg:right-6 lg:w-auto">
+      <div className="rn-fab-enter no-print fixed bottom-[calc(3.6rem+env(safe-area-inset-bottom))] left-2.5 right-2.5 z-30 lg:bottom-6 lg:left-auto lg:right-6 lg:w-auto">
         <button
           type="button"
+          data-rn-haptic="medium"
           onClick={handleOpenModal}
           className={`flex w-full items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 text-left shadow-xl transition-transform active:scale-[0.99] lg:min-w-[270px] ${
             isCompletedToday

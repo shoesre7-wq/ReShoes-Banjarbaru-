@@ -23,12 +23,19 @@ import {
   resolveDriveSyncDirection,
 } from '../src/services/indexedDbVault.ts';
 import {
+  buildPartnerDocumentText,
+  buildPickupReadyWhatsAppMessage,
+  buildPlainTextReceipt,
   compareSnapshotFreshness,
   computeSnapshotFreshness,
   hasDurableSnapshotData,
   isCandidateSnapshotFresher,
   selectFreshestNonEmptyBackupCandidate,
 } from '../src/utils/formatters.ts';
+import {
+  buildMonthlyShoeProductionPdfBytes,
+  buildMonthlyShoeProductionReport,
+} from '../src/utils/reportExport.ts';
 import type { NewShoeInput, PersistedState, PosOrderBillingInput } from '../src/types/models.ts';
 
 const SAMPLE_PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -2330,6 +2337,44 @@ test('TEST 40: Settingan Backup & Semua Foto Tanpa Terkecuali: photo inventory, 
       } finally {
         chunkedEngine.close();
       }
+
+      // 8. forceAll overrides disabled backupSettings checkboxes & exports ALL categories + settings + dataCounts
+      const rSnapBefore = restoredEngine.getFullSnapshot();
+      restoredEngine.syncNonQueueCollections('acc_owner', {
+        settings: {
+          ...rSnapBefore.settings,
+          backupSettings: {
+            ...restoredEngine.getResolvedBackupSettings(),
+            includeAllPhotos: false,
+            includeOrderAndWorkPhotos: false,
+            includeFinanceReceipts: false,
+            includeKasDapurAttachments: false,
+            includeHrisAttendancePhotos: false,
+          },
+        },
+      });
+      const dataOnlyBackup = restoredEngine.exportPortableBackup('acc_owner', { includePhotos: false });
+      assert.equal(dataOnlyBackup.backupManifest.includePhotos, false);
+      assert.equal(dataOnlyBackup.backupManifest.categoriesIncluded.orderAndWorkPhotos, false);
+
+      // Data-only restore must NOT wipe existing media binaries
+      restoredEngine.restoreSystemBackupPayload(dataOnlyBackup, 'Test Data Only Safe Restore');
+      assert.ok(restoredEngine.getMediaBinaryForMember('acc_owner', orderPhotoId, 'ORIGINAL'));
+
+      const forcedFull = restoredEngine.exportPortableBackup('acc_owner', { forceAll: true });
+      assert.equal(forcedFull.backupManifest.forceAll, true);
+      assert.equal(forcedFull.backupManifest.includePhotos, true);
+      assert.equal(forcedFull.backupManifest.photoResolutionMode, 'ALL_VARIANTS');
+      assert.equal(forcedFull.backupManifest.categoriesIncluded.orderAndWorkPhotos, true);
+      assert.equal(forcedFull.backupManifest.categoriesIncluded.financeReceipts, true);
+      assert.equal(forcedFull.backupManifest.categoriesIncluded.kasDapurAttachments, true);
+      assert.equal(forcedFull.backupManifest.categoriesIncluded.hrisAttendancePhotos, true);
+      assert.ok(forcedFull.backupManifest.dataCounts && forcedFull.backupManifest.dataCounts.settingsIncluded);
+      assert.ok(forcedFull.mediaPayloads && forcedFull.mediaPayloads.length >= 2);
+      assert.equal(forcedFull.snapshot.payrollPayments[0].receiptImageDataUrl, PNG_A);
+      assert.equal(forcedFull.snapshot.operatingExpenses[0].receiptImageDataUrl, PNG_B);
+      assert.equal(forcedFull.snapshot.kasDapurAttachments[0].dataUrl, PNG_B);
+      assert.equal(forcedFull.snapshot.attendanceRecords[0].checkInPhotoDataUrl, PNG_A);
     } finally {
       restoredEngine.close();
     }
@@ -2338,6 +2383,411 @@ test('TEST 40: Settingan Backup & Semua Foto Tanpa Terkecuali: photo inventory, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('TEST 41: getPublicOrderTracking reads real SQLite orders, shoes, and work_assignments without exposing customer PII or prices', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Budi Rahasia',
+      customerPhone: '081234567890',
+      deadlineHours: 48,
+      shoes: [makeShoe('REGLUE', 'Nike Air Force')],
+      billing: makeBilling(100_000),
+      initialPhotos: [{ docType: 'BEFORE', dataUrl: SAMPLE_PHOTO, sizeBytes: 128 }],
+    });
+
+    const exact = engine.getPublicOrderTracking(created.order.orderNumber);
+    assert.ok(exact, 'Exact order number must resolve from SQLite tables');
+    assert.equal(exact.orderNumber, created.order.orderNumber);
+    assert.equal(exact.totalShoes, 1);
+    assert.equal(exact.completedShoes, 0);
+    assert.equal(exact.shoes.length, 1);
+    assert.equal(exact.shoes[0]?.brand, 'Nike Air Force');
+    assert.ok((exact.shoes[0]?.stages.length ?? 0) >= 1);
+
+    // Lowercase + optional '#' prefix + surrounding spaces must also resolve
+    const normalized = engine.getPublicOrderTracking(`  #${created.order.orderNumber.toLowerCase()}  `);
+    assert.ok(normalized);
+    assert.equal(normalized.orderNumber, created.order.orderNumber);
+
+    // Ensure zero PII, billing totals, or photo payloads leak into public tracking response
+    const serialized = JSON.stringify(exact);
+    assert.equal(serialized.includes('Budi Rahasia'), false);
+    assert.equal(serialized.includes('081234567890'), false);
+    assert.equal(serialized.includes('totalBillRp'), false);
+    assert.equal(serialized.includes('amountPaidRp'), false);
+    assert.equal(serialized.includes('data:image/'), false);
+
+    // Missing or invalid order numbers must safely return null
+    assert.equal(engine.getPublicOrderTracking('ORD-9999'), null);
+    assert.equal(engine.getPublicOrderTracking('   '), null);
+  } finally {
+    engine.close();
+  }
+});
+
+test('TEST 42: updateOrderDetails allows adding brand-new shoes into an existing or completed order and recalculates billing, queue, and customer totals', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    // 1. Create initial order with 1 pair and pay in full
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Rina Edit Tambah',
+      customerPhone: '081299998888',
+      deadlineDays: 3,
+      shoes: [makeShoe('DEEP_CLEAN', 'Nike')],
+      billing: makeBilling(120_000),
+    });
+
+    const firstShoe = created.shoes[0];
+    assert.equal(created.order.totalShoes, 1);
+    assert.equal(created.order.paymentStatus, 'PAID');
+
+    // Complete all stages of first shoe so order becomes COMPLETED
+    const firstStages = created.snapshot.assignments
+      .filter((a) => a.shoeId === firstShoe.id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    for (const stg of firstStages) {
+      const liveSnap = engine.getFullSnapshot();
+      const liveStg = liveSnap.assignments.find((a) => a.id === stg.id)!;
+      assert.equal(liveStg.status, 'READY');
+      engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: liveStg.id });
+      engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: liveStg.id });
+      completeWithRequiredPhotos(engine, 'acc_tek_01', liveStg.id, 'Selesai');
+      if (liveStg.requireQc) {
+        engine.qcDecision({ actorId: 'acc_admin', assignmentId: liveStg.id, approved: true, notes: 'OK' });
+      }
+    }
+
+    const beforeAddSnap = engine.getFullSnapshot();
+    const completedOrder = beforeAddSnap.orders.find((o) => o.id === created.order.id)!;
+    assert.equal(completedOrder.status, 'COMPLETED');
+
+    // 2. Reject blank brand on newShoes
+    assert.throws(
+      () =>
+        engine.updateOrderDetails('acc_admin', created.order.id, {
+          customerName: 'Rina Edit Tambah',
+          newShoes: [{ ...makeShoe('REGLUE', 'Adidas'), brand: '   ' }],
+        }),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'INVALID_SHOE'
+    );
+
+    // 3. Add a brand-new pair (Reglue Rp100.000) inside Edit Order
+    const addedShoeInput: NewShoeInput = {
+      ...makeShoe('REGLUE', 'New Balance'),
+      model: '550',
+      color: 'Green White',
+      posPriceRp: 100_000,
+      directMaterialCostRp: 20_000,
+    };
+    const afterAddSnap = engine.updateOrderDetails('acc_admin', created.order.id, {
+      customerName: 'Rina Edit Tambah',
+      customerPhone: '081299998888',
+      newShoes: [addedShoeInput],
+    });
+
+    const updatedOrder = afterAddSnap.orders.find((o) => o.id === created.order.id)!;
+    assert.equal(updatedOrder.totalShoes, 2, 'totalShoes harus bertambah menjadi 2');
+    assert.equal(updatedOrder.posSubtotalRp, 220_000);
+    assert.equal(updatedOrder.totalBillRp, 220_000);
+    assert.equal(updatedOrder.paymentStatus, 'DP', 'Karena sudah bayar 120rb dari total 220rb, status bayar berubah ke DP/sebagian');
+    assert.equal(updatedOrder.status, 'IN_PROGRESS', 'Order COMPLETED yang ditambah sepatu baru harus kembali aktif');
+
+    const orderShoes = afterAddSnap.shoes
+      .filter((s) => s.orderId === created.order.id)
+      .sort((a, b) => a.globalQueueSeq - b.globalQueueSeq);
+    assert.equal(orderShoes.length, 2);
+    assert.notEqual(orderShoes[0].shoeCode, orderShoes[1].shoeCode);
+    assert.equal(orderShoes[1].brand, 'New Balance');
+    assert.equal(orderShoes[1].status, 'WAITING');
+
+    const newShoeAssignments = afterAddSnap.assignments
+      .filter((a) => a.shoeId === orderShoes[1].id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    assert.ok(newShoeAssignments.length >= 2, 'Sepatu baru wajib memiliki tahapan antrean');
+    assert.equal(newShoeAssignments[0].status, 'READY', 'Tahap pertama sepatu baru harus masuk antrean READY');
+    assert.equal(newShoeAssignments[1].status, 'LOCKED', 'Tahap berikutnya tetap LOCKED');
+
+    const customer = afterAddSnap.customers.find((c) => c.id === updatedOrder.customerId)!;
+    assert.equal(customer.totalPairs, 2);
+    assert.equal(customer.totalSpentRp, 220_000);
+  } finally {
+    engine.close();
+  }
+});
+
+test('TEST 43: Monthly per-shoe & per-stage technician report and PDF bytes list every pair, technician team, and individual stage without truncation', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    const created = engine.createOrderWithShoes('acc_admin', {
+      customerName: 'Dian Workshop Audit',
+      deadlineDays: 3,
+      shoes: [
+        { ...makeShoe('REGLUE', 'Vans'), model: 'Sk8-Hi', color: 'Black' },
+        { ...makeShoe('DEEP_CLEAN', 'Converse'), model: 'Chuck 70', color: 'Cream' },
+      ],
+      billing: makeBilling(220_000),
+    });
+
+    const vansShoe = created.shoes[0];
+    const vansStages = created.snapshot.assignments
+      .filter((a) => a.shoeId === vansShoe.id)
+      .sort((a, b) => a.stageOrder - b.stageOrder);
+    assert.ok(vansStages.length >= 2);
+
+    // Stage 0 worked by Teknisi 1 (acc_tek_01), Stage 1 worked by Teknisi 4 (acc_tek_04, Multi-Service Specialist with REGLUE)
+    engine.claimStageTask({ actorId: 'acc_tek_01', assignmentId: vansStages[0].id });
+    engine.startStageTask({ actorId: 'acc_tek_01', assignmentId: vansStages[0].id });
+    completeWithRequiredPhotos(engine, 'acc_tek_01', vansStages[0].id, 'Prep beres');
+    if (vansStages[0].requireQc) {
+      engine.qcDecision({ actorId: 'acc_owner', assignmentId: vansStages[0].id, approved: true, notes: 'Bagus' });
+    }
+
+    const midSnap = engine.getFullSnapshot();
+    const stage1 = midSnap.assignments.find((a) => a.id === vansStages[1].id)!;
+    engine.claimStageTask({ actorId: 'acc_tek_04', assignmentId: stage1.id });
+    engine.startStageTask({ actorId: 'acc_tek_04', assignmentId: stage1.id });
+
+    const finalSnap = engine.getFullSnapshot();
+    const d = new Date(vansShoe.createdAt);
+    const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+
+    const report = buildMonthlyShoeProductionReport({
+      monthKey,
+      orders: finalSnap.orders,
+      shoes: finalSnap.shoes,
+      assignments: finalSnap.assignments,
+      qcInspections: finalSnap.qcInspections,
+    });
+
+    assert.equal(report.totalShoes, 2);
+    const vansRow = report.shoes.find((s) => s.shoeId === vansShoe.id)!;
+    assert.ok(vansRow, 'Sepatu Vans harus muncul di laporan bulanan');
+    assert.equal(vansRow.stages.length, vansStages.length);
+
+    const tek1Name = finalSnap.technicians.find((t) => t.linkedAccountId === 'acc_tek_01')!.name;
+    const tek2Name = finalSnap.technicians.find((t) => t.linkedAccountId === 'acc_tek_04')!.name;
+    assert.equal(vansRow.stages[0].technicianName, tek1Name);
+    assert.equal(vansRow.stages[1].technicianName, tek2Name);
+    assert.ok(vansRow.techniciansInvolved.includes(tek1Name));
+    assert.ok(vansRow.techniciansInvolved.includes(tek2Name));
+
+    const pdfBytes = buildMonthlyShoeProductionPdfBytes({
+      report,
+      shopName: 'ReShoes Banjarbaru',
+      generatedBy: 'Owner Uji',
+    });
+    const pdfText = new TextDecoder().decode(pdfBytes);
+    assert.ok(pdfText.startsWith('%PDF-1.4'), 'Output wajib berupa header PDF 1.4 yang valid');
+    assert.ok(pdfText.includes('%%EOF'), 'Output PDF wajib lengkap hingga %%EOF');
+    const unescapedPdfText = pdfText.replace(/\\\(/g, '(').replace(/\\\)/g, ')').replace(/\\\\/g, '\\');
+    assert.ok(unescapedPdfText.includes(vansShoe.shoeCode), 'Kode sepatu wajib tercantum di PDF');
+    assert.ok(unescapedPdfText.includes(tek1Name), 'Nama teknisi tahap 1 wajib tercantum utuh di PDF');
+    assert.ok(unescapedPdfText.includes(tek2Name), 'Nama teknisi tahap 2 wajib tercantum utuh di PDF');
+    assert.ok(unescapedPdfText.includes(vansRow.stages[0].stageName.slice(0, 15)), 'Nama tahapan 1 wajib tercantum di PDF');
+    assert.ok(unescapedPdfText.includes(vansRow.stages[1].stageName.slice(0, 15)), 'Nama tahapan 2 wajib tercantum di PDF');
+  } finally {
+    engine.close();
+  }
+});
+
+test('TEST 44: Harga Belum Ditentukan khusus order Mitra B2B (guard DP/bayar, receipt/WA, & penetapan harga)', () => {
+  const engine = new ProductionQueueEngine(':memory:');
+  try {
+    // 1. CUSTOMER order must ignore pricePending
+    const custOrderRes = engine.createOrderWithShoes('acc_owner', {
+      customerName: 'Raka Retail',
+      customerPhone: '081200001111',
+      deadlineHours: 48,
+      shoes: [
+        {
+          brand: 'Nike',
+          model: 'AF1',
+          color: 'White',
+          material: 'Leather',
+          serviceCode: 'DEEP_CLEAN',
+          initialConditionNotes: '',
+          serviceCatalogCode: 'DEEP_CLEANING_REGULER',
+          catalogDisplayName: 'Deep Clean',
+          financialCategory: 'DEEP_CLEANING',
+          posPriceRp: 65000,
+          directMaterialCostRp: 5000,
+          inventoryUsageQty: 0,
+        },
+      ],
+      billing: {
+        entityType: 'CUSTOMER',
+        expressFeeRp: 0,
+        deliveryFeeRp: 0,
+        discountRp: 0,
+        amountPaidRp: 0,
+        pricePending: true,
+        paymentMethod: 'QRIS',
+        orderSource: 'POS_COUNTER',
+      },
+    });
+    assert.equal(Boolean(custOrderRes.order.pricePending), false, 'Order retail tidak boleh memakai harga belum ditentukan');
+    assert.equal(custOrderRes.order.totalBillRp, 65000);
+
+    // 2. PARTNER order with pricePending=true and payment > 0 must be rejected
+    assert.throws(
+      () =>
+        engine.createOrderWithShoes('acc_owner', {
+          customerName: 'Mitra Shoes Corner',
+          customerPhone: '081299998888',
+          deadlineHours: 48,
+          shoes: [
+            {
+              brand: 'Adidas',
+              model: 'Samba',
+              color: 'Black',
+              material: 'Suede',
+              serviceCode: 'REGLUE',
+              initialConditionNotes: 'Sol lepas',
+              serviceCatalogCode: 'REGLUE_FULL',
+              catalogDisplayName: 'Reglue Full',
+              financialCategory: 'REPAIR_STRUCTURAL',
+              posPriceRp: 120000,
+              directMaterialCostRp: 15000,
+              inventoryUsageQty: 0,
+            },
+          ],
+          billing: {
+            entityType: 'PARTNER',
+            expressFeeRp: 0,
+            deliveryFeeRp: 0,
+            discountRp: 0,
+            amountPaidRp: 50000,
+            pricePending: true,
+            paymentMethod: 'Transfer Bank',
+            orderSource: 'B2B',
+          },
+        }),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'PRICE_PENDING_NO_PAYMENT'
+    );
+
+    // 3. Valid PARTNER order with pricePending=true
+    const partnerOrderRes = engine.createOrderWithShoes('acc_owner', {
+      customerName: 'Mitra Shoes Corner',
+      customerPhone: '081299998888',
+      deadlineHours: 72,
+      shoes: [
+        {
+          brand: 'Adidas',
+          model: 'Samba',
+          color: 'Black',
+          material: 'Suede',
+          serviceCode: 'REGLUE',
+          initialConditionNotes: 'Menunggu estimasi bongkar sol',
+          serviceCatalogCode: 'REGLUE_FULL',
+          catalogDisplayName: 'Reglue Full',
+          financialCategory: 'REPAIR_STRUCTURAL',
+          posPriceRp: 120000,
+          directMaterialCostRp: 15000,
+          inventoryUsageQty: 0,
+        },
+      ],
+      billing: {
+        entityType: 'PARTNER',
+        partnerOrderNumber: 'PO-MTR-009',
+        expressFeeRp: 10000,
+        deliveryFeeRp: 0,
+        discountRp: 0,
+        amountPaidRp: 0,
+        pricePending: true,
+        paymentMethod: 'Transfer Bank',
+        orderSource: 'B2B',
+      },
+    });
+    const pOrder = partnerOrderRes.order;
+    const pShoe = partnerOrderRes.shoes[0];
+    assert.equal(pOrder.pricePending, true);
+    assert.equal(pOrder.posSubtotalRp, 0);
+    assert.equal(pOrder.totalBillRp, 0);
+    assert.equal(pShoe.pricePending, true);
+    assert.equal(pShoe.posPriceRp, 0);
+
+    // 4. Cannot record payment while pricePending
+    assert.throws(
+      () => engine.recordPosPayment('acc_owner', pOrder.id, 10000, 'Transfer Bank'),
+      (err: unknown) => err instanceof QueueEngineError && err.code === 'PRICE_PENDING'
+    );
+
+    // 5. WA & Receipt text must say Belum Ditentukan and NEVER LUNAS
+    const waMsg = buildPickupReadyWhatsAppMessage(pOrder, partnerOrderRes.shoes, 'ReShoes Banjarbaru');
+    assert.ok(waMsg.includes('BELUM DITENTUKAN'));
+    assert.ok(!waMsg.includes('*LUNAS*'));
+
+    const receiptText = buildPlainTextReceipt(
+      pOrder,
+      partnerOrderRes.shoes,
+      {
+        id: 'printer_test',
+        connectionType: 'BROWSER',
+        printerDeviceLabel: 'Test Thermal',
+        paperWidthMm: 58,
+        fontSize: 'NORMAL',
+        marginMm: 2,
+        lineSpacingPx: 2,
+        copies: 1,
+        businessName: 'ReShoes Banjarbaru',
+        tagline: 'Refresh Your Shoes',
+        addressContact: 'Banjarbaru • 0812',
+        receiptTitle: 'NOTA WORKSHOP',
+        policyNotes: '',
+        closingMessage: '',
+        showLogo: false,
+      },
+      'Owner'
+    );
+    assert.ok(receiptText.includes('Belum Ditentukan'));
+
+    const partnerDoc = buildPartnerDocumentText({
+      docType: 'INVOICE',
+      order: pOrder,
+      shoes: partnerOrderRes.shoes,
+      transactions: [],
+      cashierName: 'Owner',
+    });
+    assert.ok(partnerDoc.includes('Belum Ditentukan'));
+
+    // 6. Set real price via updateOrderDetails (pricePending: false) -> allows payment
+    const updatedSnap = engine.updateOrderDetails('acc_owner', pOrder.id, {
+      entityType: 'PARTNER',
+      customerName: 'Mitra Shoes Corner',
+      customerPhone: '081299998888',
+      pricePending: false,
+      expressFeeRp: 0,
+      deliveryFeeRp: 0,
+      discountRp: 0,
+      shoes: [
+        {
+          id: pShoe.id,
+          brand: pShoe.brand,
+          model: pShoe.model,
+          color: pShoe.color,
+          material: pShoe.material,
+          posPriceRp: 110000,
+          directMaterialCostRp: 15000,
+        },
+      ],
+    });
+    const resolvedOrder = updatedSnap.orders.find((o) => o.id === pOrder.id)!;
+    const resolvedShoe = updatedSnap.shoes.find((s) => s.id === pShoe.id)!;
+    assert.equal(resolvedOrder.pricePending, false);
+    assert.equal(resolvedOrder.totalBillRp, 110000);
+    assert.equal(resolvedShoe.pricePending, false);
+    assert.equal(resolvedShoe.posPriceRp, 110000);
+
+    const paidSnap = engine.recordPosPayment('acc_owner', pOrder.id, 110000, 'Transfer Bank');
+    const paidOrder = paidSnap.orders.find((o) => o.id === pOrder.id)!;
+    assert.equal(paidOrder.paymentStatus, 'PAID');
+    assert.equal(paidOrder.amountPaidRp, 110000);
+  } finally {
+    engine.close();
+  }
+});
+
 
 
 

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CalendarRange, FileText, Printer } from 'lucide-react';
+import { CalendarRange, Download, FileSpreadsheet, FileText, Layers, Printer } from 'lucide-react';
 import {
   EmptyStateCard,
   PrintableDocumentModal,
@@ -22,9 +22,14 @@ import {
   formatRupiah,
   recentPeriodMonths,
 } from '../utils/formatters';
+import {
+  buildMonthlyShoeProductionReport,
+  exportMonthlyShoeProductionExcel,
+  exportMonthlyShoeProductionPdf,
+} from '../utils/reportExport';
 
 export const ReportsScreen: React.FC = () => {
-  const { state, isManager } = useReShoes();
+  const { state, activeMember, isManager, showToast } = useReShoes();
   const [periodMonth, setPeriodMonth] = useState(currentPeriodMonth());
   const [previewType, setPreviewType] = useState<ReportType | null>(null);
   const [periodicPreview, setPeriodicPreview] = useState<OperationalReportPeriod | null>(null);
@@ -68,6 +73,18 @@ export const ReportsScreen: React.FC = () => {
     state.settings,
     renderTimestamp,
   ]);
+
+  const monthlyShoeReport = useMemo(
+    () =>
+      buildMonthlyShoeProductionReport({
+        monthKey: periodMonth,
+        orders: state.orders,
+        shoes: state.shoes,
+        assignments: state.assignments,
+        qcInspections: state.qcInspections,
+      }),
+    [periodMonth, state.orders, state.shoes, state.assignments, state.qcInspections]
+  );
 
   if (!isManager) {
     return (
@@ -376,6 +393,109 @@ export const ReportsScreen: React.FC = () => {
             </div>
           ))}
         </div>
+      </ReShoesCard>
+
+      {/* Monthly Per-Shoe & Per-Stage Technician Breakdown Export */}
+      <ReShoesCard className="space-y-3 border-[var(--primary)]/25">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--primary-tint)]/35 text-[var(--primary)]">
+              <Layers className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-extrabold">
+                Ekspor PDF Pengerjaan Tiap Pasang Sepatu &amp; Tahapan ({formatPeriodMonthLabel(periodMonth)})
+              </h3>
+              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                Menampilkan detail lengkap setiap pasang sepatu di bulan terpilih, siapa saja teknisi yang terlibat, hingga rincian tiap tahapan kerja &amp; QC per teknisi.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap shrink-0 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const res = exportMonthlyShoeProductionPdf({
+                  monthKey: periodMonth,
+                  orders: state.orders,
+                  shoes: state.shoes,
+                  assignments: state.assignments,
+                  qcInspections: state.qcInspections,
+                  shopName: state.settings.shopName || 'ReShoes Banjarbaru',
+                  generatedBy: activeMember?.displayName || 'Owner / Admin',
+                });
+                showToast(
+                  `PDF Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap).`,
+                  'success'
+                );
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Ekspor PDF Pengerjaan
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const res = exportMonthlyShoeProductionExcel({
+                  monthKey: periodMonth,
+                  orders: state.orders,
+                  shoes: state.shoes,
+                  assignments: state.assignments,
+                  qcInspections: state.qcInspections,
+                });
+                showToast(
+                  `Excel Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap).`,
+                  'success'
+                );
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              Excel (.xls)
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Sepatu Bulan Ini</div>
+            <div className="font-mono-num text-sm font-extrabold">
+              {monthlyShoeReport.totalShoes} psg{' '}
+              <span className="text-[11px] font-semibold text-[var(--success)]">
+                ({monthlyShoeReport.completedShoes} selesai)
+              </span>
+            </div>
+          </div>
+          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Order Terkait</div>
+            <div className="font-mono-num text-sm font-extrabold">{monthlyShoeReport.totalOrders} order</div>
+          </div>
+          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Total Tahapan</div>
+            <div className="font-mono-num text-sm font-extrabold">
+              {monthlyShoeReport.completedStages} / {monthlyShoeReport.totalStages} lulus
+            </div>
+          </div>
+          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Teknisi Terlibat</div>
+            <div className="font-mono-num text-sm font-extrabold">{monthlyShoeReport.technicianSummary.length} teknisi</div>
+          </div>
+        </div>
+
+        {monthlyShoeReport.technicianSummary.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="font-bold text-[var(--text-secondary)]">Kontribusi Tim:</span>
+            {monthlyShoeReport.technicianSummary.map((t) => (
+              <span
+                key={t.technicianName}
+                className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-0.5 font-semibold"
+              >
+                {t.technicianName}: <strong className="font-mono-num">{t.stagesCount} tahap</strong> ({t.shoesCount} psg)
+              </span>
+            ))}
+          </div>
+        )}
       </ReShoesCard>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">

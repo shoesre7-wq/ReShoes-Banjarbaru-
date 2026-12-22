@@ -387,12 +387,24 @@ export type WhatsAppDeliveryStatus =
   | 'NOT_SENT'
   | 'PENDING_APPROVAL'
   | 'OPENED_IN_WHATSAPP'
+  | 'QUEUED_AGENT'
+  | 'SENT_AUTO'
+  | 'DELIVERED'
+  | 'READ'
+  | 'SKIPPED_UNCONFIGURED'
+  | 'FAILED_AUTO'
   | 'FAILED';
 
 export const WA_DELIVERY_STATUS_LABELS: Record<WhatsAppDeliveryStatus, string> = {
   NOT_SENT: 'Belum Dikirim',
   PENDING_APPROVAL: 'Menunggu Persetujuan Admin',
   OPENED_IN_WHATSAPP: 'Dibuka di WhatsApp',
+  QUEUED_AGENT: 'Antrean Agent WA',
+  SENT_AUTO: 'Terkirim Otomatis',
+  DELIVERED: 'Diterima',
+  READ: 'Dibaca',
+  SKIPPED_UNCONFIGURED: 'Menunggu Konfigurasi WA API',
+  FAILED_AUTO: 'Gagal Kirim Otomatis',
   FAILED: 'Gagal',
 };
 
@@ -586,6 +598,7 @@ export interface Order {
   downPaymentRp: number;
   amountPaidRp: number;
   paymentStatus: OrderPaymentStatus;
+  pricePending?: boolean;
   paymentMethod?: string | null;
   orderSource: OrderSource;
   recognizedAtMillis?: number | null;
@@ -637,6 +650,7 @@ export interface Shoe {
   serviceCatalogCode: string;
   financialCategory: FinancialCategory;
   posPriceRp: number;
+  pricePending?: boolean;
   directMaterialCostRp: number;
   otherDirectCostRp?: number;
   recognizedRevenueAtMillis?: number | null;
@@ -953,8 +967,18 @@ export interface BackupPhotoInventorySummary {
   missingBinaryVariantsCount: number;
 }
 
+export interface BackupClientPreferences {
+  appearanceMode?: AppearanceMode;
+  uiPrefs?: Record<string, unknown> | null;
+  sidebarGroups?: Record<string, boolean> | null;
+  navFocusMode?: boolean | null;
+  serverUrl?: string | null;
+  exportedFrom?: 'WEB' | 'ANDROID_APK';
+}
+
 export interface PortableBackupManifest {
   includePhotos: boolean;
+  forceAll?: boolean;
   photoResolutionMode: BackupPhotoResolutionMode | 'NONE';
   mediaPayloadsCount: number;
   mediaPayloadsBytes: number;
@@ -964,6 +988,26 @@ export interface PortableBackupManifest {
     financeReceipts: boolean;
     kasDapurAttachments: boolean;
     hrisAttendancePhotos: boolean;
+  };
+  dataCounts?: {
+    orders: number;
+    shoes: number;
+    assignments: number;
+    customers: number;
+    partners: number;
+    members: number;
+    invites: number;
+    pinRecords: number;
+    templates: number;
+    catalogItems: number;
+    inventoryItems: number;
+    operatingExpenses: number;
+    payrollPayments: number;
+    kasDapurTransactions: number;
+    attendanceRecords: number;
+    sopDocuments: number;
+    whatsappTemplates: number;
+    settingsIncluded: boolean;
   };
 }
 
@@ -1106,9 +1150,78 @@ export interface WhatsAppMessageLog {
   status: WhatsAppDeliveryStatus;
   isResend: boolean;
   errorMessage?: string | null;
+  provider?: 'WA_ME' | 'META_CLOUD_API';
+  providerMessageId?: string | null;
+  providerStatus?: string | null;
+  autoTriggered?: boolean;
+  deliveredAt?: number | null;
+  readAt?: number | null;
+  updatedAt?: number | null;
   sentById: string;
   sentByName: string;
   createdAt: number;
+}
+
+export interface WhatsAppAgentConfig {
+  enabled: boolean;
+  autoSendOnAllCompleted: boolean;
+  autoReplyInbound?: boolean;
+  sendToPartners: boolean;
+  templateKey: WhatsAppTemplateKey;
+  useMetaTemplate: boolean;
+  metaTemplateName: string;
+  metaTemplateLanguage: string;
+  shopNameOverride: string;
+  updatedById: string;
+  updatedByName: string;
+  updatedAt: number;
+}
+
+export interface WhatsAppAgentEnvStatus {
+  configured: boolean;
+  graphApiVersion: string;
+  phoneNumberIdMasked: string | null;
+  hasBusinessAccountId: boolean;
+  hasWebhookVerifyToken: boolean;
+  hasAppSecret: boolean;
+  defaultMetaTemplateName: string | null;
+  missingEnvVars: string[];
+}
+
+export interface WhatsAppAgentOrderItem {
+  orderId: string;
+  orderNumber: string;
+  customerName: string;
+  partnerName?: string | null;
+  recipientPhone: string;
+  totalShoes: number;
+  completedShoes: number;
+  pricePending: boolean;
+  orderStatus: OrderStatus;
+  autoStatus: WhatsAppDeliveryStatus | 'READY_TO_SEND';
+  lastLogId: string | null;
+  lastError: string | null;
+  lastUpdatedAt: number | null;
+  providerMessageId: string | null;
+  previewMessage: string;
+}
+
+export interface WhatsAppAgentStatusResponse {
+  config: WhatsAppAgentConfig;
+  env: WhatsAppAgentEnvStatus;
+  webhookPath: string;
+  counts: {
+    completedOrders: number;
+    queued: number;
+    sent: number;
+    delivered: number;
+    read: number;
+    failed: number;
+    skippedUnconfigured: number;
+    readyToSend: number;
+  };
+  orders: WhatsAppAgentOrderItem[];
+  recentLogs: WhatsAppMessageLog[];
 }
 
 export interface StageProgressHistory {
@@ -1176,6 +1289,7 @@ export interface PosOrderBillingInput {
   discountRp: number;
   otherDirectCostRp?: number;
   amountPaidRp: number;
+  pricePending?: boolean;
   paymentMethod: string;
   paymentNotes?: string | null;
   orderSource: OrderSource;
@@ -1592,7 +1706,9 @@ export interface OrderUpdateInput {
   deliveryFeeRp?: number;
   discountRp?: number;
   otherDirectCostRp?: number;
+  pricePending?: boolean;
   shoes?: ShoeUpdateInput[];
+  newShoes?: NewShoeInput[];
 }
 
 export interface ShoeStageEditItem {
@@ -2121,6 +2237,7 @@ export interface PersistedState {
   printerSettings: PrinterReceiptSettings;
   whatsappTemplates: WhatsAppTemplate[];
   whatsappLogs: WhatsAppMessageLog[];
+  whatsappAgentConfig?: WhatsAppAgentConfig;
   stageHistory: StageProgressHistory[];
   notifications: ProductionNotification[];
   queueOverrides: ProductionQueueOverride[];

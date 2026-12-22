@@ -21,6 +21,8 @@ import android.print.PrintManager;
 import android.provider.Settings;
 import android.util.Base64;
 import android.content.ClipData;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
@@ -227,6 +229,33 @@ public class MainActivity extends AppCompatActivity {
                     } catch (Exception ignored2) {
                     }
                 }
+            });
+        }
+    }
+
+    private class AndroidHapticsBridge {
+        @JavascriptInterface
+        public void impact(String style) {
+            if (webView == null) return;
+            final String safeStyle = style != null ? style.toLowerCase(Locale.ROOT) : "light";
+            runOnUiThread(() -> {
+                if (webView == null) return;
+                int constant = HapticFeedbackConstants.KEYBOARD_TAP;
+                if ("medium".equals(safeStyle)) {
+                    constant = HapticFeedbackConstants.CONTEXT_CLICK;
+                } else if ("success".equals(safeStyle)) {
+                    constant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? HapticFeedbackConstants.CONFIRM
+                        : HapticFeedbackConstants.VIRTUAL_KEY;
+                } else if ("warning".equals(safeStyle)) {
+                    constant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? HapticFeedbackConstants.REJECT
+                        : HapticFeedbackConstants.LONG_PRESS;
+                }
+                webView.performHapticFeedback(
+                    constant,
+                    HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+                );
             });
         }
     }
@@ -764,6 +793,10 @@ public class MainActivity extends AppCompatActivity {
         );
 
         webView = new WebView(this);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
+        webView.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
         setContentView(webView);
 
         WebSettings settings = webView.getSettings();
@@ -782,6 +815,7 @@ public class MainActivity extends AppCompatActivity {
         webView.addJavascriptInterface(new AndroidPrintBridge(), "__RESHOES_PRINT_BRIDGE__");
         webView.addJavascriptInterface(new AndroidLocationBridge(), "__RESHOES_LOCATION_BRIDGE__");
         webView.addJavascriptInterface(new AndroidNetworkBridge(defaultServerUrl), "__RESHOES_NET_BRIDGE__");
+        webView.addJavascriptInterface(new AndroidHapticsBridge(), "__RESHOES_HAPTICS_BRIDGE__");
 
         final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
             .addPathHandler("/", new WebViewAssetLoader.AssetsPathHandler(this))
@@ -943,12 +977,26 @@ public class MainActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack();
-                } else {
+                if (webView == null) {
                     setEnabled(false);
                     getOnBackPressedDispatcher().onBackPressed();
+                    return;
                 }
+                final OnBackPressedCallback self = this;
+                webView.evaluateJavascript(
+                    "(function(){ return typeof window.__RESHOES_HANDLE_ANDROID_BACK__ === 'function' ? Boolean(window.__RESHOES_HANDLE_ANDROID_BACK__()) : false; })()",
+                    value -> {
+                        if ("true".equals(value)) {
+                            return;
+                        }
+                        if (webView != null && webView.canGoBack()) {
+                            webView.goBack();
+                        } else {
+                            self.setEnabled(false);
+                            getOnBackPressedDispatcher().onBackPressed();
+                        }
+                    }
+                );
             }
         });
 

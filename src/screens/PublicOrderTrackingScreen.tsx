@@ -126,13 +126,14 @@ export const PublicOrderTrackingScreen: React.FC<{ initialOrderNumber: string }>
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const nextCode = query.trim().toUpperCase();
+    const nextCode = query.trim().replace(/^#+/, '').trim().toUpperCase();
     if (!nextCode) {
       setActiveCode('');
       setData(null);
       setError('Masukkan nomor order sesuai nota Anda.');
       return;
     }
+    setQuery(nextCode);
     setError(null);
     if (nextCode === activeCode) {
       setRefreshSeq((prev) => prev + 1);
@@ -141,6 +142,9 @@ export const PublicOrderTrackingScreen: React.FC<{ initialOrderNumber: string }>
     }
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
+      if (url.pathname.toLowerCase().startsWith('/track/')) {
+        url.pathname = '/';
+      }
       url.searchParams.set('track', nextCode);
       window.history.replaceState({}, '', url.toString());
     }

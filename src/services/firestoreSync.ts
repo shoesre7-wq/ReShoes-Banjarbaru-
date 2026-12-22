@@ -882,6 +882,7 @@ export function buildOrderRecordFields(
     paymentMethod: clipOptStr(order.paymentMethod, 80),
     orderSource,
     recognizedAtMillis: optNum(order.recognizedAtMillis),
+    ...(order.pricePending ? { pricePending: true } : { pricePending: false }),
     createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
   };
 }
@@ -949,6 +950,7 @@ export function buildShoeRecordFields(
     lastStageTransitionAtMillis: optNum(shoe.lastStageTransitionAtMillis),
     isExpressPriority: Boolean(shoe.isExpressPriority),
     priorityReason: clipOptStr(shoe.priorityReason, 300),
+    ...(shoe.pricePending ? { pricePending: true } : { pricePending: false }),
     createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
   };
 }
@@ -2504,6 +2506,7 @@ export function computeHydratedUpdateDigest(
         'paymentMethod',
         'orderSource',
         'recognizedAtMillis',
+        'pricePending',
       ]);
     case 'shoes':
       if (role === 'TECHNICIAN') {
@@ -2559,6 +2562,7 @@ export function computeHydratedUpdateDigest(
         'lastStageTransitionAtMillis',
         'isExpressPriority',
         'priorityReason',
+        'pricePending',
       ]);
     case 'assignments':
       if (role === 'TECHNICIAN') {
@@ -3174,6 +3178,7 @@ export async function syncWorkshopStateToFirestore(
           paymentMethod: ofields.paymentMethod,
           orderSource: ofields.orderSource,
           recognizedAtMillis: ofields.recognizedAtMillis,
+          pricePending: ofields.pricePending,
         });
       } else {
         desiredPaths.add(oPath);
@@ -3207,6 +3212,7 @@ export async function syncWorkshopStateToFirestore(
         paymentMethod: ofields.paymentMethod,
         orderSource: ofields.orderSource,
         recognizedAtMillis: ofields.recognizedAtMillis,
+        pricePending: ofields.pricePending,
       });
     }
   }
@@ -3276,6 +3282,7 @@ export async function syncWorkshopStateToFirestore(
         lastStageTransitionAtMillis: sf.lastStageTransitionAtMillis,
         isExpressPriority: sf.isExpressPriority,
         priorityReason: sf.priorityReason,
+        pricePending: sf.pricePending,
       });
     }
   }
@@ -4060,6 +4067,7 @@ export async function loadBackupPayloadFromFirestore(
       paymentMethod: (r.paymentMethod as string | null) ?? null,
       orderSource: (r.orderSource as Order['orderSource']) ?? 'POS_COUNTER',
       recognizedAtMillis: optNum(r.recognizedAtMillis),
+      pricePending: r.pricePending === true ? true : undefined,
     };
   });
 
@@ -4110,6 +4118,7 @@ export async function loadBackupPayloadFromFirestore(
       lastStageTransitionAtMillis: optNum(r.lastStageTransitionAtMillis),
       isExpressPriority: Boolean(r.isExpressPriority),
       priorityReason: (r.priorityReason as string | null) ?? null,
+      pricePending: r.pricePending === true ? true : undefined,
     };
   });
 

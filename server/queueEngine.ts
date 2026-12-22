@@ -33,6 +33,13 @@ import {
 } from './syncAndMediaEngine.ts';
 import { HrisAndKasDapurEngine, HrisKasError } from './hrisAndKasDapurEngine.ts';
 import { MediaGovernanceEngine } from './mediaGovernanceEngine.ts';
+import {
+  buildOrderCompletedAgentMessage,
+  createDefaultWhatsAppAgentConfig,
+  normalizeE164Phone,
+  type InboundOrderMatch,
+  type WhatsAppWebhookStatusEvent,
+} from './whatsappBusinessAgent.ts';
 import type {
   AiShoeAssessment,
   AnomalyAlert,
@@ -169,8 +176,12 @@ import type {
   TechnicianEarning,
   TechnicianLevelCode,
   WagePolicyMethod,
+  WhatsAppAgentConfig,
+  WhatsAppAgentOrderItem,
+  WhatsAppDeliveryStatus,
   WhatsAppMessageLog,
   WhatsAppTemplate,
+  WhatsAppTemplateKey,
   WorkAssignment,
   WorkPhoto,
   WorkSchedule,
@@ -226,6 +237,7 @@ export interface ServerStateSnapshot {
   printerSettings: PrinterReceiptSettings;
   whatsappTemplates: WhatsAppTemplate[];
   whatsappLogs: WhatsAppMessageLog[];
+  whatsappAgentConfig?: WhatsAppAgentConfig;
   stageHistory: StageProgressHistory[];
   notifications: ProductionNotification[];
   queueOverrides: ProductionQueueOverride[];
@@ -1263,11 +1275,13 @@ export class ProductionQueueEngine {
       this.setKvIfMissing('printerSettings', createDefaultPrinterSettings(now), now);
       this.setKvIfMissing('whatsappTemplates', createDefaultWhatsAppTemplates(now), now);
       this.setKvIfMissing('whatsappLogs', [], now);
+      this.setKvIfMissing('whatsappAgentConfig', createDefaultWhatsAppAgentConfig(now), now);
 
       // Additive property backfill for updated config schemas without overwriting customized fields
       this.mergeObjectDefaults('settings', createDefaultSystemSettings(now), now);
       this.mergeObjectDefaults('ownerTarget', createDefaultOwnerTarget(now), now);
       this.mergeObjectDefaults('printerSettings', createDefaultPrinterSettings(now), now);
+      this.mergeObjectDefaults('whatsappAgentConfig', createDefaultWhatsAppAgentConfig(now), now);
 
       // One-time idempotent migration for flat Rp20.000 standard wages & 5-pair open queue window
       if (!this.getKv<boolean>('migrated_flat_20k_and_5pair_v1', false)) {
@@ -2276,6 +2290,7 @@ export class ProductionQueueEngine {
       printerSettings: this.getKv('printerSettings', createDefaultPrinterSettings(now)),
       whatsappTemplates: this.getKv('whatsappTemplates', createDefaultWhatsAppTemplates(now)),
       whatsappLogs: this.getKv('whatsappLogs', []),
+      whatsappAgentConfig: this.getKv('whatsappAgentConfig', createDefaultWhatsAppAgentConfig(now)),
       stageHistory,
       notifications,
       queueOverrides,
@@ -2370,24 +2385,65 @@ export class ProductionQueueEngine {
       }>;
     }>;
   } | null {
-    const cleaned = String(rawOrderNumber ?? '').trim().toUpperCase();
+    const cleaned = String(rawOrderNumber ?? '')
+      .trim()
+      .replace(/^#+/, '')
+      .trim()
+      .toUpperCase();
     if (!cleaned || cleaned.length > 64) return null;
 
-    const orders = this.getKv<Order[]>('orders', []);
-    const order = orders.find(
-      (o) => !o.archived && o.orderNumber.trim().toUpperCase() === cleaned
-    );
-    if (!order) return null;
+    const orderRow = this.db
+      .prepare(
+        'SELECT data_json FROM orders WHERE archived = 0 AND UPPER(TRIM(order_number)) = ? ORDER BY created_at DESC LIMIT 1'
+      )
+      .get(cleaned) as { data_json: string } | undefined;
+    if (!orderRow) return null;
+
+    let order: Order;
+    try {
+      order = JSON.parse(orderRow.data_json) as Order;
+    } catch {
+      return null;
+    }
+    if (!order || order.archived) return null;
 
     const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings());
-    const allShoes = this.getKv<Shoe[]>('shoes', []);
-    const allAssignments = this.getKv<WorkAssignment[]>('assignments', []);
-    const orderShoes = allShoes.filter((s) => s.orderId === order.id && !s.archived);
+    const shoeRows = this.db
+      .prepare(
+        'SELECT data_json FROM shoes WHERE order_id = ? AND archived = 0 ORDER BY global_queue_seq ASC, created_at ASC'
+      )
+      .all(order.id) as Array<{ data_json: string }>;
+    const assignmentRows = this.db
+      .prepare(
+        'SELECT data_json FROM work_assignments WHERE order_id = ? AND archived = 0 ORDER BY stage_order ASC, created_at ASC'
+      )
+      .all(order.id) as Array<{ data_json: string }>;
+
+    const orderShoes: Shoe[] = [];
+    for (const row of shoeRows) {
+      try {
+        const parsed = JSON.parse(row.data_json) as Shoe;
+        if (parsed && !parsed.archived) orderShoes.push(parsed);
+      } catch {
+        // skip corrupted row
+      }
+    }
+
+    const assignmentsByShoe = new Map<string, WorkAssignment[]>();
+    for (const row of assignmentRows) {
+      try {
+        const parsed = JSON.parse(row.data_json) as WorkAssignment;
+        if (!parsed || parsed.archived) continue;
+        const list = assignmentsByShoe.get(parsed.shoeId) ?? [];
+        list.push(parsed);
+        assignmentsByShoe.set(parsed.shoeId, list);
+      } catch {
+        // skip corrupted row
+      }
+    }
 
     const shoes = orderShoes.map((s) => {
-      const stages = allAssignments
-        .filter((a) => a.shoeId === s.id && !a.archived)
-        .sort((a, b) => a.stageOrder - b.stageOrder);
+      const stages = (assignmentsByShoe.get(s.id) ?? []).slice().sort((a, b) => a.stageOrder - b.stageOrder);
       const totalStages = Math.max(1, stages.length || s.totalStages || 1);
       const completedStages = stages.filter((a) => a.status === 'APPROVED').length;
       const activeStage =
@@ -3273,6 +3329,7 @@ export class ProductionQueueEngine {
       'printerSettings',
       'whatsappTemplates',
       'whatsappLogs',
+      'whatsappAgentConfig',
       'cashAccounts',
       'cashTransactions',
       'financialBudgets',
@@ -3458,41 +3515,8 @@ export class ProductionQueueEngine {
       throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan / mitra dan minimal 1 pasang sepatu wajib diisi.');
     }
 
-    const normalizedShoeLines = (shoeInput: NewShoeInput, catalogItems: MasterServiceItem[]): ShoeServiceLine[] => {
-      if (shoeInput.services && shoeInput.services.length > 0) {
-        return shoeInput.services.map((line) => {
-          const matchedCat = catalogItems.find((c) => c.catalogCode === line.serviceCatalogCode);
-          return {
-            id: line.id,
-            serviceCatalogCode: line.serviceCatalogCode,
-            catalogDisplayName: line.catalogDisplayName,
-            serviceCode: line.serviceCode,
-            templateId: line.templateId ?? matchedCat?.templateId ?? shoeInput.templateId ?? null,
-            financialCategory: line.financialCategory,
-            posPriceRp: Math.max(0, Number(line.posPriceRp) || 0),
-            directMaterialCostRp: Math.max(0, Number(line.directMaterialCostRp) || 0),
-            otherDirectCostRp: Math.max(0, Number(line.otherDirectCostRp) || 0),
-            linkedInventoryItemId: line.linkedInventoryItemId ?? null,
-            inventoryUsageQty: Math.max(0, Number(line.inventoryUsageQty) || 0),
-          };
-        });
-      }
-      const matchedCat = catalogItems.find((c) => c.catalogCode === shoeInput.serviceCatalogCode);
-      return [
-        {
-          serviceCatalogCode: shoeInput.serviceCatalogCode,
-          catalogDisplayName: shoeInput.catalogDisplayName,
-          serviceCode: shoeInput.serviceCode,
-          templateId: shoeInput.templateId ?? matchedCat?.templateId ?? null,
-          financialCategory: shoeInput.financialCategory,
-          posPriceRp: Math.max(0, Number(shoeInput.posPriceRp) || 0),
-          directMaterialCostRp: Math.max(0, Number(shoeInput.directMaterialCostRp) || 0),
-          otherDirectCostRp: Math.max(0, Number(shoeInput.otherDirectCostRp) || 0),
-          linkedInventoryItemId: shoeInput.linkedInventoryItemId ?? null,
-          inventoryUsageQty: Math.max(0, Number(shoeInput.inventoryUsageQty) || 0),
-        },
-      ];
-    };
+    const normalizedShoeLines = (shoeInput: NewShoeInput, catalogItems: MasterServiceItem[]): ShoeServiceLine[] =>
+      this.normalizeNewShoeLines(shoeInput, catalogItems);
 
     return this.runTx(() => {
       if (idempotencyKey) {
@@ -3558,19 +3582,33 @@ export class ProductionQueueEngine {
           : Math.max(1, params.deadlineHours ?? 48);
       const deadlineMillis = params.deadlineMillis ?? now + effectiveHours * 3_600_000;
 
-      const subtotal = params.shoes.reduce(
-        (a, s) => a + normalizedShoeLines(s, catalogItems).reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0),
-        0
-      );
-      const totalBill = Math.max(
-        0,
-        subtotal + Math.max(0, params.billing.expressFeeRp) + Math.max(0, params.billing.deliveryFeeRp) - Math.max(0, params.billing.discountRp)
-      );
-      const paid = Math.max(0, params.billing.amountPaidRp);
+      const pricePending = entityType === 'PARTNER' && Boolean(params.billing.pricePending);
+      const rawPaid = Math.max(0, params.billing.amountPaidRp);
+      if (pricePending && rawPaid > 0) {
+        throw new QueueEngineError(
+          400,
+          'PRICE_PENDING_NO_PAYMENT',
+          'Order mitra dengan harga belum ditentukan belum dapat menerima pembayaran/DP.'
+        );
+      }
+
+      const subtotal = pricePending
+        ? 0
+        : params.shoes.reduce(
+            (a, s) => a + normalizedShoeLines(s, catalogItems).reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0),
+            0
+          );
+      const totalBill = pricePending
+        ? 0
+        : Math.max(
+            0,
+            subtotal + Math.max(0, params.billing.expressFeeRp) + Math.max(0, params.billing.deliveryFeeRp) - Math.max(0, params.billing.discountRp)
+          );
+      const paid = pricePending ? 0 : rawPaid;
       if (paid > totalBill && totalBill > 0) {
         throw new QueueEngineError(400, 'PAYMENT_EXCEEDS_BALANCE', 'Nominal DP / pembayaran tidak boleh melebihi total tagihan.');
       }
-      const paymentStatus: OrderPaymentStatus = paid <= 0 ? 'UNPAID' : paid >= totalBill ? 'PAID' : 'DP';
+      const paymentStatus: OrderPaymentStatus = pricePending ? 'UNPAID' : paid <= 0 ? 'UNPAID' : paid >= totalBill ? 'PAID' : 'DP';
       const displayName = resolvedPartner?.partnerName ?? params.customerName.trim();
       const displayPhone = params.customerPhone?.trim() || resolvedPartner?.phone || null;
 
@@ -3656,6 +3694,7 @@ export class ProductionQueueEngine {
         downPaymentRp: paid,
         amountPaidRp: paid,
         paymentStatus,
+        ...(pricePending ? { pricePending: true } : {}),
         paymentMethod: params.billing.paymentMethod,
         orderSource:
           entityType === 'PARTNER' && params.billing.orderSource === 'POS_COUNTER'
@@ -3712,7 +3751,8 @@ export class ProductionQueueEngine {
             ? now + shoeInput.deadlineDays * 86_400_000
             : deadlineMillis);
 
-        const serviceLines = normalizedShoeLines(shoeInput, catalogItems);
+        const rawServiceLines = normalizedShoeLines(shoeInput, catalogItems);
+        const serviceLines = pricePending ? rawServiceLines.map((l) => ({ ...l, posPriceRp: 0 })) : rawServiceLines;
         const primaryLine = serviceLines[0];
         const primaryTpl =
           resolveTemplateForService({
@@ -3770,7 +3810,7 @@ export class ProductionQueueEngine {
         });
 
         const combinedServiceName = lineNames.join(' + ');
-        const shoePosPriceRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0);
+        const shoePosPriceRp = pricePending ? 0 : serviceLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0);
         const shoeMaterialCostRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.directMaterialCostRp), 0);
         const shoeOtherCostRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.otherDirectCostRp ?? 0), 0);
 
@@ -3807,6 +3847,7 @@ export class ProductionQueueEngine {
           serviceCatalogCode: primaryLine.serviceCatalogCode,
           financialCategory: primaryLine.financialCategory,
           posPriceRp: shoePosPriceRp,
+          ...(pricePending ? { pricePending: true } : {}),
           directMaterialCostRp: shoeMaterialCostRp,
           otherDirectCostRp: shoeOtherCostRp,
           recognizedRevenueAtMillis: null,
@@ -4940,12 +4981,16 @@ export class ProductionQueueEngine {
     const orderRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(asg.orderId) as { data_json: string } | undefined;
     if (orderRow) {
       const order = JSON.parse(orderRow.data_json) as Order;
-      this.saveOrder({
+      const nextOrder: Order = {
         ...order,
         status: (isOrderCompleted ? 'COMPLETED' : 'IN_PROGRESS') as OrderStatus,
         recognizedAtMillis: isOrderCompleted ? (order.recognizedAtMillis ?? now) : order.recognizedAtMillis,
         updatedAt: now,
-      });
+      };
+      this.saveOrder(nextOrder);
+      if (isOrderCompleted && order.status !== 'COMPLETED') {
+        this.maybeEnqueueOrderCompletedWhatsApp(nextOrder, orderShoes, now);
+      }
     }
 
     this.insertStageHistory({
@@ -5607,6 +5652,13 @@ export class ProductionQueueEngine {
       const row = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(orderId) as { data_json: string } | undefined;
       if (!row) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
       const order = JSON.parse(row.data_json) as Order;
+      if (order.pricePending) {
+        throw new QueueEngineError(
+          400,
+          'PRICE_PENDING',
+          'Harga order mitra ini belum ditentukan. Tentukan harga terlebih dahulu melalui Edit Order sebelum mencatat pembayaran.'
+        );
+      }
       const remaining = Math.max(0, order.totalBillRp - order.amountPaidRp);
       if (amount > remaining) {
         throw new QueueEngineError(
@@ -6408,6 +6460,7 @@ export class ProductionQueueEngine {
       const updatedShoe: Shoe = {
         ...targetShoe,
         posPriceRp: safePos,
+        pricePending: targetShoe.pricePending && safePos > 0 ? false : targetShoe.pricePending,
         directMaterialCostRp: safeMat,
         serviceLines: updatedLines,
         updatedAt: now,
@@ -6419,13 +6472,22 @@ export class ProductionQueueEngine {
         this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(targetShoe.orderId) as Array<{ data_json: string }>
       ).map((r) => JSON.parse(r.data_json) as Shoe);
       const newSubtotal = orderShoes.reduce((a, s) => a + s.posPriceRp, 0);
+      const stillHasPendingShoe = orderShoes.some((s) => Boolean(s.pricePending));
 
       const oRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(targetShoe.orderId) as { data_json: string } | undefined;
       if (oRow) {
         const o = JSON.parse(oRow.data_json) as Order;
-        const totalBill = Math.max(0, newSubtotal + o.expressFeeRp + o.deliveryFeeRp - o.discountRp);
+        const nextOrderPricePending = o.entityType === 'PARTNER' && Boolean(o.pricePending) && stillHasPendingShoe && newSubtotal <= 0;
+        const totalBill = nextOrderPricePending ? 0 : Math.max(0, newSubtotal + o.expressFeeRp + o.deliveryFeeRp - o.discountRp);
         const paymentStatus: OrderPaymentStatus = o.amountPaidRp <= 0 ? 'UNPAID' : o.amountPaidRp >= totalBill ? 'PAID' : 'DP';
-        this.saveOrder({ ...o, posSubtotalRp: newSubtotal, totalBillRp: totalBill, paymentStatus, updatedAt: now });
+        this.saveOrder({
+          ...o,
+          posSubtotalRp: newSubtotal,
+          totalBillRp: totalBill,
+          paymentStatus,
+          pricePending: nextOrderPricePending,
+          updatedAt: now,
+        });
       }
       this.insertAuditLog(actor, 'UPDATE_SHOE_FINANCIALS', 'Shoe', shoeId, `Update harga/HPP ${targetShoe.shoeCode}`);
       return this.getFullSnapshot();
@@ -6497,10 +6559,62 @@ export class ProductionQueueEngine {
       if (!row) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
       const order = JSON.parse(row.data_json) as Order;
       const now = Date.now();
-      this.saveOrder({ ...order, status, updatedAt: now });
+      const nextOrder: Order = {
+        ...order,
+        status,
+        recognizedAtMillis: status === 'COMPLETED' ? (order.recognizedAtMillis ?? now) : order.recognizedAtMillis,
+        updatedAt: now,
+      };
+      this.saveOrder(nextOrder);
+      if (status === 'COMPLETED' && order.status !== 'COMPLETED') {
+        const orderShoes = (
+          this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(orderId) as Array<{ data_json: string }>
+        ).map((r) => JSON.parse(r.data_json) as Shoe);
+        const allShoesDone =
+          orderShoes.length === 0 || orderShoes.every((s) => s.status === 'COMPLETED' || s.status === 'ARCHIVED');
+        if (allShoesDone) {
+          this.maybeEnqueueOrderCompletedWhatsApp(nextOrder, orderShoes, now);
+        }
+      }
       this.insertAuditLog(actor, 'UPDATE_ORDER_STATUS', 'Order', orderId, `${order.orderNumber}: ${order.status} -> ${status}`);
       return this.getFullSnapshot();
     });
+  }
+
+  private normalizeNewShoeLines(shoeInput: NewShoeInput, catalogItems: MasterServiceItem[]): ShoeServiceLine[] {
+    if (shoeInput.services && shoeInput.services.length > 0) {
+      return shoeInput.services.map((line) => {
+        const matchedCat = catalogItems.find((c) => c.catalogCode === line.serviceCatalogCode);
+        return {
+          id: line.id,
+          serviceCatalogCode: line.serviceCatalogCode,
+          catalogDisplayName: line.catalogDisplayName,
+          serviceCode: line.serviceCode,
+          templateId: line.templateId ?? matchedCat?.templateId ?? shoeInput.templateId ?? null,
+          financialCategory: line.financialCategory,
+          posPriceRp: Math.max(0, Number(line.posPriceRp) || 0),
+          directMaterialCostRp: Math.max(0, Number(line.directMaterialCostRp) || 0),
+          otherDirectCostRp: Math.max(0, Number(line.otherDirectCostRp) || 0),
+          linkedInventoryItemId: line.linkedInventoryItemId ?? null,
+          inventoryUsageQty: Math.max(0, Number(line.inventoryUsageQty) || 0),
+        };
+      });
+    }
+    const matchedCat = catalogItems.find((c) => c.catalogCode === shoeInput.serviceCatalogCode);
+    return [
+      {
+        serviceCatalogCode: shoeInput.serviceCatalogCode,
+        catalogDisplayName: shoeInput.catalogDisplayName,
+        serviceCode: shoeInput.serviceCode,
+        templateId: shoeInput.templateId ?? matchedCat?.templateId ?? null,
+        financialCategory: shoeInput.financialCategory,
+        posPriceRp: Math.max(0, Number(shoeInput.posPriceRp) || 0),
+        directMaterialCostRp: Math.max(0, Number(shoeInput.directMaterialCostRp) || 0),
+        otherDirectCostRp: Math.max(0, Number(shoeInput.otherDirectCostRp) || 0),
+        linkedInventoryItemId: shoeInput.linkedInventoryItemId ?? null,
+        inventoryUsageQty: Math.max(0, Number(shoeInput.inventoryUsageQty) || 0),
+      },
+    ];
   }
 
   updateOrderDetails(actorId: string | undefined, orderId: string, input: OrderUpdateInput): ServerStateSnapshot {
@@ -6508,6 +6622,13 @@ export class ProductionQueueEngine {
     if (!input.customerName || !input.customerName.trim()) {
       throw new QueueEngineError(400, 'INVALID_ORDER', 'Nama pelanggan / mitra wajib diisi.');
     }
+    const newShoesInput = Array.isArray(input.newShoes) ? input.newShoes : [];
+    for (const s of newShoesInput) {
+      if (!s.brand || !s.brand.trim()) {
+        throw new QueueEngineError(400, 'INVALID_SHOE', 'Merk sepatu tambahan wajib diisi.');
+      }
+    }
+
     return this.runTx(() => {
       const row = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(orderId) as { data_json: string } | undefined;
       if (!row) throw new QueueEngineError(404, 'ORDER_NOT_FOUND', 'Order tidak ditemukan.');
@@ -6518,7 +6639,7 @@ export class ProductionQueueEngine {
 
       const now = Date.now();
       const partners = this.getKv<Partner[]>('partners', []);
-      const customers = this.getKv<Customer[]>('customers', []);
+      let customers = this.getKv<Customer[]>('customers', []);
 
       const nextEntityType: OrderEntityType = input.entityType === 'PARTNER' ? 'PARTNER' : input.entityType === 'CUSTOMER' ? 'CUSTOMER' : (order.entityType ?? 'CUSTOMER');
       let resolvedPartner: Partner | undefined;
@@ -6538,12 +6659,31 @@ export class ProductionQueueEngine {
         }
       }
 
+      const nextPricePending =
+        nextEntityType === 'PARTNER'
+          ? input.pricePending !== undefined
+            ? Boolean(input.pricePending)
+            : Boolean(order.pricePending)
+          : false;
+      if (nextPricePending && order.amountPaidRp > 0) {
+        throw new QueueEngineError(
+          400,
+          'PRICE_PENDING_HAS_PAYMENT',
+          'Order yang sudah memiliki pembayaran tidak dapat diubah menjadi harga belum ditentukan.'
+        );
+      }
+
       const displayName = resolvedPartner?.partnerName ?? input.customerName.trim();
       const displayPhone = input.customerPhone !== undefined ? (input.customerPhone?.trim() || null) : (order.customerPhone ?? null);
       const nextDeadline =
         input.deadlineMillis && Number.isFinite(input.deadlineMillis) && input.deadlineMillis > 0
           ? Number(input.deadlineMillis)
           : order.deadlineMillis;
+
+      const expressFeeRp = Math.max(0, Number(input.expressFeeRp ?? order.expressFeeRp) || 0);
+      const deliveryFeeRp = Math.max(0, Number(input.deliveryFeeRp ?? order.deliveryFeeRp) || 0);
+      const discountRp = Math.max(0, Number(input.discountRp ?? order.discountRp) || 0);
+      const otherDirectCostRp = Math.max(0, Number(input.otherDirectCostRp ?? order.otherDirectCostRp ?? 0) || 0);
 
       const orderShoes = (
         this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ? ORDER BY global_queue_seq ASC').all(order.id) as Array<{ data_json: string }>
@@ -6568,7 +6708,7 @@ export class ProductionQueueEngine {
 
         // Check if service catalog lines were edited on this POS order
         const hasEditedServiceLines = Array.isArray(patch?.serviceLines) && patch.serviceLines.length > 0;
-        const nextServiceLines: ShoeServiceLine[] = hasEditedServiceLines
+        const nextServiceLinesRaw: ShoeServiceLine[] = hasEditedServiceLines
           ? patch!.serviceLines!.map((l) => {
               const matchedCat = catalogItems.find((c) => c.catalogCode === l.serviceCatalogCode);
               return {
@@ -6581,6 +6721,9 @@ export class ProductionQueueEngine {
               };
             })
           : (shoe.serviceLines ?? []);
+        const nextServiceLines: ShoeServiceLine[] = nextPricePending
+          ? nextServiceLinesRaw.map((l) => ({ ...l, posPriceRp: 0 }))
+          : nextServiceLinesRaw;
 
         const nextPrimaryLine = nextServiceLines[0];
         const nextServiceCode: ServiceCode =
@@ -6603,11 +6746,13 @@ export class ProductionQueueEngine {
             ? nextServiceLines.map((l) => l.catalogDisplayName).filter(Boolean).join(' + ')
             : shoe.serviceName);
 
-        const nextPrice = hasEditedServiceLines
-          ? nextServiceLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0)
-          : patch
-            ? Math.max(0, Number(patch.posPriceRp) || 0)
-            : shoe.posPriceRp;
+        const nextPrice = nextPricePending
+          ? 0
+          : hasEditedServiceLines
+            ? nextServiceLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0)
+            : patch
+              ? Math.max(0, Number(patch.posPriceRp) || 0)
+              : shoe.posPriceRp;
         const nextMatCost = hasEditedServiceLines
           ? nextServiceLines.reduce((sum, l) => sum + Math.max(0, l.directMaterialCostRp), 0)
           : patch
@@ -6794,6 +6939,7 @@ export class ProductionQueueEngine {
           status: nextShoeStatus,
           initialConditionNotes: nextNotes,
           posPriceRp: nextPrice,
+          pricePending: nextPricePending,
           directMaterialCostRp: nextMatCost,
           deadlineMillis: nextShoeDeadline,
           updatedAt: now,
@@ -6805,16 +6951,293 @@ export class ProductionQueueEngine {
         return nextShoe;
       });
 
+      // Add brand-new pairs directly inside this existing order when provided
+      const newlyAddedShoes: Shoe[] = [];
+      if (newShoesInput.length > 0) {
+        const inventoryItems = this.getKv<InventoryItem[]>('inventoryItems', [...DEFAULT_INVENTORY_ITEMS]);
+        const inventoryMovements = this.getKv<InventoryMovement[]>('inventoryMovements', []);
+        const pairUsages = this.getKv<PairInventoryUsage[]>('pairInventoryUsage', []);
+        const updatedInventory = [...inventoryItems];
+        const newMovements: InventoryMovement[] = [];
+        const newPairUsages: PairInventoryUsage[] = [];
+
+        const maxGlobalRow = this.db.prepare('SELECT COALESCE(MAX(global_queue_seq), 0) AS max_seq FROM shoes').get() as {
+          max_seq: number;
+        };
+        let nextGlobalSeq = maxGlobalRow.max_seq;
+        let nextQueueCounter = Math.max(settings.queueSequenceCounter ?? 0, nextGlobalSeq);
+
+        const existingShoeCodes = new Set(updatedShoes.map((s) => s.shoeCode));
+        let maxPairSuffix = updatedShoes.reduce((maxVal, s) => {
+          const match = /-(\d+)$/.exec(s.shoeCode);
+          return match ? Math.max(maxVal, Number(match[1]) || 0) : maxVal;
+        }, updatedShoes.length);
+        const orderDigits = order.orderNumber.replace(/[^0-9]/g, '').padStart(4, '0').slice(-4) || '0000';
+
+        newShoesInput.forEach((shoeInput) => {
+          nextGlobalSeq += 1;
+          nextQueueCounter += 1;
+          maxPairSuffix += 1;
+          let shoeCode = `SH-${orderDigits}-${String(maxPairSuffix).padStart(2, '0')}`;
+          while (existingShoeCodes.has(shoeCode)) {
+            maxPairSuffix += 1;
+            shoeCode = `SH-${orderDigits}-${String(maxPairSuffix).padStart(2, '0')}`;
+          }
+          existingShoeCodes.add(shoeCode);
+
+          const shoeId = generateId('shoe');
+          const queueCode = `RSQ-${String(nextQueueCounter).padStart(3, '0')}`;
+          const shoeDeadlineMillis =
+            shoeInput.deadlineMillis ??
+            (shoeInput.deadlineDays && shoeInput.deadlineDays > 0
+              ? now + shoeInput.deadlineDays * 86_400_000
+              : nextDeadline);
+
+          const rawNewServiceLines = this.normalizeNewShoeLines(shoeInput, catalogItems);
+          const serviceLines = nextPricePending ? rawNewServiceLines.map((l) => ({ ...l, posPriceRp: 0 })) : rawNewServiceLines;
+          const primaryLine = serviceLines[0];
+          const primaryTpl =
+            resolveTemplateForService({
+              templates,
+              templateId: primaryLine.templateId,
+              serviceCode: primaryLine.serviceCode,
+              serviceCatalogCode: primaryLine.serviceCatalogCode,
+              catalogItems,
+            }) ?? templates[0];
+
+          const flattenedStages: Array<{
+            line: ShoeServiceLine;
+            tpl: ServiceTemplate;
+            displayServiceName: string;
+            stg: ServiceTemplate['stageConfigs'][number];
+            computedWage: ComputedStageWage;
+          }> = [];
+          const lineNames: string[] = [];
+
+          serviceLines.forEach((line) => {
+            const tpl =
+              resolveTemplateForService({
+                templates,
+                templateId: line.templateId,
+                serviceCode: line.serviceCode,
+                serviceCatalogCode: line.serviceCatalogCode,
+                catalogItems,
+              }) ?? templates[0];
+            const displayServiceName = line.catalogDisplayName?.trim() || tpl.name;
+            lineNames.push(displayServiceName);
+            const activeStages = [...tpl.stageConfigs]
+              .filter((st) => st.active)
+              .sort((a, b) => a.orderIndex - b.orderIndex);
+            const stageWages = computeStageWagesForTemplateLine({
+              template: tpl,
+              stages: activeStages,
+              linePosPriceRp: line.posPriceRp,
+              settings,
+            });
+            activeStages.forEach((stg, stgIdx) => {
+              flattenedStages.push({
+                line,
+                tpl,
+                displayServiceName,
+                stg,
+                computedWage: stageWages[stgIdx] ?? {
+                  stageCode: stg.stageCode,
+                  wageRp: stg.tariffRp,
+                  wageSourceMode: 'POLICY',
+                  wagePercentSnapshot: null,
+                  serviceLinePriceRp: line.posPriceRp,
+                },
+              });
+            });
+          });
+
+          const combinedServiceName = lineNames.join(' + ');
+          const shoePosPriceRp = nextPricePending ? 0 : serviceLines.reduce((sum, l) => sum + Math.max(0, l.posPriceRp), 0);
+          const shoeMaterialCostRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.directMaterialCostRp), 0);
+          const shoeOtherCostRp = serviceLines.reduce((sum, l) => sum + Math.max(0, l.otherDirectCostRp ?? 0), 0);
+
+          const addedShoe: Shoe = {
+            id: shoeId,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            shoeCode,
+            queueCode,
+            entityType: nextEntityType,
+            customerId: resolvedCustomerId,
+            partnerId: resolvedPartnerId,
+            partnerName: nextEntityType === 'PARTNER' ? displayName : null,
+            customerName: displayName,
+            brand: shoeInput.brand.trim(),
+            model: shoeInput.model?.trim() || null,
+            color: shoeInput.color?.trim() || null,
+            material: shoeInput.material?.trim() || null,
+            serviceCode: primaryLine.serviceCode,
+            serviceName: combinedServiceName,
+            serviceLines,
+            templateId: primaryTpl.id,
+            templateVersion: primaryTpl.version,
+            initialConditionNotes: shoeInput.initialConditionNotes?.trim() || null,
+            qrPayload: `RESHOES|${order.orderNumber}|${shoeCode}|${queueCode}|${shoeId}`,
+            status: 'WAITING',
+            currentStageIndex: 0,
+            totalStages: Math.max(1, flattenedStages.length),
+            archived: false,
+            archiveBatchId: null,
+            deadlineMillis: shoeDeadlineMillis,
+            createdAt: now,
+            updatedAt: now,
+            serviceCatalogCode: primaryLine.serviceCatalogCode,
+            financialCategory: primaryLine.financialCategory,
+            posPriceRp: shoePosPriceRp,
+            pricePending: nextPricePending,
+            directMaterialCostRp: shoeMaterialCostRp,
+            otherDirectCostRp: shoeOtherCostRp,
+            recognizedRevenueAtMillis: null,
+            globalQueueSeq: nextGlobalSeq,
+            queueStatus: 'ACTIVE',
+            holdReason: null,
+            heldById: null,
+            heldAtMillis: null,
+            stageTransitionFlag: false,
+            lastStageTransitionAtMillis: null,
+            isExpressPriority: expressFeeRp > 0,
+            priorityReason: expressFeeRp > 0 ? 'Express Order' : null,
+          };
+          this.saveShoe(addedShoe);
+          newlyAddedShoes.push(addedShoe);
+
+          flattenedStages.forEach(({ line, tpl, displayServiceName, stg, computedWage }, flatIdx) => {
+            const stageQueueKey = `${line.serviceCode}:${stg.stageCode}`;
+            affectedQueueKeys.add(stageQueueKey);
+            const maxQRow = this.db
+              .prepare('SELECT COALESCE(MAX(queue_number), 0) AS max_q FROM work_assignments WHERE stage_queue_key = ? AND archived = 0')
+              .get(stageQueueKey) as { max_q: number };
+
+            this.saveAssignment({
+              id: generateId('asg'),
+              orderId: order.id,
+              orderNumber: order.orderNumber,
+              shoeId,
+              shoeCode,
+              shoeSummary: `${addedShoe.brand}${addedShoe.model ? ` ${addedShoe.model}` : ''} (${addedShoe.color || '-'})`,
+              serviceCode: line.serviceCode,
+              serviceName: displayServiceName,
+              templateId: tpl.id,
+              stageCode: stg.stageCode,
+              stageName: serviceLines.length > 1 ? `${stg.name} (${displayServiceName})` : stg.name,
+              stageOrder: flatIdx,
+              requiredSkill: stg.requiredSkill,
+              estimatedMinutes: stg.estimatedMinutes,
+              wageSnapshotRp: computedWage.wageRp,
+              wageSourceMode: computedWage.wageSourceMode,
+              wagePercentSnapshot: computedWage.wagePercentSnapshot,
+              serviceLinePriceRp: computedWage.serviceLinePriceRp,
+              requireQc: stg.requireQc,
+              requirePhotoBefore: stg.requirePhotoBefore,
+              requirePhotoProcess: stg.requirePhotoProcess,
+              requirePhotoAfter: stg.requirePhotoAfter,
+              status: flatIdx === 0 ? 'WAITING' : 'LOCKED',
+              technicianId: null,
+              technicianName: null,
+              assignedToAccountId: null,
+              workNotes: null,
+              qcRejectionReason: null,
+              reworkCount: 0,
+              photoCount: 0,
+              archived: false,
+              archiveBatchId: null,
+              deadlineMillis: shoeDeadlineMillis,
+              queueNumber: maxQRow.max_q + 1,
+              stageQueueKey,
+              claimedAtMillis: null,
+              startedAtMillis: null,
+              completedAtMillis: null,
+              approvedAtMillis: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+          });
+
+          this.notifyManagers({
+            workOrderId: addedShoe.id,
+            shoeCode: addedShoe.shoeCode,
+            type: 'NEW_ORDER',
+            title: 'Sepatu Tambahan Masuk Order',
+            message: `${queueCode} · ${addedShoe.shoeCode} (${addedShoe.serviceName}) ditambahkan ke ${order.orderNumber}`,
+            keyPrefix: `add_shoe_edit:${addedShoe.id}`,
+            deepLinkScreen: 'production_control_center',
+          });
+
+          serviceLines.forEach((line) => {
+            const invId = resolveInventoryItemIdForShoe(line, catalogItems);
+            if (invId) {
+              const qty = Math.max(1, line.inventoryUsageQty || 1);
+              const itemIdx = updatedInventory.findIndex((i) => i.id === invId);
+              if (itemIdx >= 0) {
+                const target = updatedInventory[itemIdx];
+                const before = target.currentStock;
+                const after = before - qty;
+                updatedInventory[itemIdx] = { ...target, currentStock: after, updatedAt: now };
+                newMovements.push({
+                  id: generateId('mov'),
+                  itemId: target.id,
+                  itemName: target.name,
+                  movementType: 'STOCK_OUT_ORDER',
+                  quantityDelta: -qty,
+                  stockBefore: before,
+                  stockAfter: after,
+                  unitCostRp: target.unitCostRp,
+                  referenceOrderId: order.id,
+                  referenceOrderNumber: order.orderNumber,
+                  referenceShoeCode: shoeCode,
+                  notes: `Pemakaian otomatis tambah sepatu ${order.orderNumber} (${shoeCode} - ${line.catalogDisplayName})`,
+                  actorUid: actor.id,
+                  actorName: actor.displayName,
+                  createdAt: now,
+                });
+                newPairUsages.push({
+                  id: generateId('piu'),
+                  orderId: order.id,
+                  orderNumber: order.orderNumber,
+                  shoeId,
+                  shoeCode,
+                  inventoryItemId: target.id,
+                  inventoryItemName: target.name,
+                  unit: target.unit,
+                  quantityUsed: qty,
+                  unitCostRp: target.unitCostRp,
+                  totalCostRp: qty * target.unitCostRp,
+                  stockBefore: before,
+                  stockAfter: after,
+                  status: 'CONSUMED',
+                  notes: `Otomatis dari layanan tambahan ${line.catalogDisplayName}`,
+                  actorId: actor.id,
+                  actorName: actor.displayName,
+                  createdAt: now,
+                  updatedAt: now,
+                });
+              }
+            }
+          });
+        });
+
+        this.setKv(
+          'settings',
+          { ...settings, queueSequenceCounter: nextQueueCounter, updatedAt: now },
+          now
+        );
+        this.setKv('inventoryItems', updatedInventory, now);
+        this.setKv('inventoryMovements', [...newMovements, ...inventoryMovements], now);
+        this.setKv('pairInventoryUsage', [...newPairUsages, ...pairUsages], now);
+      }
+
       affectedQueueKeys.forEach((k) => this.recomputeAllStageQueues(k));
 
-      const expressFeeRp = Math.max(0, Number(input.expressFeeRp ?? order.expressFeeRp) || 0);
-      const deliveryFeeRp = Math.max(0, Number(input.deliveryFeeRp ?? order.deliveryFeeRp) || 0);
-      const discountRp = Math.max(0, Number(input.discountRp ?? order.discountRp) || 0);
-      const otherDirectCostRp = Math.max(0, Number(input.otherDirectCostRp ?? order.otherDirectCostRp ?? 0) || 0);
-      const posSubtotalRp = updatedShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0);
-      const totalBillRp = Math.max(0, posSubtotalRp + expressFeeRp + deliveryFeeRp - discountRp);
+      const allOrderShoes = [...updatedShoes, ...newlyAddedShoes];
+      const posSubtotalRp = nextPricePending ? 0 : allOrderShoes.reduce((sum, s) => sum + Math.max(0, s.posPriceRp), 0);
+      const totalBillRp = nextPricePending ? 0 : Math.max(0, posSubtotalRp + expressFeeRp + deliveryFeeRp - discountRp);
 
-      if (order.amountPaidRp > totalBillRp && totalBillRp > 0) {
+      if (!nextPricePending && order.amountPaidRp > totalBillRp && totalBillRp > 0) {
         throw new QueueEngineError(
           400,
           'BILL_BELOW_PAID',
@@ -6831,6 +7254,9 @@ export class ProductionQueueEngine {
               ? 'PARTIAL'
               : 'DP';
 
+      const nextOrderStatus: OrderStatus =
+        newlyAddedShoes.length > 0 && order.status === 'COMPLETED' ? 'IN_PROGRESS' : order.status;
+
       const updatedOrder: Order = {
         ...order,
         entityType: nextEntityType,
@@ -6845,6 +7271,8 @@ export class ProductionQueueEngine {
         customerPhone: displayPhone,
         notes: input.notes !== undefined ? (input.notes?.trim() || null) : order.notes,
         orderSource: input.orderSource ?? order.orderSource,
+        status: nextOrderStatus,
+        totalShoes: allOrderShoes.length,
         deadlineMillis: nextDeadline,
         expressFeeRp,
         deliveryFeeRp,
@@ -6853,17 +7281,50 @@ export class ProductionQueueEngine {
         posSubtotalRp,
         totalBillRp,
         paymentStatus,
+        pricePending: nextPricePending,
         updatedAt: now,
       };
       this.saveOrder(updatedOrder);
 
-      this.recordOutboxEvent('ORDER_UPDATED', order.id, `order_upd:${order.id}:${now}`, `Update order ${order.orderNumber} total Rp${totalBillRp}`, now);
+      if (nextEntityType === 'CUSTOMER' && resolvedCustomerId && (newlyAddedShoes.length > 0 || totalBillRp !== order.totalBillRp)) {
+        const custIdx = customers.findIndex((c) => c.id === resolvedCustomerId);
+        if (custIdx >= 0) {
+          const cur = customers[custIdx];
+          const deltaBill = totalBillRp - order.totalBillRp;
+          const nextSpent = Math.max(0, cur.totalSpentRp + deltaBill);
+          const nextPairs = Math.max(0, cur.totalPairs + newlyAddedShoes.length);
+          customers = customers.map((c, idx) =>
+            idx === custIdx
+              ? {
+                  ...cur,
+                  phone: displayPhone || cur.phone,
+                  lastTxAt: now,
+                  totalPairs: nextPairs,
+                  totalSpentRp: nextSpent,
+                  segment: cur.segment === 'VIP' || nextSpent >= 1_500_000 ? 'VIP' : cur.segment,
+                  updatedAt: now,
+                }
+              : c
+          );
+          this.setKv('customers', customers, now);
+        }
+      }
+
+      this.recordOutboxEvent(
+        'ORDER_UPDATED',
+        order.id,
+        `order_upd:${order.id}:${now}`,
+        `Update order ${order.orderNumber} (${allOrderShoes.length} psg) total Rp${totalBillRp}`,
+        now
+      );
       this.insertAuditLog(
         actor,
         'UPDATE_ORDER_DETAILS',
         'Order',
         order.id,
-        `Order ${order.orderNumber} diperbarui (${displayName} • Total Rp${totalBillRp.toLocaleString('id-ID')})`
+        `Order ${order.orderNumber} diperbarui (${displayName} • ${allOrderShoes.length} pasang${
+          newlyAddedShoes.length > 0 ? `, +${newlyAddedShoes.length} sepatu baru` : ''
+        } • Total Rp${totalBillRp.toLocaleString('id-ID')})`
       );
       return this.getFullSnapshot();
     });
@@ -7192,12 +7653,16 @@ export class ProductionQueueEngine {
       const oRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(shoe.orderId) as { data_json: string } | undefined;
       if (oRow) {
         const ord = JSON.parse(oRow.data_json) as Order;
-        this.saveOrder({
+        const nextOrder: Order = {
           ...ord,
           status: isOrderCompleted ? 'COMPLETED' : hasInProgress ? 'IN_PROGRESS' : 'OPEN',
           recognizedAtMillis: isOrderCompleted ? (ord.recognizedAtMillis ?? now) : null,
           updatedAt: now,
-        });
+        };
+        this.saveOrder(nextOrder);
+        if (isOrderCompleted && ord.status !== 'COMPLETED') {
+          this.maybeEnqueueOrderCompletedWhatsApp(nextOrder, orderShoes, now);
+        }
       }
 
       affectedQueueKeys.forEach((key) => this.recomputeAllStageQueues(key));
@@ -8426,6 +8891,7 @@ export class ProductionQueueEngine {
   exportSystemBackupPayload(options?: {
     includePhotos?: boolean;
     photoResolutionMode?: BackupPhotoResolutionMode;
+    forceAll?: boolean;
   }): {
     exportedAt: number;
     schemaVersion: number;
@@ -8435,11 +8901,19 @@ export class ProductionQueueEngine {
     backupManifest: PortableBackupManifest;
   } {
     const backupSettings = this.getResolvedBackupSettings();
-    const includePhotos = options?.includePhotos ?? backupSettings.includeAllPhotos;
-    const mode: BackupPhotoResolutionMode = options?.photoResolutionMode ?? backupSettings.photoResolutionMode;
+    const forceAll = Boolean(options?.forceAll);
+    const includePhotos = forceAll ? true : (options?.includePhotos ?? backupSettings.includeAllPhotos);
+    const mode: BackupPhotoResolutionMode = forceAll
+      ? 'ALL_VARIANTS'
+      : (options?.photoResolutionMode ?? backupSettings.photoResolutionMode);
+
+    const includeOrderAndWork = forceAll || (includePhotos && backupSettings.includeOrderAndWorkPhotos);
+    const includeFinance = forceAll || (includePhotos && backupSettings.includeFinanceReceipts);
+    const includeKasDapur = forceAll || (includePhotos && backupSettings.includeKasDapurAttachments);
+    const includeHris = forceAll || (includePhotos && backupSettings.includeHrisAttendancePhotos);
 
     // Migrate any inline order/work base64 photos to media_store only when exporting photos cleanly
-    if (includePhotos && backupSettings.includeOrderAndWorkPhotos) {
+    if (includeOrderAndWork) {
       this.migrateInlineBase64PhotosToMediaStore();
     }
 
@@ -8449,36 +8923,27 @@ export class ProductionQueueEngine {
     const snapshot: ServerStateSnapshot = {
       ...baseSnapshot,
       ...hrisFull,
-      orderPhotos:
-        includePhotos && backupSettings.includeOrderAndWorkPhotos ? baseSnapshot.orderPhotos : [],
-      workPhotos:
-        includePhotos && backupSettings.includeOrderAndWorkPhotos ? baseSnapshot.workPhotos : [],
-      payrollPayments:
-        includePhotos && backupSettings.includeFinanceReceipts
-          ? baseSnapshot.payrollPayments
-          : baseSnapshot.payrollPayments.map((p) => ({ ...p, receiptImageDataUrl: null })),
-      operatingExpenses:
-        includePhotos && backupSettings.includeFinanceReceipts
-          ? baseSnapshot.operatingExpenses
-          : baseSnapshot.operatingExpenses.map((e) => ({ ...e, receiptImageDataUrl: null })),
-      kasDapurAttachments:
-        includePhotos && backupSettings.includeKasDapurAttachments ? hrisFull.kasDapurAttachments : [],
-      kasDapurExpenseRequests:
-        includePhotos && backupSettings.includeKasDapurAttachments
-          ? hrisFull.kasDapurExpenseRequests
-          : hrisFull.kasDapurExpenseRequests.map((r) => ({ ...r, attachmentUrl: null })),
-      attendanceRecords:
-        includePhotos && backupSettings.includeHrisAttendancePhotos
-          ? hrisFull.attendanceRecords
-          : hrisFull.attendanceRecords.map((r) => ({ ...r, checkInPhotoDataUrl: null })),
-      attendanceLeaves:
-        includePhotos && backupSettings.includeHrisAttendancePhotos
-          ? hrisFull.attendanceLeaves
-          : hrisFull.attendanceLeaves.map((l) => ({ ...l, attachmentUrl: null })),
-      attendanceCorrections:
-        includePhotos && backupSettings.includeHrisAttendancePhotos
-          ? hrisFull.attendanceCorrections
-          : hrisFull.attendanceCorrections.map((c) => ({ ...c, evidenceUrl: null })),
+      orderPhotos: includeOrderAndWork ? baseSnapshot.orderPhotos : [],
+      workPhotos: includeOrderAndWork ? baseSnapshot.workPhotos : [],
+      payrollPayments: includeFinance
+        ? baseSnapshot.payrollPayments
+        : baseSnapshot.payrollPayments.map((p) => ({ ...p, receiptImageDataUrl: null })),
+      operatingExpenses: includeFinance
+        ? baseSnapshot.operatingExpenses
+        : baseSnapshot.operatingExpenses.map((e) => ({ ...e, receiptImageDataUrl: null })),
+      kasDapurAttachments: includeKasDapur ? hrisFull.kasDapurAttachments : [],
+      kasDapurExpenseRequests: includeKasDapur
+        ? hrisFull.kasDapurExpenseRequests
+        : hrisFull.kasDapurExpenseRequests.map((r) => ({ ...r, attachmentUrl: null })),
+      attendanceRecords: includeHris
+        ? hrisFull.attendanceRecords
+        : hrisFull.attendanceRecords.map((r) => ({ ...r, checkInPhotoDataUrl: null })),
+      attendanceLeaves: includeHris
+        ? hrisFull.attendanceLeaves
+        : hrisFull.attendanceLeaves.map((l) => ({ ...l, attachmentUrl: null })),
+      attendanceCorrections: includeHris
+        ? hrisFull.attendanceCorrections
+        : hrisFull.attendanceCorrections.map((c) => ({ ...c, evidenceUrl: null })),
     };
 
     const pinRecords = (
@@ -8492,7 +8957,7 @@ export class ProductionQueueEngine {
     const photoInventory = this.getBackupPhotoInventory();
     let mediaPayloads: BackupMediaPayloadEntry[] | undefined;
     let mediaPayloadsBytes = 0;
-    if (includePhotos && backupSettings.includeOrderAndWorkPhotos) {
+    if (includeOrderAndWork) {
       const exportedMedia = this.syncMedia.exportMediaPayloads(mode);
       mediaPayloads = exportedMedia.entries;
       mediaPayloadsBytes = exportedMedia.totalBytes;
@@ -8500,15 +8965,36 @@ export class ProductionQueueEngine {
 
     const backupManifest: PortableBackupManifest = {
       includePhotos,
+      forceAll,
       photoResolutionMode: includePhotos ? mode : 'NONE',
       mediaPayloadsCount: mediaPayloads?.length ?? 0,
       mediaPayloadsBytes,
       photoInventory,
       categoriesIncluded: {
-        orderAndWorkPhotos: includePhotos && backupSettings.includeOrderAndWorkPhotos,
-        financeReceipts: includePhotos && backupSettings.includeFinanceReceipts,
-        kasDapurAttachments: includePhotos && backupSettings.includeKasDapurAttachments,
-        hrisAttendancePhotos: includePhotos && backupSettings.includeHrisAttendancePhotos,
+        orderAndWorkPhotos: includeOrderAndWork,
+        financeReceipts: includeFinance,
+        kasDapurAttachments: includeKasDapur,
+        hrisAttendancePhotos: includeHris,
+      },
+      dataCounts: {
+        orders: snapshot.orders.length,
+        shoes: snapshot.shoes.length,
+        assignments: snapshot.assignments.length,
+        customers: snapshot.customers.length,
+        partners: snapshot.partners.length,
+        members: snapshot.members.length,
+        invites: snapshot.invites.length,
+        pinRecords: pinRecords.length,
+        templates: snapshot.templates.length,
+        catalogItems: snapshot.catalogItems.length,
+        inventoryItems: snapshot.inventoryItems.length,
+        operatingExpenses: snapshot.operatingExpenses.length,
+        payrollPayments: snapshot.payrollPayments.length,
+        kasDapurTransactions: hrisFull.kasDapurTransactions?.length ?? 0,
+        attendanceRecords: hrisFull.attendanceRecords.length,
+        sopDocuments: snapshot.sopDocuments?.length ?? 0,
+        whatsappTemplates: snapshot.whatsappTemplates.length,
+        settingsIncluded: Boolean(snapshot.settings),
       },
     };
 
@@ -8527,6 +9013,7 @@ export class ProductionQueueEngine {
     options?: {
       includePhotos?: boolean;
       photoResolutionMode?: BackupPhotoResolutionMode;
+      forceAll?: boolean;
     }
   ): {
     exportedAt: number;
@@ -8675,6 +9162,10 @@ export class ProductionQueueEngine {
       const defaultTarget = createDefaultOwnerTarget(now);
       if (s.ownerTarget && typeof s.ownerTarget === 'object') {
         this.setKv('ownerTarget', { ...defaultTarget, ...s.ownerTarget }, now);
+      }
+      const defaultWaAgent = createDefaultWhatsAppAgentConfig(now);
+      if (s.whatsappAgentConfig && typeof s.whatsappAgentConfig === 'object') {
+        this.setKv('whatsappAgentConfig', { ...defaultWaAgent, ...s.whatsappAgentConfig }, now);
       }
 
       const techAllowedArrayKeys: Array<keyof ServerStateSnapshot> = [
@@ -9039,6 +9530,20 @@ export class ProductionQueueEngine {
           preExistingFinancialMap.set(fk, curArr);
         }
       }
+      const isDataOnlyRestore = payload.backupManifest?.includePhotos === false;
+      const preExistingOrderPhotos = isDataOnlyRestore ? this.getKv<OrderPhoto[]>('orderPhotos', []) : [];
+      const preExistingWorkPhotos = isDataOnlyRestore ? this.getKv<WorkPhoto[]>('workPhotos', []) : [];
+      const preExistingHris = isDataOnlyRestore ? this.hrisKas.readSnapshotSlice({ fullBackup: true }) : null;
+      const prePayrollReceiptById = new Map<string, string>();
+      const preOpexReceiptById = new Map<string, string>();
+      if (isDataOnlyRestore) {
+        (preExistingFinancialMap.get('payrollPayments') as Array<{ id?: string; receiptImageDataUrl?: string | null }> | undefined)?.forEach((p) => {
+          if (p?.id && p.receiptImageDataUrl) prePayrollReceiptById.set(p.id, p.receiptImageDataUrl);
+        });
+        (preExistingFinancialMap.get('operatingExpenses') as Array<{ id?: string; receiptImageDataUrl?: string | null }> | undefined)?.forEach((e) => {
+          if (e?.id && e.receiptImageDataUrl) preOpexReceiptById.set(e.id, e.receiptImageDataUrl);
+        });
+      }
       this.kvCache.clear();
       this.storageEpoch = generateId('ssot_epoch');
       this.db.exec(`
@@ -9069,6 +9574,10 @@ export class ProductionQueueEngine {
       const defaultTarget = createDefaultOwnerTarget(now);
       if (s.ownerTarget && typeof s.ownerTarget === 'object') {
         this.setKv('ownerTarget', { ...defaultTarget, ...s.ownerTarget }, now);
+      }
+      const defaultWaAgent = createDefaultWhatsAppAgentConfig(now);
+      if (s.whatsappAgentConfig && typeof s.whatsappAgentConfig === 'object') {
+        this.setKv('whatsappAgentConfig', { ...defaultWaAgent, ...s.whatsappAgentConfig }, now);
       }
 
       const arrayKvKeys: Array<keyof ServerStateSnapshot> = [
@@ -9134,6 +9643,42 @@ export class ProductionQueueEngine {
       for (const [fk, preservedRows] of preExistingFinancialMap.entries()) {
         if (!Array.isArray(s[fk]) && preservedRows.length > 0) {
           this.setKv(fk, preservedRows, now);
+        }
+      }
+      if (isDataOnlyRestore) {
+        if ((!Array.isArray(s.orderPhotos) || s.orderPhotos.length === 0) && preExistingOrderPhotos.length > 0) {
+          this.setKv('orderPhotos', preExistingOrderPhotos, now);
+        }
+        if ((!Array.isArray(s.workPhotos) || s.workPhotos.length === 0) && preExistingWorkPhotos.length > 0) {
+          this.setKv('workPhotos', preExistingWorkPhotos, now);
+        }
+        if (prePayrollReceiptById.size > 0) {
+          const curPay = this.getKv<Array<Record<string, unknown>>>('payrollPayments', []);
+          this.setKv(
+            'payrollPayments',
+            curPay.map((p) => {
+              const id = String(p.id ?? '');
+              if (!p.receiptImageDataUrl && prePayrollReceiptById.has(id)) {
+                return { ...p, receiptImageDataUrl: prePayrollReceiptById.get(id)! };
+              }
+              return p;
+            }),
+            now
+          );
+        }
+        if (preOpexReceiptById.size > 0) {
+          const curOpex = this.getKv<Array<Record<string, unknown>>>('operatingExpenses', []);
+          this.setKv(
+            'operatingExpenses',
+            curOpex.map((e) => {
+              const id = String(e.id ?? '');
+              if (!e.receiptImageDataUrl && preOpexReceiptById.has(id)) {
+                return { ...e, receiptImageDataUrl: preOpexReceiptById.get(id)! };
+              }
+              return e;
+            }),
+            now
+          );
         }
       }
       if (s.techScoreWeights && typeof s.techScoreWeights === 'object') {
@@ -9476,11 +10021,65 @@ export class ProductionQueueEngine {
       // Backfill any missing technician earnings (including Panca) from approved order stages after backup/partial restore
       this.backfillMissingEarningsFromApprovedStagesInternal();
 
-      // Restore or preserve HRIS & Kas Dapur records atomically
-      this.hrisKas.restoreSnapshotSlice(s, now);
+      // Restore or preserve HRIS & Kas Dapur records atomically (preserve attachments/selfies on data-only restores)
+      if (isDataOnlyRestore && preExistingHris) {
+        const preKasAtts = preExistingHris.kasDapurAttachments || [];
+        const preReqUrl = new Map<string, string>();
+        (preExistingHris.kasDapurExpenseRequests || []).forEach((r) => {
+          if (r.id && r.attachmentUrl) preReqUrl.set(r.id, r.attachmentUrl);
+        });
+        const preSelfie = new Map<string, string>();
+        (preExistingHris.attendanceRecords || []).forEach((r) => {
+          if (r.id && r.checkInPhotoDataUrl) preSelfie.set(r.id, r.checkInPhotoDataUrl);
+        });
+        const preLeaveUrl = new Map<string, string>();
+        (preExistingHris.attendanceLeaves || []).forEach((l) => {
+          if (l.id && l.attachmentUrl) preLeaveUrl.set(l.id, l.attachmentUrl);
+        });
+        const preCorrUrl = new Map<string, string>();
+        (preExistingHris.attendanceCorrections || []).forEach((c) => {
+          if (c.id && c.evidenceUrl) preCorrUrl.set(c.id, c.evidenceUrl);
+        });
+        const mergedHrisSlice = {
+          ...s,
+          kasDapurAttachments:
+            Array.isArray(s.kasDapurAttachments) && s.kasDapurAttachments.length > 0
+              ? s.kasDapurAttachments
+              : preKasAtts,
+          kasDapurExpenseRequests: Array.isArray(s.kasDapurExpenseRequests)
+            ? s.kasDapurExpenseRequests.map((r) =>
+                !r.attachmentUrl && preReqUrl.has(r.id) ? { ...r, attachmentUrl: preReqUrl.get(r.id)! } : r
+              )
+            : s.kasDapurExpenseRequests,
+          attendanceRecords: Array.isArray(s.attendanceRecords)
+            ? s.attendanceRecords.map((r) =>
+                !r.checkInPhotoDataUrl && preSelfie.has(r.id)
+                  ? { ...r, checkInPhotoDataUrl: preSelfie.get(r.id)! }
+                  : r
+              )
+            : s.attendanceRecords,
+          attendanceLeaves: Array.isArray(s.attendanceLeaves)
+            ? s.attendanceLeaves.map((l) =>
+                !l.attachmentUrl && preLeaveUrl.has(l.id) ? { ...l, attachmentUrl: preLeaveUrl.get(l.id)! } : l
+              )
+            : s.attendanceLeaves,
+          attendanceCorrections: Array.isArray(s.attendanceCorrections)
+            ? s.attendanceCorrections.map((c) =>
+                !c.evidenceUrl && preCorrUrl.has(c.id) ? { ...c, evidenceUrl: preCorrUrl.get(c.id)! } : c
+              )
+            : s.attendanceCorrections,
+        };
+        this.hrisKas.restoreSnapshotSlice(mergedHrisSlice, now);
+      } else {
+        this.hrisKas.restoreSnapshotSlice(s, now);
+      }
 
       // Restore full media_store binaries + media_assets table if provided in backup payload
-      if (Array.isArray(payload.mediaPayloads)) {
+      // Guard: never wipe existing media_assets if incoming backup was explicitly data-only (includePhotos: false)
+      if (
+        Array.isArray(payload.mediaPayloads) &&
+        (payload.mediaPayloads.length > 0 || payload.backupManifest?.includePhotos !== false)
+      ) {
         this.syncMedia.restoreMediaPayloads(payload.mediaPayloads, {
           replaceExisting: !mergeWithPartialTech,
         });
@@ -12191,25 +12790,24 @@ export class ProductionQueueEngine {
     const page = Math.max(1, Math.floor(Number(opts?.page ?? 1) || 1));
     const pageSize = Math.min(100, Math.max(1, Math.floor(Number(opts?.pageSize ?? 25) || 25)));
     const archivedVal = opts?.archived ? 1 : 0;
+    const statusFilter = opts?.status && opts.status !== 'ALL' ? opts.status : '';
+    const searchTrim = opts?.search ? opts.search.trim() : '';
+    const searchLike = searchTrim ? `%${searchTrim}%` : '';
 
-    let whereSql = 'WHERE archived = ? AND deleted_at IS NULL';
-    const bindings: Array<string | number> = [archivedVal];
-    if (opts?.status && opts.status !== 'ALL') {
-      whereSql += ' AND status = ?';
-      bindings.push(opts.status);
-    }
-    if (opts?.search && opts.search.trim()) {
-      const like = `%${opts.search.trim()}%`;
-      whereSql += ' AND (order_number LIKE ? OR data_json LIKE ?)';
-      bindings.push(like, like);
-    }
-
-    const totalRow = this.db.prepare(`SELECT COUNT(*) AS c FROM orders ${whereSql}`).get(...bindings) as { c: number };
+    const totalRow = this.db
+      .prepare(
+        'SELECT COUNT(*) AS c FROM orders WHERE archived = ? AND deleted_at IS NULL AND (? = \'\' OR status = ?) AND (? = \'\' OR order_number LIKE ? OR data_json LIKE ?)'
+      )
+      .get(archivedVal, statusFilter, statusFilter, searchTrim, searchLike, searchLike) as { c: number };
     const totalCount = Number(totalRow?.c ?? 0);
     const offset = (page - 1) * pageSize;
     const rows = this.db
-      .prepare(`SELECT data_json FROM orders ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(...bindings, pageSize, offset) as Array<{ data_json: string }>;
+      .prepare(
+        'SELECT data_json FROM orders WHERE archived = ? AND deleted_at IS NULL AND (? = \'\' OR status = ?) AND (? = \'\' OR order_number LIKE ? OR data_json LIKE ?) ORDER BY created_at DESC LIMIT ? OFFSET ?'
+      )
+      .all(archivedVal, statusFilter, statusFilter, searchTrim, searchLike, searchLike, pageSize, offset) as Array<{
+      data_json: string;
+    }>;
 
     const items = rows.map((r) => JSON.parse(r.data_json) as Order);
     return {
@@ -12229,24 +12827,23 @@ export class ProductionQueueEngine {
     const page = Math.max(1, Math.floor(Number(opts?.page ?? 1) || 1));
     const pageSize = Math.min(100, Math.max(1, Math.floor(Number(opts?.pageSize ?? 25) || 25)));
     const archivedVal = opts?.archived ? 1 : 0;
+    const queueStatusFilter = opts?.queueStatus && opts.queueStatus !== 'ALL' ? opts.queueStatus : '';
+    const serviceCodeFilter = opts?.serviceCode && opts.serviceCode !== 'ALL' ? opts.serviceCode : '';
 
-    let whereSql = 'WHERE archived = ? AND deleted_at IS NULL';
-    const bindings: Array<string | number> = [archivedVal];
-    if (opts?.queueStatus && opts.queueStatus !== 'ALL') {
-      whereSql += ' AND queue_status = ?';
-      bindings.push(opts.queueStatus);
-    }
-    if (opts?.serviceCode && opts.serviceCode !== 'ALL') {
-      whereSql += ' AND service_code = ?';
-      bindings.push(opts.serviceCode);
-    }
-
-    const totalRow = this.db.prepare(`SELECT COUNT(*) AS c FROM shoes ${whereSql}`).get(...bindings) as { c: number };
+    const totalRow = this.db
+      .prepare(
+        'SELECT COUNT(*) AS c FROM shoes WHERE archived = ? AND deleted_at IS NULL AND (? = \'\' OR queue_status = ?) AND (? = \'\' OR service_code = ?)'
+      )
+      .get(archivedVal, queueStatusFilter, queueStatusFilter, serviceCodeFilter, serviceCodeFilter) as { c: number };
     const totalCount = Number(totalRow?.c ?? 0);
     const offset = (page - 1) * pageSize;
     const rows = this.db
-      .prepare(`SELECT data_json FROM shoes ${whereSql} ORDER BY global_queue_seq ASC, created_at ASC LIMIT ? OFFSET ?`)
-      .all(...bindings, pageSize, offset) as Array<{ data_json: string }>;
+      .prepare(
+        'SELECT data_json FROM shoes WHERE archived = ? AND deleted_at IS NULL AND (? = \'\' OR queue_status = ?) AND (? = \'\' OR service_code = ?) ORDER BY global_queue_seq ASC, created_at ASC LIMIT ? OFFSET ?'
+      )
+      .all(archivedVal, queueStatusFilter, queueStatusFilter, serviceCodeFilter, serviceCodeFilter, pageSize, offset) as Array<{
+      data_json: string;
+    }>;
 
     const items = rows.map((r) => JSON.parse(r.data_json) as Shoe);
     return {
@@ -13363,5 +13960,826 @@ export class ProductionQueueEngine {
       const reconciliation = this.hrisKas.reconcileKasDapurMonth(actor, input);
       return { reconciliation, snapshot: this.getFullSnapshot() };
     });
+  }
+
+  // =========================================================================
+  // WHATSAPP BUSINESS AUTO-AGENT (ORDER ALL-COMPLETED NOTIFICATIONS)
+  // =========================================================================
+
+  getWhatsAppAgentConfig(): WhatsAppAgentConfig {
+    const now = Date.now();
+    return {
+      ...createDefaultWhatsAppAgentConfig(now),
+      ...this.getKv<Partial<WhatsAppAgentConfig>>('whatsappAgentConfig', {}),
+    };
+  }
+
+  private getActiveShopNameForAgent(): string {
+    const cfg = this.getWhatsAppAgentConfig();
+    if (cfg.shopNameOverride && cfg.shopNameOverride.trim()) return cfg.shopNameOverride.trim();
+    const printer = this.getKv<PrinterReceiptSettings>('printerSettings', createDefaultPrinterSettings(Date.now()));
+    return (printer.businessName || 'ReShoes Banjarbaru').trim();
+  }
+
+  private resolveRecipientPhoneForOrder(order: Order): string {
+    const direct = (order.customerPhone || '').trim();
+    if (direct) return direct;
+    if (order.partnerId) {
+      const partners = this.getKv<Partner[]>('partners', []);
+      const partner = partners.find((p) => p.id === order.partnerId);
+      if (partner?.phone) return partner.phone.trim();
+    }
+    if (order.customerId) {
+      const customers = this.getKv<Customer[]>('customers', []);
+      const customer = customers.find((c) => c.id === order.customerId);
+      if (customer?.phone) return customer.phone.trim();
+    }
+    return '';
+  }
+
+  private getTemplateBodyForAgent(templateKey: WhatsAppTemplateKey): string | null {
+    const templates = this.getKv<WhatsAppTemplate[]>('whatsappTemplates', createDefaultWhatsAppTemplates(Date.now()));
+    const tpl = templates.find((t) => t.templateKey === templateKey && t.active);
+    if (!tpl) return null;
+    // Use structured default message builder for READY_FOR_PICKUP unless user customized it away from blank
+    if (templateKey === 'READY_FOR_PICKUP' && !tpl.body.includes('{{link_lacak}}')) {
+      return null;
+    }
+    return tpl.body;
+  }
+
+  private autoEventKeyForOrder(orderId: string): string {
+    return `${orderId}_AUTO_ALL_COMPLETED`;
+  }
+
+  private maybeEnqueueOrderCompletedWhatsApp(order: Order, orderShoes: Shoe[], now: number): void {
+    if (order.archived) return;
+    const cfg = this.getWhatsAppAgentConfig();
+    if (!cfg.enabled || !cfg.autoSendOnAllCompleted) return;
+    if (order.partnerId && !cfg.sendToPartners) return;
+
+    const activeShoes = orderShoes.filter((s) => s.status !== 'ARCHIVED');
+    if (activeShoes.length > 0 && !activeShoes.every((s) => s.status === 'COMPLETED')) return;
+
+    const rawPhone = this.resolveRecipientPhoneForOrder(order);
+    const normalizedPhone = normalizeE164Phone(rawPhone);
+    if (!normalizedPhone) return;
+
+    const eventKey = this.autoEventKeyForOrder(order.id);
+    const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+    const existing = logs.find(
+      (l) =>
+        l.eventKey === eventKey &&
+        (l.status === 'QUEUED_AGENT' ||
+          l.status === 'SENT_AUTO' ||
+          l.status === 'DELIVERED' ||
+          l.status === 'READ')
+    );
+    if (existing) return;
+
+    const { messageBody } = buildOrderCompletedAgentMessage({
+      order,
+      shoes: orderShoes,
+      shopName: this.getActiveShopNameForAgent(),
+      customTemplateBody: this.getTemplateBodyForAgent(cfg.templateKey),
+    });
+
+    const entry: WhatsAppMessageLog = {
+      id: generateId('wa_auto'),
+      eventKey,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      shoeId: null,
+      stageCode: 'ORDER_COMPLETED',
+      templateKey: cfg.templateKey || 'READY_FOR_PICKUP',
+      recipientPhone: normalizedPhone,
+      messageBody,
+      status: 'QUEUED_AGENT',
+      isResend: false,
+      errorMessage: null,
+      provider: 'META_CLOUD_API',
+      providerMessageId: null,
+      providerStatus: 'QUEUED',
+      autoTriggered: true,
+      deliveredAt: null,
+      readAt: null,
+      updatedAt: now,
+      sentById: 'wa_business_agent',
+      sentByName: 'Agent WA Business',
+      createdAt: now,
+    };
+    this.setKv('whatsappLogs', [entry, ...logs], now);
+  }
+
+  updateWhatsAppAgentConfig(
+    actorId: string | undefined,
+    patch: Partial<WhatsAppAgentConfig>,
+  ): { config: WhatsAppAgentConfig; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const prev = this.getWhatsAppAgentConfig();
+      const allowedTemplateKeys: WhatsAppTemplateKey[] = [
+        'READY_FOR_PICKUP',
+        'RECEIPT_POS',
+        'ORDER_RECEIVED',
+        'INSPECT',
+        'IDENTIFY',
+        'PREPARE',
+        'TREAT',
+        'BOND',
+        'PRESS',
+        'CURE',
+      ];
+      const nextTemplateKey =
+        patch.templateKey && allowedTemplateKeys.includes(patch.templateKey)
+          ? patch.templateKey
+          : prev.templateKey;
+      const cleanMetaTemplate =
+        typeof patch.metaTemplateName === 'string'
+          ? patch.metaTemplateName.trim().replace(/[^a-zA-Z0-9_]/g, '').slice(0, 128)
+          : prev.metaTemplateName;
+      const cleanLang =
+        typeof patch.metaTemplateLanguage === 'string'
+          ? patch.metaTemplateLanguage.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'id'
+          : prev.metaTemplateLanguage;
+      const cleanShop =
+        typeof patch.shopNameOverride === 'string'
+          ? patch.shopNameOverride.trim().slice(0, 80) || 'ReShoes Banjarbaru'
+          : prev.shopNameOverride;
+
+      const next: WhatsAppAgentConfig = {
+        ...prev,
+        enabled: typeof patch.enabled === 'boolean' ? patch.enabled : prev.enabled,
+        autoSendOnAllCompleted:
+          typeof patch.autoSendOnAllCompleted === 'boolean'
+            ? patch.autoSendOnAllCompleted
+            : prev.autoSendOnAllCompleted,
+        autoReplyInbound:
+          typeof patch.autoReplyInbound === 'boolean'
+            ? patch.autoReplyInbound
+            : prev.autoReplyInbound ?? true,
+        sendToPartners:
+          typeof patch.sendToPartners === 'boolean' ? patch.sendToPartners : prev.sendToPartners,
+        templateKey: nextTemplateKey,
+        useMetaTemplate:
+          typeof patch.useMetaTemplate === 'boolean' ? patch.useMetaTemplate : prev.useMetaTemplate,
+        metaTemplateName: cleanMetaTemplate,
+        metaTemplateLanguage: cleanLang,
+        shopNameOverride: cleanShop,
+        updatedById: actor.id,
+        updatedByName: actor.displayName,
+        updatedAt: now,
+      };
+      this.setKv('whatsappAgentConfig', next, now);
+      this.insertAuditLog(
+        actor,
+        'UPDATE_WA_AGENT_CONFIG',
+        'WhatsAppAgent',
+        'config',
+        `Agent WA Business ${next.enabled ? 'AKTIF' : 'NONAKTIF'} (auto=${next.autoSendOnAllCompleted}, mitra=${next.sendToPartners}, mode=${next.useMetaTemplate ? 'template' : 'text'})`,
+      );
+      return { config: next, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  getWhatsAppAgentCandidateOrderIds(includeUnsentCompleted = true): string[] {
+    const cfg = this.getWhatsAppAgentConfig();
+    const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+    const queuedIds = new Set<string>();
+    const sentIds = new Set<string>();
+    for (const l of logs) {
+      if (!l.autoTriggered && !l.eventKey.endsWith('_AUTO_ALL_COMPLETED')) continue;
+      if (l.status === 'QUEUED_AGENT') queuedIds.add(l.orderId);
+      if (l.status === 'SENT_AUTO' || l.status === 'DELIVERED' || l.status === 'READ') {
+        sentIds.add(l.orderId);
+      }
+    }
+    if (!includeUnsentCompleted) {
+      return [...queuedIds].filter((id) => !sentIds.has(id));
+    }
+
+    const orders = (
+      this.db.prepare('SELECT data_json FROM orders WHERE archived = 0').all() as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as Order);
+    const out = new Set<string>([...queuedIds].filter((id) => !sentIds.has(id)));
+    for (const o of orders) {
+      if (o.status !== 'COMPLETED') continue;
+      if (o.partnerId && !cfg.sendToPartners) continue;
+      if (sentIds.has(o.id)) continue;
+      const shoes = (
+        this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(o.id) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as Shoe);
+      const active = shoes.filter((s) => s.status !== 'ARCHIVED');
+      if (active.length === 0 || active.every((s) => s.status === 'COMPLETED')) {
+        out.add(o.id);
+      }
+    }
+    return [...out];
+  }
+
+  buildOrderWhatsAppPayload(orderId: string, trackingBaseUrl?: string | null): {
+    order: Order;
+    shoes: Shoe[];
+    recipientPhone: string;
+    normalizedPhone: string | null;
+    customerName: string;
+    messageBody: string;
+    trackingUrl: string;
+    billingSummary: string;
+    config: WhatsAppAgentConfig;
+    alreadySent: boolean;
+  } | null {
+    const oRow = this.db.prepare('SELECT data_json FROM orders WHERE id = ?').get(orderId) as
+      | { data_json: string }
+      | undefined;
+    if (!oRow) return null;
+    const order = JSON.parse(oRow.data_json) as Order;
+    const shoes = (
+      this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(orderId) as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as Shoe);
+    const config = this.getWhatsAppAgentConfig();
+    const recipientPhone = this.resolveRecipientPhoneForOrder(order);
+    const normalizedPhone = normalizeE164Phone(recipientPhone);
+    const built = buildOrderCompletedAgentMessage({
+      order,
+      shoes,
+      shopName: this.getActiveShopNameForAgent(),
+      customTemplateBody: this.getTemplateBodyForAgent(config.templateKey),
+      trackingBaseUrl,
+    });
+    const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+    const eventKey = this.autoEventKeyForOrder(order.id);
+    const alreadySent = logs.some(
+      (l) =>
+        l.eventKey === eventKey &&
+        (l.status === 'SENT_AUTO' || l.status === 'DELIVERED' || l.status === 'READ')
+    );
+    return {
+      order,
+      shoes,
+      recipientPhone,
+      normalizedPhone,
+      customerName: (order.partnerName || order.customerName || 'Pelanggan').trim(),
+      messageBody: built.messageBody,
+      trackingUrl: built.trackingUrl,
+      billingSummary: built.billingSummary,
+      config,
+      alreadySent,
+    };
+  }
+
+  recordAutoWhatsAppAttempt(params: {
+    orderId: string;
+    orderNumber: string;
+    recipientPhone: string;
+    messageBody: string;
+    status: WhatsAppDeliveryStatus;
+    providerMessageId?: string | null;
+    providerStatus?: string | null;
+    errorMessage?: string | null;
+    isResend?: boolean;
+    actorId?: string | null;
+    actorName?: string | null;
+  }): { log: WhatsAppMessageLog; snapshot: ServerStateSnapshot } {
+    return this.runTx(() => {
+      const now = Date.now();
+      const cfg = this.getWhatsAppAgentConfig();
+      const eventKey = this.autoEventKeyForOrder(params.orderId);
+      const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+      const existingQueuedIdx = !params.isResend
+        ? logs.findIndex((l) => l.eventKey === eventKey && l.status === 'QUEUED_AGENT')
+        : -1;
+
+      if (existingQueuedIdx >= 0) {
+        const updated: WhatsAppMessageLog = {
+          ...logs[existingQueuedIdx],
+          recipientPhone: params.recipientPhone,
+          messageBody: params.messageBody,
+          status: params.status,
+          provider: 'META_CLOUD_API',
+          providerMessageId: params.providerMessageId ?? null,
+          providerStatus: params.providerStatus ?? null,
+          errorMessage: params.errorMessage ?? null,
+          updatedAt: now,
+          sentById: params.actorId || 'wa_business_agent',
+          sentByName: params.actorName || 'Agent WA Business',
+        };
+        const nextLogs = [...logs];
+        nextLogs[existingQueuedIdx] = updated;
+        this.setKv('whatsappLogs', nextLogs, now);
+        return { log: updated, snapshot: this.getFullSnapshot() };
+      }
+
+      const newLog: WhatsAppMessageLog = {
+        id: generateId('wa_auto'),
+        eventKey,
+        orderId: params.orderId,
+        orderNumber: params.orderNumber,
+        shoeId: null,
+        stageCode: 'ORDER_COMPLETED',
+        templateKey: cfg.templateKey || 'READY_FOR_PICKUP',
+        recipientPhone: params.recipientPhone,
+        messageBody: params.messageBody,
+        status: params.status,
+        isResend: Boolean(params.isResend),
+        errorMessage: params.errorMessage ?? null,
+        provider: 'META_CLOUD_API',
+        providerMessageId: params.providerMessageId ?? null,
+        providerStatus: params.providerStatus ?? null,
+        autoTriggered: true,
+        deliveredAt: null,
+        readAt: null,
+        updatedAt: now,
+        sentById: params.actorId || 'wa_business_agent',
+        sentByName: params.actorName || 'Agent WA Business',
+        createdAt: now,
+      };
+      // Also replace older skipped/failed duplicate queue placeholder so log stays tidy while keeping history for real sends
+      const pruned =
+        params.status === 'SKIPPED_UNCONFIGURED'
+          ? logs.filter((l) => !(l.eventKey === eventKey && l.status === 'SKIPPED_UNCONFIGURED'))
+          : logs;
+      this.setKv('whatsappLogs', [newLog, ...pruned].slice(0, 500), now);
+      return { log: newLog, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  applyWhatsAppWebhookStatuses(events: WhatsAppWebhookStatusEvent[]): { updatedCount: number } {
+    if (events.length === 0) return { updatedCount: 0 };
+    return this.runTx(() => {
+      const now = Date.now();
+      const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+      let updatedCount = 0;
+      const rank: Partial<Record<WhatsAppDeliveryStatus, number>> = {
+        QUEUED_AGENT: 0,
+        SENT_AUTO: 1,
+        DELIVERED: 2,
+        READ: 3,
+      };
+      const nextLogs = logs.map((log) => {
+        if (!log.providerMessageId) return log;
+        const matching = events.filter((e) => e.providerMessageId === log.providerMessageId);
+        if (matching.length === 0) return log;
+        let current = { ...log };
+        for (const ev of matching) {
+          if (ev.status === 'failed') {
+            current = {
+              ...current,
+              status: 'FAILED_AUTO',
+              providerStatus: 'failed',
+              errorMessage: ev.errorMessage || 'Gagal dikirim oleh WhatsApp.',
+              updatedAt: now,
+            };
+            updatedCount += 1;
+          } else {
+            const target: WhatsAppDeliveryStatus =
+              ev.status === 'read' ? 'READ' : ev.status === 'delivered' ? 'DELIVERED' : 'SENT_AUTO';
+            const prevRank = rank[current.status] ?? 0;
+            const nextRank = rank[target] ?? 0;
+            if (nextRank >= prevRank) {
+              current = {
+                ...current,
+                status: target,
+                providerStatus: ev.status,
+                deliveredAt:
+                  ev.status === 'delivered' || ev.status === 'read'
+                    ? (current.deliveredAt ?? ev.timestampMillis)
+                    : current.deliveredAt,
+                readAt: ev.status === 'read' ? (current.readAt ?? ev.timestampMillis) : current.readAt,
+                updatedAt: now,
+              };
+              updatedCount += 1;
+            }
+          }
+        }
+        return current;
+      });
+      if (updatedCount > 0) {
+        this.setKv('whatsappLogs', nextLogs, now);
+      }
+      return { updatedCount };
+    });
+  }
+
+  getWhatsAppAgentOverview(
+    actorId: string | undefined,
+    trackingBaseUrl?: string | null,
+  ): {
+    config: WhatsAppAgentConfig;
+    counts: {
+      completedOrders: number;
+      queued: number;
+      sent: number;
+      delivered: number;
+      read: number;
+      failed: number;
+      skippedUnconfigured: number;
+      readyToSend: number;
+    };
+    orders: WhatsAppAgentOrderItem[];
+    recentLogs: WhatsAppMessageLog[];
+  } {
+    this.requireManager(actorId);
+    const config = this.getWhatsAppAgentConfig();
+    const shopName = this.getActiveShopNameForAgent();
+    const customTpl = this.getTemplateBodyForAgent(config.templateKey);
+    const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+    const ordersRaw = (
+      this.db
+        .prepare('SELECT data_json FROM orders WHERE archived = 0 ORDER BY updated_at DESC LIMIT 200')
+        .all() as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as Order);
+
+    const autoLogsByOrder = new Map<string, WhatsAppMessageLog>();
+    for (const l of logs) {
+      if (!l.autoTriggered && !l.eventKey.endsWith('_AUTO_ALL_COMPLETED')) continue;
+      if (!autoLogsByOrder.has(l.orderId)) {
+        autoLogsByOrder.set(l.orderId, l);
+      }
+    }
+
+    const completedItems: WhatsAppAgentOrderItem[] = [];
+    const counts = {
+      completedOrders: 0,
+      queued: 0,
+      sent: 0,
+      delivered: 0,
+      read: 0,
+      failed: 0,
+      skippedUnconfigured: 0,
+      readyToSend: 0,
+    };
+
+    for (const ord of ordersRaw) {
+      const shoes = (
+        this.db.prepare('SELECT data_json FROM shoes WHERE order_id = ?').all(ord.id) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as Shoe);
+      const activeShoes = shoes.filter((s) => s.status !== 'ARCHIVED');
+      const completedShoes = activeShoes.filter((s) => s.status === 'COMPLETED').length;
+      const allShoesDone = activeShoes.length > 0 && completedShoes === activeShoes.length;
+      if (ord.status !== 'COMPLETED' && !allShoesDone) continue;
+
+      counts.completedOrders += 1;
+      const lastLog = autoLogsByOrder.get(ord.id) ?? null;
+      const autoStatus: WhatsAppDeliveryStatus | 'READY_TO_SEND' = lastLog ? lastLog.status : 'READY_TO_SEND';
+      if (autoStatus === 'QUEUED_AGENT') counts.queued += 1;
+      else if (autoStatus === 'SENT_AUTO') counts.sent += 1;
+      else if (autoStatus === 'DELIVERED') counts.delivered += 1;
+      else if (autoStatus === 'READ') counts.read += 1;
+      else if (autoStatus === 'FAILED_AUTO' || autoStatus === 'FAILED') counts.failed += 1;
+      else if (autoStatus === 'SKIPPED_UNCONFIGURED') counts.skippedUnconfigured += 1;
+      else counts.readyToSend += 1;
+
+      const built = buildOrderCompletedAgentMessage({
+        order: ord,
+        shoes,
+        shopName,
+        customTemplateBody: customTpl,
+        trackingBaseUrl,
+      });
+
+      completedItems.push({
+        orderId: ord.id,
+        orderNumber: ord.orderNumber,
+        customerName: ord.customerName,
+        partnerName: ord.partnerName ?? null,
+        recipientPhone: this.resolveRecipientPhoneForOrder(ord),
+        totalShoes: activeShoes.length || ord.totalShoes || 0,
+        completedShoes,
+        pricePending: Boolean(ord.pricePending),
+        orderStatus: ord.status,
+        autoStatus,
+        lastLogId: lastLog?.id ?? null,
+        lastError: lastLog?.errorMessage ?? null,
+        lastUpdatedAt: lastLog?.updatedAt ?? lastLog?.createdAt ?? ord.updatedAt,
+        providerMessageId: lastLog?.providerMessageId ?? null,
+        previewMessage: built.messageBody,
+      });
+    }
+
+    const recentLogs = logs
+      .filter((l) => l.autoTriggered || l.eventKey.endsWith('_AUTO_ALL_COMPLETED'))
+      .slice(0, 60);
+
+    return { config, counts, orders: completedItems, recentLogs };
+  }
+
+  hasProcessedInboundWhatsAppMessage(inboundMessageId: string): boolean {
+    const key = `INBOUND_${inboundMessageId.trim()}`;
+    const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+    return logs.some((l) => l.eventKey === key);
+  }
+
+  recordInboundAutoReplyLog(params: {
+    inboundMessageId: string;
+    senderPhone: string;
+    orderNumber?: string | null;
+    replyBody: string;
+    status: WhatsAppDeliveryStatus;
+    providerMessageId?: string | null;
+    errorMessage?: string | null;
+  }): void {
+    this.runTx(() => {
+      const now = Date.now();
+      const key = `INBOUND_${params.inboundMessageId.trim()}`;
+      const logs = this.getKv<WhatsAppMessageLog[]>('whatsappLogs', []);
+      if (logs.some((l) => l.eventKey === key)) return;
+      const entry: WhatsAppMessageLog = {
+        id: generateId('wa_bot'),
+        eventKey: key,
+        orderId: '',
+        orderNumber: params.orderNumber || 'BOT-CEK-STATUS',
+        shoeId: null,
+        stageCode: 'INBOUND_AUTO_REPLY',
+        templateKey: 'READY_FOR_PICKUP',
+        recipientPhone: params.senderPhone,
+        messageBody: params.replyBody,
+        status: params.status,
+        isResend: false,
+        errorMessage: params.errorMessage ?? null,
+        provider: 'META_CLOUD_API',
+        providerMessageId: params.providerMessageId ?? null,
+        providerStatus: params.status === 'SENT_AUTO' ? 'accepted' : params.status,
+        autoTriggered: true,
+        deliveredAt: null,
+        readAt: null,
+        updatedAt: now,
+        sentById: 'wa_business_agent',
+        sentByName: 'Bot Cek Status WA',
+        createdAt: now,
+      };
+      this.setKv('whatsappLogs', [entry, ...logs].slice(0, 500), now);
+    });
+  }
+
+  private buildInboundMatchForOrder(order: Order): InboundOrderMatch {
+    const shoes = (
+      this.db
+        .prepare('SELECT data_json FROM shoes WHERE order_id = ? AND archived = 0 ORDER BY created_at ASC')
+        .all(order.id) as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as Shoe);
+    const assignments = (
+      this.db
+        .prepare('SELECT data_json FROM work_assignments WHERE order_id = ? AND archived = 0 ORDER BY stage_order ASC')
+        .all(order.id) as Array<{ data_json: string }>
+    ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+
+    const byShoe = new Map<string, WorkAssignment[]>();
+    for (const a of assignments) {
+      const list = byShoe.get(a.shoeId) ?? [];
+      list.push(a);
+      byShoe.set(a.shoeId, list);
+    }
+
+    const completedShoes = shoes.filter((s) => s.status === 'COMPLETED').length;
+    const shoeSummaries = shoes.map((s) => {
+      const stages = byShoe.get(s.id) ?? [];
+      const done = stages.filter((a) => a.status === 'APPROVED').length;
+      const total = stages.length || s.totalStages || 1;
+      const current = stages.find((a) => a.status !== 'APPROVED');
+      const stageLabel =
+        s.status === 'COMPLETED'
+          ? 'Selesai'
+          : current
+            ? `${current.stageName} (${done}/${total})`
+            : `Menunggu (${done}/${total})`;
+      return {
+        label: `${s.brand}${s.model ? ` ${s.model}` : ''}`.trim(),
+        stageLabel,
+        status: s.status,
+      };
+    });
+
+    return {
+      orderNumber: order.orderNumber,
+      customerName: order.customerName,
+      partnerName: order.partnerName ?? null,
+      status: order.status,
+      pricePending: Boolean(order.pricePending),
+      totalBillRp: order.totalBillRp || 0,
+      amountPaidRp: order.amountPaidRp || 0,
+      completedShoes,
+      totalShoes: shoes.length || order.totalShoes || 0,
+      shoeSummaries,
+    };
+  }
+
+  getOrdersForInboundWhatsAppBot(params: {
+    senderPhone: string;
+    requestedOrderNumber: string | null;
+  }): { matches: InboundOrderMatch[]; shopName: string } {
+    const shopName = this.getActiveShopNameForAgent();
+    if (params.requestedOrderNumber) {
+      const cleaned = params.requestedOrderNumber.trim().toUpperCase();
+      const row = this.db
+        .prepare(
+          'SELECT data_json FROM orders WHERE archived = 0 AND UPPER(TRIM(order_number)) = ? ORDER BY created_at DESC LIMIT 1',
+        )
+        .get(cleaned) as { data_json: string } | undefined;
+      if (!row) return { matches: [], shopName };
+      const order = JSON.parse(row.data_json) as Order;
+      return { matches: [this.buildInboundMatchForOrder(order)], shopName };
+    }
+
+    const senderNorm = normalizeE164Phone(params.senderPhone);
+    if (!senderNorm) return { matches: [], shopName };
+    const partners = this.getKv<Partner[]>('partners', []);
+    const partnerIdsByPhone = new Set<string>(
+      partners
+        .filter((p) => normalizeE164Phone(p.phone) === senderNorm)
+        .map((p) => p.id),
+    );
+    const customers = this.getKv<Customer[]>('customers', []);
+    const customerIdsByPhone = new Set<string>(
+      customers
+        .filter((c) => normalizeE164Phone(c.phone) === senderNorm)
+        .map((c) => c.id),
+    );
+
+    const rows = this.db
+      .prepare('SELECT data_json FROM orders WHERE archived = 0 ORDER BY updated_at DESC LIMIT 200')
+      .all() as Array<{ data_json: string }>;
+
+    const matchedOrders: Order[] = [];
+    for (const row of rows) {
+      const o = JSON.parse(row.data_json) as Order;
+      const phoneMatch = normalizeE164Phone(o.customerPhone) === senderNorm;
+      const partnerMatch = Boolean(o.partnerId && partnerIdsByPhone.has(o.partnerId));
+      const customerMatch = Boolean(o.customerId && customerIdsByPhone.has(o.customerId));
+      if (phoneMatch || partnerMatch || customerMatch) {
+        matchedOrders.push(o);
+      }
+      if (matchedOrders.length >= 5) break;
+    }
+
+    return {
+      matches: matchedOrders.map((o) => this.buildInboundMatchForOrder(o)),
+      shopName,
+    };
+  }
+
+  getPublicPartnerPortal(partnerId: string): {
+    partnerName: string;
+    partnerCode: string;
+    partnerType: string;
+    paymentTerms: string;
+    shopName: string;
+    updatedAt: number;
+    summary: {
+      totalOrders: number;
+      inProgressOrders: number;
+      completedOrders: number;
+      pricePendingOrders: number;
+      totalShoes: number;
+      completedShoes: number;
+      totalUnpaidRp: number;
+    };
+    orders: Array<{
+      orderNumber: string;
+      status: Order['status'];
+      createdAt: number;
+      deadlineMillis: number;
+      totalShoes: number;
+      completedShoes: number;
+      pricePending: boolean;
+      totalBillRp: number | null;
+      amountPaidRp: number | null;
+      remainingRp: number | null;
+      paymentStatus: string;
+      shoes: Array<{
+        shoeCode: string;
+        brand: string;
+        model: string | null;
+        color: string | null;
+        serviceName: string;
+        status: Shoe['status'];
+        currentStageName: string;
+        completedStages: number;
+        totalStages: number;
+        progressPct: number;
+        stages: Array<{ stageName: string; status: string }>;
+      }>;
+    }>;
+  } | null {
+    const partners = this.getKv<Partner[]>('partners', []);
+    const partner = partners.find((p) => p.id === partnerId);
+    if (!partner) return null;
+
+    const shopName = this.getActiveShopNameForAgent();
+    const orderRows = this.db
+      .prepare('SELECT data_json FROM orders WHERE archived = 0 ORDER BY created_at DESC LIMIT 300')
+      .all() as Array<{ data_json: string }>;
+
+    const partnerOrders: Order[] = [];
+    for (const row of orderRows) {
+      try {
+        const ord = JSON.parse(row.data_json) as Order;
+        if (!ord || ord.archived) continue;
+        if (ord.partnerId === partner.id) {
+          partnerOrders.push(ord);
+        }
+      } catch {
+        // skip corrupted row
+      }
+    }
+
+    let inProgressOrders = 0;
+    let completedOrders = 0;
+    let pricePendingOrders = 0;
+    let totalShoes = 0;
+    let completedShoes = 0;
+    let totalUnpaidRp = 0;
+
+    const formattedOrders = partnerOrders.map((ord) => {
+      const shoes = (
+        this.db
+          .prepare('SELECT data_json FROM shoes WHERE order_id = ? AND archived = 0 ORDER BY global_queue_seq ASC, created_at ASC')
+          .all(ord.id) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as Shoe);
+
+      const assignments = (
+        this.db
+          .prepare('SELECT data_json FROM work_assignments WHERE order_id = ? AND archived = 0 ORDER BY stage_order ASC, created_at ASC')
+          .all(ord.id) as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as WorkAssignment);
+
+      const byShoe = new Map<string, WorkAssignment[]>();
+      for (const a of assignments) {
+        const list = byShoe.get(a.shoeId) ?? [];
+        list.push(a);
+        byShoe.set(a.shoeId, list);
+      }
+
+      const doneInOrder = shoes.filter((s) => s.status === 'COMPLETED').length;
+      totalShoes += shoes.length;
+      completedShoes += doneInOrder;
+      if (ord.status === 'COMPLETED') completedOrders += 1;
+      else if (ord.status !== 'ARCHIVED') inProgressOrders += 1;
+
+      const isPricePending = Boolean(ord.pricePending);
+      if (isPricePending) pricePendingOrders += 1;
+      const remainingRp = isPricePending
+        ? null
+        : Math.max(0, (ord.totalBillRp || 0) - (ord.amountPaidRp || 0));
+      if (remainingRp && remainingRp > 0) totalUnpaidRp += remainingRp;
+
+      return {
+        orderNumber: ord.orderNumber,
+        status: ord.status,
+        createdAt: ord.createdAt,
+        deadlineMillis: ord.deadlineMillis,
+        totalShoes: shoes.length || ord.totalShoes || 0,
+        completedShoes: doneInOrder,
+        pricePending: isPricePending,
+        totalBillRp: isPricePending ? null : ord.totalBillRp || 0,
+        amountPaidRp: isPricePending ? null : ord.amountPaidRp || 0,
+        remainingRp,
+        paymentStatus: isPricePending ? 'PRICE_PENDING' : ord.paymentStatus,
+        shoes: shoes.map((s) => {
+          const stages = byShoe.get(s.id) ?? [];
+          const doneStages = stages.filter((a) => a.status === 'APPROVED').length;
+          const totalStages = stages.length || s.totalStages || 1;
+          const progressPct =
+            s.status === 'COMPLETED' ? 100 : Math.min(99, Math.round((doneStages / totalStages) * 100));
+          const current = stages.find((a) => a.status !== 'APPROVED');
+          return {
+            shoeCode: s.shoeCode,
+            brand: s.brand,
+            model: s.model ?? null,
+            color: s.color ?? null,
+            serviceName: s.serviceName,
+            status: s.status,
+            currentStageName:
+              s.status === 'COMPLETED'
+                ? 'Selesai & Siap Diambil'
+                : current?.stageName || 'Menunggu Antrean',
+            completedStages: s.status === 'COMPLETED' ? totalStages : doneStages,
+            totalStages,
+            progressPct,
+            stages: stages.map((a) => ({ stageName: a.stageName, status: a.status })),
+          };
+        }),
+      };
+    });
+
+    return {
+      partnerName: partner.partnerName,
+      partnerCode: partner.partnerCode,
+      partnerType: partner.partnerType,
+      paymentTerms: partner.paymentTerms,
+      shopName,
+      updatedAt: Date.now(),
+      summary: {
+        totalOrders: partnerOrders.length,
+        inProgressOrders,
+        completedOrders,
+        pricePendingOrders,
+        totalShoes,
+        completedShoes,
+        totalUnpaidRp,
+      },
+      orders: formattedOrders,
+    };
   }
 }

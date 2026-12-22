@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Camera, CheckCircle2, Loader2, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
+import { Camera, CheckCircle2, Link2, Loader2, MessageCircle, PackageCheck, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
 import {
   EmptyStateCard,
   FullScreenPhotoModal,
@@ -12,6 +12,7 @@ import {
 import { SmartMediaImage } from '../components/SmartMediaImage';
 import { useReShoes } from '../store/ReShoesContext';
 import {
+  Order,
   PHOTO_TYPE_LABELS,
   PhotoType,
   REWORK_DEFECT_LABELS,
@@ -20,10 +21,17 @@ import {
   WorkAssignment,
   WorkPhoto,
 } from '../types/models';
-import { formatDateTime, formatRupiah } from '../utils/formatters';
+import {
+  buildOrderTrackingUrl,
+  buildPickupReadyWhatsAppMessage,
+  buildWaMeUrl,
+  formatDateTime,
+  formatRupiah,
+  normalizePhoneNumber,
+} from '../utils/formatters';
 
 export const QualityControlScreen: React.FC = () => {
-  const { state, activeMember, isManager, processQcInspection, stageAndUploadWorkPhoto, deletePhoto, showToast } = useReShoes();
+  const { state, activeMember, isManager, processQcInspection, stageAndUploadWorkPhoto, deletePhoto, recordWhatsAppLog, showToast } = useReShoes();
   const [inspectTarget, setInspectTarget] = useState<WorkAssignment | null>(null);
   const [qcNotes, setQcNotes] = useState('');
   const [rejectReason, setRejectReason] = useState('');
@@ -32,6 +40,11 @@ export const QualityControlScreen: React.FC = () => {
   const [extraLaborCostRp, setExtraLaborCostRp] = useState(0);
   const [busyQcAction, setBusyQcAction] = useState<'APPROVE' | 'REJECT' | null>(null);
   const [uploadingQcPhotoId, setUploadingQcPhotoId] = useState<string | null>(null);
+  const [approvedPickupBanner, setApprovedPickupBanner] = useState<{
+    orderId: string;
+    orderNumber: string;
+    shoeCode: string;
+  } | null>(null);
   const [lightbox, setLightbox] = useState<{
     url: string;
     photoId?: string | null;
@@ -94,6 +107,102 @@ export const QualityControlScreen: React.FC = () => {
         subtitle="Setujui hasil kerja teknisi untuk menerbitkan upah, atau kembalikan ke Rework dengan kategori defect & biaya rework"
         action={<StatusBadge label={`${pendingQc.length} Menunggu QC`} tone={pendingQc.length > 0 ? 'warning' : 'success'} />}
       />
+
+      {approvedPickupBanner && (() => {
+        const bannerOrder: Order | undefined = state.orders.find((o) => o.id === approvedPickupBanner.orderId);
+        if (!bannerOrder) return null;
+        const bannerShoes = state.shoes.filter((s) => s.orderId === bannerOrder.id && !s.archived);
+        const pendingOtherAssignments = state.assignments.filter(
+          (a) => !a.archived && a.orderId === bannerOrder.id && a.status !== 'APPROVED'
+        ).length;
+        const allOrderReady = bannerOrder.status === 'COMPLETED' || pendingOtherAssignments === 0;
+        const remainingRp = Math.max(0, bannerOrder.totalBillRp - bannerOrder.amountPaidRp);
+        const normPhone = normalizePhoneNumber(bannerOrder.customerPhone);
+        const waBody = buildPickupReadyWhatsAppMessage(
+          bannerOrder,
+          bannerShoes,
+          state.settings.shopName || 'ReShoes Banjarbaru'
+        );
+        const trackingUrl = buildOrderTrackingUrl(bannerOrder.orderNumber);
+
+        return (
+          <ReShoesCard className="border-[#15803D]/40 bg-[var(--success-bg)]/50 space-y-2.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#15803D] text-white">
+                  <PackageCheck className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-extrabold text-[var(--text-primary)]">
+                    <span>
+                      {allOrderReady
+                        ? `Siap Diambil • ${bannerOrder.orderNumber}`
+                        : `QC Disetujui • ${approvedPickupBanner.shoeCode} (${bannerOrder.orderNumber})`}
+                    </span>
+                    <StatusBadge
+                      label={remainingRp > 0 ? `Sisa ${formatRupiah(remainingRp)}` : 'Lunas'}
+                      tone={remainingRp > 0 ? 'warning' : 'success'}
+                    />
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                    {bannerOrder.partnerName || bannerOrder.customerName} •{' '}
+                    {allOrderReady
+                      ? 'Seluruh tahapan selesai. Kirim info siap ambil & tagihan sisa ke WhatsApp pelanggan.'
+                      : `Masih ada ${pendingOtherAssignments} tahap lain berjalan. Anda tetap bisa bagikan link lacak progres.`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setApprovedPickupBanner(null)}
+                className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-primary)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)]"
+              >
+                Tutup
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {normPhone ? (
+                <a
+                  href={buildWaMeUrl(normPhone, waBody)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() =>
+                    recordWhatsAppLog({
+                      eventKey: `${bannerOrder.id}_QC_PICKUP_${Date.now()}`,
+                      orderId: bannerOrder.id,
+                      orderNumber: bannerOrder.orderNumber,
+                      templateKey: 'RECEIPT_POS',
+                      recipientPhone: normPhone,
+                      messageBody: waBody,
+                      status: 'OPENED_IN_WHATSAPP',
+                      isResend: false,
+                    })
+                  }
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[#167942] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#126235]"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  Kirim WA Siap Diambil {remainingRp > 0 ? '+ Tagihan' : ''}
+                </a>
+              ) : (
+                <span className="text-[11px] font-semibold text-[var(--warning)]">
+                  Nomor WA pelanggan belum tersedia.
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(trackingUrl);
+                  showToast(`Link lacak ${bannerOrder.orderNumber} disalin.`, 'success');
+                }}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-primary)]"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                Salin Link Lacak
+              </button>
+            </div>
+          </ReShoesCard>
+        );
+      })()}
 
       {pendingQc.length === 0 ? (
         <EmptyStateCard
@@ -409,12 +518,20 @@ export const QualityControlScreen: React.FC = () => {
                   if (busyQcAction) return;
                   setBusyQcAction('APPROVE');
                   try {
+                    const targetSnapshot = inspectTarget;
                     const res = await processQcInspection({
-                      assignmentId: inspectTarget.id,
+                      assignmentId: targetSnapshot.id,
                       approved: true,
                       notes: qcNotes,
                     });
-                    if (res.ok) setInspectTarget(null);
+                    if (res.ok) {
+                      setApprovedPickupBanner({
+                        orderId: targetSnapshot.orderId,
+                        orderNumber: targetSnapshot.orderNumber,
+                        shoeCode: targetSnapshot.shoeCode,
+                      });
+                      setInspectTarget(null);
+                    }
                   } finally {
                     setBusyQcAction(null);
                   }

@@ -1,23 +1,28 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowRight,
   CheckCircle2,
+  Clock,
   Crown,
-  Mail,
-  Monitor,
+  MapPin,
   Moon,
   RefreshCw,
+  Settings,
   ShieldCheck,
-  Smartphone,
   Sun,
-  UserCheck,
+  X,
 } from 'lucide-react';
-import { PWAInstallButton } from '../components/PWAInstall';
-import { ReShoesCard, StatusBadge } from '../components/SharedComponents';
 import { WORKSHOP_CLOUD_CONSTANTS } from '../data/masterData';
-import { isAndroidGoogleBridgeAvailable } from '../services/gmailAuth';
+import {
+  captureDeviceGpsPosition,
+  getDeviceGpsStatus,
+  hasAndroidLocationSettingsShortcut,
+  openAndroidLocationSettings,
+  requestAndroidLocationPermissions,
+  type DeviceGpsStatusResult,
+  type LiveGpsCaptureResult,
+} from '../services/deviceGps';
 import { useReShoes } from '../store/ReShoesContext';
-import { APP_ROLE_LABELS } from '../types/models';
+import type { AppScreenId } from '../types/models';
 
 const GoogleGIcon: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
   <svg viewBox="0 0 48 48" className={className} aria-hidden="true">
@@ -43,6 +48,9 @@ const GoogleGIcon: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }
 export const AuthScreen: React.FC = () => {
   const {
     state,
+    toasts,
+    showToast,
+    dismissToast,
     connectedGmail,
     connectAndLoginWithGmail,
     disconnectGmailAccount,
@@ -58,9 +66,24 @@ export const AuthScreen: React.FC = () => {
     cloudPreview,
   } = useReShoes();
 
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingMode, setSubmittingMode] = useState<'STAFF' | 'OWNER' | 'ATTENDANCE' | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Live GPS detection state for Attendance button & active GPS notification
+  const [gpsLive, setGpsLive] = useState<LiveGpsCaptureResult>({
+    status: 'LOCATING',
+    latitude: null,
+    longitude: null,
+    accuracyMeters: null,
+    isMockFlag: false,
+    errorMessage: null,
+    capturedAt: null,
+  });
+  const [gpsStatus, setGpsStatus] = useState<DeviceGpsStatusResult | null>(null);
+  const gpsNotifiedActiveRef = useRef(false);
+
+  // Collapsible APK server config (kept tucked away so initial page stays clean)
+  const [showApkServerPanel, setShowApkServerPanel] = useState(false);
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
   const [testingConn, setTestingConn] = useState(false);
   const [connTestResult, setConnTestResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -69,412 +92,338 @@ export const AuthScreen: React.FC = () => {
     needsCloudRestore && cloudPreview?.members && cloudPreview.members.length > 0
       ? cloudPreview.members
       : state.members;
-  const displayedInvites =
-    needsCloudRestore && cloudPreview?.invites && cloudPreview.invites.length > 0
-      ? cloudPreview.invites
-      : state.invites;
-
   const activeMembers = displayedMembers.filter((m) => m.active);
-  const pendingInvites = displayedInvites.filter((inv) => inv.active && !inv.claimedByUid);
   const ownerMember =
     activeMembers.find((m) => m.role === 'OWNER') ??
     displayedMembers.find((m) => m.role === 'OWNER');
   const ownerEmail = (ownerMember?.email || WORKSHOP_CLOUD_CONSTANTS.OWNER_BOOTSTRAP_EMAIL).toLowerCase();
-  const usingNativePhoneBridge = isAndroidGoogleBridgeAvailable();
 
-  const connectedEmailLower = connectedGmail.email?.toLowerCase() ?? '';
-  const connectedIsRegistered = Boolean(
-    connectedEmailLower &&
-      (activeMembers.some((m) => m.email.trim().toLowerCase() === connectedEmailLower) ||
-        pendingInvites.some((inv) => inv.email.trim().toLowerCase() === connectedEmailLower) ||
-        Boolean(cloudPreview))
+  const connectedEmailLower = connectedGmail.email?.trim().toLowerCase() ?? '';
+  const matchedMember = useMemo(
+    () =>
+      connectedEmailLower
+        ? activeMembers.find((m) => m.email.trim().toLowerCase() === connectedEmailLower) ?? null
+        : null,
+    [activeMembers, connectedEmailLower]
   );
 
-  const handleGmailConnectAndLogin = async (forcePickAccount: boolean) => {
-    setFormError(null);
-    setSubmitting(true);
-    const res = await connectAndLoginWithGmail(forcePickAccount);
-    setSubmitting(false);
-    if (!res.ok) {
-      setFormError(res.error ?? 'Gagal masuk menggunakan akun Gmail perangkat.');
+  const displayPersonName =
+    matchedMember?.displayName ||
+    connectedGmail.displayName ||
+    (connectedEmailLower ? connectedGmail.email : null) ||
+    ownerMember?.displayName ||
+    'Rio Pratama';
+
+  const refreshGpsStatus = useCallback(
+    async (notifyWhenReady = false) => {
+      setGpsLive((prev) => ({ ...prev, status: 'LOCATING', errorMessage: null }));
+      const [deviceStatus, pos] = await Promise.all([
+        getDeviceGpsStatus().catch(() => null),
+        captureDeviceGpsPosition(9_000),
+      ]);
+      if (deviceStatus) setGpsStatus(deviceStatus);
+      setGpsLive(pos);
+      if (pos.status === 'READY' && (notifyWhenReady || !gpsNotifiedActiveRef.current)) {
+        gpsNotifiedActiveRef.current = true;
+        showToast(
+          `Notif GPS Aktif — Lokasi siap untuk absensi${pos.accuracyMeters ? ` (±${Math.round(pos.accuracyMeters)} m)` : ''}.`,
+          'success'
+        );
+      } else if (pos.status !== 'READY') {
+        gpsNotifiedActiveRef.current = false;
+      }
+      return pos;
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    const initialTimer = window.setTimeout(() => {
+      void refreshGpsStatus(false);
+    }, 0);
+    const onResume = () => {
+      void refreshGpsStatus(false);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshGpsStatus(false);
+      }
+    };
+    window.addEventListener('reshoes:app-resume', onResume);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.removeEventListener('reshoes:app-resume', onResume);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refreshGpsStatus]);
+
+  const handleActivateGps = async () => {
+    if (hasAndroidLocationSettingsShortcut()) {
+      if (gpsStatus?.hasPermission === false || gpsLive.status === 'PERMISSION_DENIED') {
+        requestAndroidLocationPermissions();
+      } else {
+        openAndroidLocationSettings();
+      }
+    }
+    const res = await refreshGpsStatus(true);
+    if (res.status !== 'READY') {
+      showToast(res.errorMessage || 'Aktifkan GPS perangkat agar absensi dapat diproses.', 'warning');
     }
   };
 
+  const handleLogin = async (
+    mode: 'STAFF' | 'OWNER' | 'ATTENDANCE',
+    forcePickAccount: boolean,
+    nextScreen?: AppScreenId
+  ) => {
+    setFormError(null);
+    setSubmittingMode(mode);
+    if (mode === 'ATTENDANCE') {
+      if (gpsLive.status === 'READY') {
+        showToast(
+          `Notif GPS Aktif${gpsLive.accuracyMeters ? ` (±${Math.round(gpsLive.accuracyMeters)} m)` : ''} — Membuka halaman absensi.`,
+          'success'
+        );
+      } else {
+        void refreshGpsStatus(true);
+      }
+    }
+    const res = await connectAndLoginWithGmail(forcePickAccount, nextScreen ? { nextScreen } : undefined);
+    setSubmittingMode(null);
+    if (!res.ok) {
+      setFormError(res.error ?? 'Gagal masuk menggunakan akun Gmail.');
+    }
+  };
+
+  const isBusy = submittingMode !== null;
+  const isGpsReady = gpsLive.status === 'READY';
+  const isGpsLocating = gpsLive.status === 'LOCATING';
+  const isGpsOff =
+    gpsLive.status === 'GPS_DISABLED' ||
+    gpsLive.status === 'PERMISSION_DENIED' ||
+    gpsStatus?.isGpsEnabled === false;
+
+  const isDark =
+    state.appearanceMode === 'dark' ||
+    (state.appearanceMode === 'system' &&
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches);
+
   return (
-    <div className="bg-grain-canvas min-h-screen bg-[var(--bg)] px-3 py-5 text-[var(--text-primary)] sm:px-6 sm:py-8">
-      <div className="mx-auto max-w-4xl space-y-5">
-        {/* Hero Brand Card */}
-        <div className="bento-hero-glow relative overflow-hidden rounded-3xl border border-[var(--border-default)] bg-[#101C28] text-white shadow-xl">
-          <img
-            src="/images/hero-workshop.jpg"
-            alt="Workshop ReShoes Banjarbaru"
-            loading="lazy"
-            decoding="async"
-            className="absolute inset-0 h-full w-full object-cover opacity-25"
-          />
-          <div className="relative z-10 flex flex-col justify-between gap-4 p-5 sm:flex-row sm:items-center sm:p-7">
-            <div className="flex items-center gap-3.5">
-              <img
-                src="/images/reshoes-logo.png"
-                alt="ReShoes Banjarbaru Logo"
-                decoding="async"
-                className="h-14 w-14 rounded-2xl border border-white/15 bg-[#101C28] object-cover shadow-md sm:h-16 sm:w-16"
-              />
-              <div>
-                <div className="text-[11px] font-bold uppercase tracking-widest text-[#FACC15]">
-                  Workshop Operations &amp; Financial OS
-                </div>
-                <h1 className="mt-0.5 text-xl font-extrabold tracking-tight sm:text-3xl">
-                  ReShoes Banjarbaru
-                </h1>
-                <p className="mt-1 text-xs text-slate-300 sm:text-sm">
-                  Sistem produksi per-tahap, POS &amp; printer thermal langsung, QC, payroll teknisi, dan analitik Owner.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
-              <PWAInstallButton variant="hero" />
-              <div className="flex items-center gap-1 rounded-xl border border-white/15 bg-black/30 p-1">
-                {(
-                  [
-                    { mode: 'light', icon: <Sun className="h-3.5 w-3.5" />, label: 'Terang' },
-                    { mode: 'dark', icon: <Moon className="h-3.5 w-3.5" />, label: 'Gelap' },
-                    { mode: 'system', icon: <Monitor className="h-3.5 w-3.5" />, label: 'Sistem' },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.mode}
-                    type="button"
-                    onClick={() => setAppearanceMode(item.mode)}
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
-                      state.appearanceMode === item.mode
-                        ? 'bg-[#E5B339] text-[#101C28]'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {item.icon}
-                    <span>{item.label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Connected Phone Gmail Login + Owner Unrestricted Access */}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
-          <ReShoesCard className="space-y-4 lg:col-span-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-base font-extrabold">Login Wajib Terhubung Akun Gmail di HP</h2>
-                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Hubungkan akun Gmail yang aktif di perangkat Anda untuk masuk ke workshop secara aman (tanpa PIN).
-                </p>
-              </div>
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-bold text-[var(--brand-gold)]">
-                <Smartphone className="h-3.5 w-3.5" />
-                {usingNativePhoneBridge ? 'Gmail HP Android' : 'Google Sign-In'}
-              </span>
-            </div>
-
-            {/* Connection Status Box */}
+    <div className="relative flex min-h-screen flex-col items-center justify-center bg-[var(--bg)] px-5 py-6 text-[var(--text-primary)]">
+      {/* Live Toast Notifications (also visible before login) */}
+      {toasts.length > 0 && (
+        <div className="no-print fixed left-4 right-4 top-4 z-50 mx-auto flex max-w-sm flex-col gap-1.5 sm:left-auto sm:right-4 sm:mx-0 sm:w-80">
+          {toasts.map((t) => (
             <div
-              className={`rounded-2xl border p-3.5 text-xs ${
-                connectedGmail.connected
-                  ? 'border-[var(--success)]/40 bg-[var(--success-bg)]/50'
-                  : 'border-[var(--border-default)] bg-[var(--surface-secondary)]'
+              key={t.id}
+              role="status"
+              aria-live="polite"
+              className={`rn-toast-enter flex items-start justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold leading-snug shadow-lg ${
+                t.tone === 'success'
+                  ? 'border-[var(--success)]/35 bg-[var(--success-bg)] text-[var(--success)]'
+                  : t.tone === 'error'
+                    ? 'border-[var(--error)]/35 bg-[var(--error-bg)] text-[var(--error)]'
+                    : t.tone === 'warning'
+                      ? 'border-[var(--warning)]/35 bg-[var(--warning-bg)] text-[var(--warning)]'
+                      : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-primary)]'
               }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white shadow-sm">
-                    <GoogleGIcon className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-1.5 font-extrabold text-[var(--text-primary)]">
-                      {connectedGmail.checking ? (
-                        'Memeriksa koneksi Gmail perangkat...'
-                      ) : connectedGmail.connected ? (
-                        <>
-                          <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
-                          <span>Akun Gmail Terhubung</span>
-                        </>
-                      ) : (
-                        'Belum Terhubung ke Akun Gmail'
-                      )}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                      {connectedGmail.connected && connectedGmail.email ? (
-                        <span className="font-mono-num font-bold text-[var(--text-primary)]">
-                          {connectedGmail.email}
-                        </span>
-                      ) : (
-                        'Ketuk tombol di bawah untuk memilih & menghubungkan Gmail di HP Anda.'
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {connectedGmail.connected && (
-                  <StatusBadge
-                    label={connectedIsRegistered ? 'Terdaftar di Workshop' : 'Belum Diundang'}
-                    tone={connectedIsRegistered ? 'success' : 'warning'}
-                  />
-                )}
-              </div>
+              <span className="line-clamp-2">{t.message}</span>
+              <button
+                type="button"
+                onClick={() => dismissToast(t.id)}
+                aria-label="Tutup notifikasi"
+                className="shrink-0 opacity-70 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
+          ))}
+        </div>
+      )}
 
-            {needsCloudRestore && (
-              <div className="rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--brand-gold)]/10 px-3 py-2.5 text-xs text-[var(--text-primary)]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-bold text-[var(--brand-gold)]">Pemulihan Cloud Siap Dijalankan</span>
-                  {cloudPreview && (
-                    <StatusBadge
-                      label={`Cloud: ${cloudPreview.ordersCount} order · ${cloudPreview.shoesCount} sepatu`}
-                      tone="gold"
-                    />
-                  )}
-                </div>
-                <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                  Server baru aktif kembali. Masuk menggunakan Gmail Owner (
-                  <span className="font-mono-num font-semibold">{ownerEmail}</span>), Admin, atau Teknisi terdaftar untuk memulihkan data workshop &amp; antrean dari Single Source of Truth (Live Database Google Drive &amp; Server SSOT) secara otomatis.
-                </p>
-              </div>
+      {/* Subtle Corner Controls */}
+      <div className="fixed right-4 top-4 z-30 flex items-center gap-2">
+        {isStandaloneApp && (
+          <button
+            type="button"
+            onClick={() => setShowApkServerPanel((prev) => !prev)}
+            title="Pengaturan Server APK"
+            aria-label="Pengaturan Server APK"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setAppearanceMode(isDark ? 'light' : 'dark')}
+          aria-label={isDark ? 'Ubah ke mode terang' : 'Ubah ke mode gelap'}
+          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+        >
+          {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+        </button>
+      </div>
+
+      {/* Empty Minimal Canvas: Name + 2 Entry Buttons + Attendance Button (with Active GPS Notification) */}
+      <main className="flex w-full max-w-xs flex-col items-center space-y-6">
+        {/* NAMA */}
+        <div className="rn-stagger-1 text-center">
+          <h1 className="text-2xl font-extrabold tracking-tight text-[var(--text-primary)]">
+            {state.settings.shopName || 'ReShoes Banjarbaru'}
+          </h1>
+          <p className="mt-1 text-sm font-semibold text-[var(--text-secondary)]">
+            {displayPersonName}
+          </p>
+        </div>
+
+        {formError && (
+          <div
+            role="alert"
+            className="rn-toast-enter w-full rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] px-3.5 py-2.5 text-center text-xs font-medium text-[var(--error)]"
+          >
+            {formError}
+          </div>
+        )}
+
+        {/* DUA TOMBOL MASUK KE APLIKASI */}
+        <div className="rn-stagger-2 w-full space-y-2.5">
+          <button
+            type="button"
+            data-rn-haptic="medium"
+            disabled={isBusy || connectedGmail.checking}
+            onClick={() => void handleLogin('STAFF', !connectedGmail.connected)}
+            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2.5 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-3 text-sm font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60"
+          >
+            <GoogleGIcon className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              {submittingMode === 'STAFF'
+                ? 'Memproses Masuk...'
+                : connectedGmail.connected && connectedEmailLower
+                  ? `Masuk (${matchedMember?.displayName || connectedGmail.email})`
+                  : 'Masuk ke Aplikasi'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-rn-haptic="medium"
+            disabled={isBusy || connectedGmail.checking}
+            onClick={() => void handleLogin('OWNER', connectedEmailLower !== ownerEmail)}
+            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-[#E5B339]/55 bg-[#E5B339]/15 px-4 py-3 text-sm font-bold text-[var(--text-primary)] hover:bg-[#E5B339]/25 disabled:opacity-60"
+          >
+            {connectedEmailLower === ownerEmail ? (
+              <ShieldCheck className="h-4 w-4 shrink-0 text-[#E5B339]" />
+            ) : (
+              <Crown className="h-4 w-4 shrink-0 text-[#E5B339]" />
             )}
+            <span>
+              {submittingMode === 'OWNER' ? 'Membuka Akses Owner...' : 'Masuk sebagai Owner'}
+            </span>
+          </button>
 
-            {formError && (
-              <div className="rounded-xl border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2 text-xs font-semibold text-[var(--error)]">
-                {formError}
-              </div>
-            )}
+          {connectedGmail.connected && (
+            <div className="flex items-center justify-between px-1 pt-0.5 text-[11px] text-[var(--text-muted)]">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleLogin('STAFF', true)}
+                className="font-semibold text-[var(--text-secondary)] underline-offset-2 hover:underline"
+              >
+                Ganti akun
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  setFormError(null);
+                  void disconnectGmailAccount();
+                }}
+                className="font-medium hover:text-[var(--text-primary)]"
+              >
+                Putus akun
+              </button>
+            </div>
+          )}
+        </div>
 
-            <div className="space-y-2.5">
-              {connectedGmail.connected && connectedGmail.email ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => void handleGmailConnectAndLogin(false)}
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-extrabold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)] disabled:opacity-60"
-                  >
-                    <UserCheck className="h-4 w-4" />
-                    {submitting
-                      ? 'Memverifikasi Koneksi Gmail...'
-                      : `Masuk dengan ${connectedGmail.email}`}
-                  </button>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={submitting}
-                      onClick={() => void handleGmailConnectAndLogin(true)}
-                      className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-white px-3.5 py-2 text-xs font-bold text-[#1F2937] shadow-sm hover:bg-slate-50 disabled:opacity-60"
-                    >
-                      <GoogleGIcon className="h-4 w-4" />
-                      Ganti / Pilih Akun Gmail Lain di HP
-                    </button>
-                    <button
-                      type="button"
-                      disabled={submitting}
-                      onClick={() => {
-                        setFormError(null);
-                        void disconnectGmailAccount();
-                      }}
-                      className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)]"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      Putus
-                    </button>
-                  </div>
-                </>
+        {/* TOMBOL ABSENSI + NOTIF GPS AKTIF */}
+        <div className="rn-stagger-3 w-full space-y-2 border-t border-[var(--divider-subtle)] pt-4">
+          <div
+            role="status"
+            aria-live="polite"
+            className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition-colors duration-200 ${
+              isGpsReady
+                ? 'border-[var(--success)]/35 bg-[var(--success-bg)]/60 text-[var(--success)]'
+                : isGpsLocating
+                  ? 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)]'
+                  : 'border-[var(--warning)]/40 bg-[var(--warning-bg)]/65 text-[var(--warning)]'
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              {isGpsReady ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
               ) : (
-                <button
-                  type="button"
-                  disabled={submitting || connectedGmail.checking}
-                  onClick={() => void handleGmailConnectAndLogin(true)}
-                  className="inline-flex min-h-[46px] w-full items-center justify-center gap-2.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-[#1F2937] shadow-sm transition-colors hover:bg-slate-50 disabled:opacity-60"
-                >
-                  <GoogleGIcon className="h-5 w-5" />
-                  <span>
-                    {submitting
-                      ? 'Menghubungkan Akun Gmail...'
-                      : 'Hubungkan & Masuk dengan Akun Gmail'}
-                  </span>
-                </button>
+                <MapPin className="h-4 w-4 shrink-0" />
               )}
-            </div>
-          </ReShoesCard>
-
-          <ReShoesCard className="flex flex-col justify-between gap-4 border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/20 lg:col-span-2">
-            <div className="space-y-2">
-              <div className="flex items-center gap-2">
-                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#E5B339] text-[#101C28]">
-                  <Crown className="h-5 w-5" />
+              <div className="min-w-0">
+                <div className="truncate font-bold">
+                  {isGpsReady
+                    ? 'Notif GPS Aktif'
+                    : isGpsLocating
+                      ? 'Memeriksa GPS...'
+                      : isGpsOff
+                        ? 'GPS Belum Aktif'
+                        : 'GPS Belum Siap'}
                 </div>
-                <div>
-                  <h3 className="text-sm font-extrabold">Akses Penuh Owner</h3>
-                  <p className="text-[11px] text-[var(--text-secondary)]">Masuk semua user tanpa halangan</p>
+                <div className="truncate text-[11px] opacity-85">
+                  {isGpsReady
+                    ? `Siap absen${gpsLive.accuracyMeters ? ` · ±${Math.round(gpsLive.accuracyMeters)} m` : ''}`
+                    : isGpsLocating
+                      ? 'Mencari koordinat...'
+                      : 'Aktifkan lokasi untuk absen'}
                 </div>
               </div>
-              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                Setelah terhubung dengan Gmail Owner (
-                <span className="font-mono-num font-semibold text-[var(--text-primary)]">{ownerEmail}</span>
-                ), Owner dapat mengundang user via Gmail dan berpindah masuk ke seluruh akun Admin maupun Teknisi kapan saja.
-              </p>
             </div>
 
             <button
               type="button"
-              disabled={submitting}
-              onClick={() =>
-                void handleGmailConnectAndLogin(connectedEmailLower !== ownerEmail)
-              }
-              className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[#E5B339] px-4 py-2.5 text-xs font-extrabold text-[#101C28] shadow-sm hover:opacity-95 disabled:opacity-60"
+              onClick={() => void handleActivateGps()}
+              title="Periksa status GPS"
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-current/25 px-2.5 text-[11px] font-bold hover:bg-black/5 dark:hover:bg-white/5"
             >
-              <ShieldCheck className="h-4 w-4" />
-              {connectedEmailLower === ownerEmail
-                ? 'Masuk Langsung sebagai Owner'
-                : 'Hubungkan Gmail Owner'}
-              <ArrowRight className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3 w-3 ${isGpsLocating ? 'animate-spin' : ''}`} />
+              <span>{isGpsReady ? 'Cek' : 'Aktifkan'}</span>
             </button>
-          </ReShoesCard>
-        </div>
-
-        {/* Registered & Invited Email Directory (Informational) */}
-        <div className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-extrabold">Daftar Email Terdaftar &amp; Undangan Workshop</h3>
-              <p className="text-xs text-[var(--text-secondary)]">
-                Pastikan HP Anda terhubung ke salah satu akun Gmail di bawah ini saat login.
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <StatusBadge label={`${activeMembers.length} Terdaftar`} tone="info" />
-              {pendingInvites.length > 0 && (
-                <StatusBadge label={`${pendingInvites.length} Undangan Baru`} tone="warning" />
-              )}
-            </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {activeMembers.map((member) => {
-              const isOwnerRole = member.role === 'OWNER';
-              const isAdminRole = member.role === 'ADMIN' || member.role === 'QC_INSPECTOR';
-              const isThisConnected =
-                connectedEmailLower !== '' && member.email.trim().toLowerCase() === connectedEmailLower;
-              return (
-                <ReShoesCard
-                  key={member.id}
-                  onClick={() => void handleGmailConnectAndLogin(!isThisConnected)}
-                  className={`flex flex-col justify-between gap-3 ${
-                    isThisConnected
-                      ? 'border-2 border-[var(--success)]/70 bg-[var(--success-bg)]/35'
-                      : 'hover:bg-[var(--surface-secondary)]/50'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-3">
-                      <div
-                        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-xs font-extrabold ${
-                          isOwnerRole
-                            ? 'bg-[#E5B339] text-[#101C28]'
-                            : isAdminRole
-                              ? 'bg-[var(--info-bg)] text-[var(--info)]'
-                              : 'bg-[var(--surface-secondary)] text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {member.slotCode}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-bold text-[var(--text-primary)]">{member.displayName}</div>
-                        <div className="truncate text-[11px] text-[var(--text-muted)]">{member.email}</div>
-                      </div>
-                    </div>
-                    <StatusBadge
-                      label={APP_ROLE_LABELS[member.role]}
-                      tone={isOwnerRole ? 'gold' : isAdminRole ? 'info' : 'neutral'}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
-                    <span
-                      className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
-                        isThisConnected ? 'text-[var(--success)]' : 'text-[var(--text-muted)]'
-                      }`}
-                    >
-                      <Mail className="h-3 w-3" />
-                      {isThisConnected ? 'Gmail Terhubung di HP' : 'Wajib Login Gmail'}
-                    </span>
-                    <span className="inline-flex items-center gap-1 font-bold text-[var(--primary)]">
-                      {isThisConnected ? 'Masuk' : 'Hubungkan'}
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </span>
-                  </div>
-                </ReShoesCard>
-              );
-            })}
-
-            {pendingInvites.map((inv) => {
-              const isThisConnected =
-                connectedEmailLower !== '' && inv.email.trim().toLowerCase() === connectedEmailLower;
-              return (
-                <ReShoesCard
-                  key={inv.id}
-                  onClick={() => void handleGmailConnectAndLogin(!isThisConnected)}
-                  className="flex flex-col justify-between gap-3 border-[var(--brand-gold)]/40 bg-[var(--primary-tint)]/15 hover:bg-[var(--primary-tint)]/25"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--warning-bg)] text-xs font-extrabold text-[var(--warning)]">
-                        {inv.slotCode}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-bold text-[var(--text-primary)]">{inv.displayName}</div>
-                        <div className="truncate text-[11px] text-[var(--text-muted)]">{inv.email}</div>
-                      </div>
-                    </div>
-                    <StatusBadge label={APP_ROLE_LABELS[inv.role]} tone="warning" />
-                  </div>
-
-                  <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--warning)]">
-                      <Mail className="h-3 w-3" />
-                      {isThisConnected ? 'Undangan Siap Diaktifkan' : 'Diundang Owner (Gmail)'}
-                    </span>
-                    <span className="inline-flex items-center gap-1 font-bold text-[var(--primary)]">
-                      {isThisConnected ? 'Aktivasi' : 'Hubungkan'}
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </span>
-                  </div>
-                </ReShoesCard>
-              );
-            })}
-          </div>
+          <button
+            type="button"
+            data-rn-haptic="medium"
+            disabled={isBusy || connectedGmail.checking}
+            onClick={() => void handleLogin('ATTENDANCE', !connectedGmail.connected, 'absensi_saya')}
+            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-[var(--border-strong)] bg-[var(--surface-primary)] px-4 py-3 text-sm font-bold text-[var(--text-primary)] hover:bg-[var(--surface-secondary)] disabled:opacity-60"
+          >
+            <Clock className="h-4 w-4 shrink-0 text-[var(--brand-gold)]" />
+            <span>
+              {submittingMode === 'ATTENDANCE' ? 'Membuka Absensi...' : 'Absensi Kehadiran'}
+            </span>
+          </button>
         </div>
 
-        {/* Standalone APK Server Config */}
-        {isStandaloneApp && (
-          <ReShoesCard className="space-y-2.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <span className="font-extrabold">Koneksi Server Workshop (Mode APK)</span>
-                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                  Server bawaan Android: <span className="font-mono-num">{defaultApkServerUrl}</span>
-                </div>
-              </div>
-              <StatusBadge
-                label={
-                  connectionStatus === 'online'
-                    ? 'Terhubung'
-                    : !serverUrl
-                      ? 'Belum Diatur'
-                      : connectionStatus === 'offline'
-                        ? 'Offline'
-                        : 'Menghubungkan'
-                }
-                tone={connectionStatus === 'online' ? 'success' : 'warning'}
-              />
+        {/* Collapsible APK Server Config (only shown if toggled on native APK) */}
+        {isStandaloneApp && showApkServerPanel && (
+          <div className="w-full space-y-2.5 rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4 text-xs shadow-sm">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-[var(--text-primary)]">Server Workshop (APK)</span>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {connectionStatus === 'online' ? 'Terhubung' : 'Offline'}
+              </span>
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              Default: <span className="font-mono-num">{defaultApkServerUrl}</span>
             </div>
             <form
               onSubmit={async (e) => {
@@ -486,11 +435,11 @@ export const AuthScreen: React.FC = () => {
                 setTestingConn(false);
                 setConnTestResult(
                   res.ok
-                    ? { ok: true, text: `Terhubung ke ${res.normalizedUrl || 'server'} (${res.latencyMs ?? 0} ms)` }
-                    : { ok: false, text: res.error ?? 'Gagal terhubung ke server.' }
+                    ? { ok: true, text: `Terhubung (${res.latencyMs ?? 0} ms)` }
+                    : { ok: false, text: res.error ?? 'Gagal terhubung.' }
                 );
               }}
-              className="flex flex-wrap gap-2"
+              className="space-y-2"
             >
               <input
                 type="text"
@@ -500,55 +449,37 @@ export const AuthScreen: React.FC = () => {
                 spellCheck={false}
                 value={serverUrlDraft}
                 onChange={(e) => setServerUrlDraft(e.target.value)}
-                placeholder="http://192.168.1.10:3000 atau https://server-anda.com"
-                className="min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                placeholder="https://reshoesbanjarbaru.ai.studio"
+                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
-              <button
-                type="button"
-                disabled={testingConn}
-                onClick={async () => {
-                  const resetUrl = resetServerUrlToDefault();
-                  setServerUrlDraft(resetUrl);
-                  setTestingConn(true);
-                  const res = await testServerConnection(resetUrl);
-                  setTestingConn(false);
-                  setConnTestResult(
-                    res.ok
-                      ? { ok: true, text: `Terhubung ke ${res.normalizedUrl || 'server'} (${res.latencyMs ?? 0} ms)` }
-                      : { ok: false, text: res.error ?? 'Gagal terhubung ke server.' }
-                  );
-                }}
-                className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold disabled:opacity-50"
-              >
-                Server Default
-              </button>
-              <button
-                type="button"
-                disabled={testingConn}
-                onClick={async () => {
-                  setTestingConn(true);
-                  const res = await testServerConnection(serverUrlDraft);
-                  setTestingConn(false);
-                  if (res.normalizedUrl) {
-                    setServerUrlDraft(res.normalizedUrl);
-                  }
-                  setConnTestResult(
-                    res.ok
-                      ? { ok: true, text: `Terhubung ke ${res.normalizedUrl || 'server'} (${res.latencyMs ?? 0} ms)` }
-                      : { ok: false, text: res.error ?? 'Gagal terhubung ke server.' }
-                  );
-                }}
-                className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold disabled:opacity-50"
-              >
-                {testingConn ? 'Menguji...' : 'Uji Koneksi'}
-              </button>
-              <button
-                type="submit"
-                disabled={testingConn}
-                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)] disabled:opacity-50"
-              >
-                Simpan Server
-              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={testingConn}
+                  onClick={async () => {
+                    const resetUrl = resetServerUrlToDefault();
+                    setServerUrlDraft(resetUrl);
+                    setTestingConn(true);
+                    const res = await testServerConnection(resetUrl);
+                    setTestingConn(false);
+                    setConnTestResult(
+                      res.ok
+                        ? { ok: true, text: `Terhubung (${res.latencyMs ?? 0} ms)` }
+                        : { ok: false, text: res.error ?? 'Gagal terhubung.' }
+                    );
+                  }}
+                  className="flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold"
+                >
+                  Default
+                </button>
+                <button
+                  type="submit"
+                  disabled={testingConn}
+                  className="flex-1 rounded-xl bg-[var(--primary)] px-3 py-2 font-bold text-[var(--text-inverted)]"
+                >
+                  {testingConn ? 'Menguji...' : 'Simpan'}
+                </button>
+              </div>
             </form>
             {connTestResult && (
               <div
@@ -559,14 +490,9 @@ export const AuthScreen: React.FC = () => {
                 {connTestResult.text}
               </div>
             )}
-          </ReShoesCard>
+          </div>
         )}
-
-        <footer className="border-t border-[var(--divider-subtle)] pt-4 text-center text-[11px] text-[var(--text-muted)]">
-          ReShoes Banjarbaru • Workshop Operations &amp; Financial OS • Created by{' '}
-          <span className="font-semibold text-[var(--text-secondary)]">Rio Pratama</span>
-        </footer>
-      </div>
+      </main>
     </div>
   );
 };

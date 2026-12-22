@@ -761,14 +761,32 @@ export class EnterpriseSyncMediaEngine {
       };
     }
 
-    const tableMap: Record<ClientDeltaMutation['entityType'], { table: string; syncEntity: SyncEntityType }> = {
-      ORDER: { table: 'orders', syncEntity: 'ORDER' },
-      SHOE: { table: 'shoes', syncEntity: 'SHOE' },
-      ASSIGNMENT: { table: 'work_assignments', syncEntity: 'ASSIGNMENT' },
+    const tableMap: Record<
+      ClientDeltaMutation['entityType'],
+      { syncEntity: SyncEntityType; selectSql: string; updateSql: string }
+    > = {
+      ORDER: {
+        syncEntity: 'ORDER',
+        selectSql: 'SELECT version, data_json FROM orders WHERE id = ?',
+        updateSql:
+          "UPDATE orders SET data_json = ?, updated_at = ?, version = ?, updated_by = ?, sync_status = 'SYNCED' WHERE id = ? AND version = ?",
+      },
+      SHOE: {
+        syncEntity: 'SHOE',
+        selectSql: 'SELECT version, data_json FROM shoes WHERE id = ?',
+        updateSql:
+          "UPDATE shoes SET data_json = ?, updated_at = ?, version = ?, updated_by = ?, sync_status = 'SYNCED' WHERE id = ? AND version = ?",
+      },
+      ASSIGNMENT: {
+        syncEntity: 'ASSIGNMENT',
+        selectSql: 'SELECT version, data_json FROM work_assignments WHERE id = ?',
+        updateSql:
+          "UPDATE work_assignments SET data_json = ?, updated_at = ?, version = ?, updated_by = ?, sync_status = 'SYNCED' WHERE id = ? AND version = ?",
+      },
     };
     const meta = tableMap[mutation.entityType];
     const row = this.db
-      .prepare(`SELECT version, data_json FROM ${meta.table} WHERE id = ?`)
+      .prepare(meta.selectSql)
       .get(mutation.recordId) as { version: number; data_json: string } | undefined;
     if (!row) {
       return {
@@ -867,11 +885,7 @@ export class EnterpriseSyncMediaEngine {
 
     const nextVersion = serverVersion + 1;
     this.db
-      .prepare(
-        `UPDATE ${meta.table}
-         SET data_json = ?, updated_at = ?, version = ?, updated_by = ?, sync_status = 'SYNCED'
-         WHERE id = ? AND version = ?`
-      )
+      .prepare(meta.updateSql)
       .run(JSON.stringify(updatedRecord), now, nextVersion, actor.id, mutation.recordId, serverVersion);
 
     const changeId = this.recordSyncChange({

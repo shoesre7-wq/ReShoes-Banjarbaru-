@@ -1,10 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Edit2,
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  Link2,
   LogOut,
+  MessageCircle,
+  PackageCheck,
   Plus,
   Search,
   Trash2,
@@ -34,9 +38,19 @@ import {
   Customer,
   CUSTOMER_SEGMENT_LABELS,
   CustomerSegment,
+  Order,
   ORDER_PAYMENT_STATUS_LABELS,
 } from '../types/models';
-import { formatDateTime, formatRupiah } from '../utils/formatters';
+import {
+  buildOrderTrackingUrl,
+  buildPickupReadyWhatsAppMessage,
+  buildWaMeUrl,
+  formatDateTime,
+  formatRupiah,
+  normalizePhoneNumber,
+} from '../utils/formatters';
+
+type CustomerListFilter = 'ALL' | 'UNPAID' | 'READY_PICKUP' | CustomerSegment;
 
 export const CustomersScreen: React.FC = () => {
   const {
@@ -45,11 +59,12 @@ export const CustomersScreen: React.FC = () => {
     deleteCustomer,
     updateSystemSettings,
     addGoogleSyncLog,
+    recordWhatsAppLog,
     showToast,
   } = useReShoes();
 
   const [search, setSearch] = useState('');
-  const [segmentFilter, setSegmentFilter] = useState<'ALL' | CustomerSegment>('ALL');
+  const [segmentFilter, setSegmentFilter] = useState<CustomerListFilter>('ALL');
   const [editing, setEditing] = useState<Partial<Customer> | null>(null);
   const [detailCustomer, setDetailCustomer] = useState<Customer | null>(null);
   const [sheetIdInput, setSheetIdInput] = useState(state.settings.googleSheetId || '');
@@ -62,14 +77,76 @@ export const CustomersScreen: React.FC = () => {
     | null
   >(null);
 
+  const customerOpsStats = useMemo(() => {
+    const byCustomerId = new Map<
+      string,
+      {
+        unpaidRp: number;
+        unpaidOrdersCount: number;
+        readyPickupCount: number;
+        priorityOrder: Order | null;
+      }
+    >();
+
+    for (const o of state.orders) {
+      if (o.archived || !o.customerId) continue;
+      const existing = byCustomerId.get(o.customerId) ?? {
+        unpaidRp: 0,
+        unpaidOrdersCount: 0,
+        readyPickupCount: 0,
+        priorityOrder: null,
+      };
+      const rem = Math.max(0, o.totalBillRp - o.amountPaidRp);
+      if (rem > 0) {
+        existing.unpaidRp += rem;
+        existing.unpaidOrdersCount += 1;
+      }
+      if (o.status === 'COMPLETED') {
+        existing.readyPickupCount += 1;
+      }
+      if (!existing.priorityOrder) {
+        if (o.status === 'COMPLETED' || rem > 0) existing.priorityOrder = o;
+      } else if (o.status === 'COMPLETED' && existing.priorityOrder.status !== 'COMPLETED') {
+        existing.priorityOrder = o;
+      }
+      byCustomerId.set(o.customerId, existing);
+    }
+
+    let totalReceivablesRp = 0;
+    let unpaidCustomersCount = 0;
+    let readyCustomersCount = 0;
+    byCustomerId.forEach((stat) => {
+      if (stat.unpaidRp > 0) {
+        totalReceivablesRp += stat.unpaidRp;
+        unpaidCustomersCount += 1;
+      }
+      if (stat.readyPickupCount > 0) readyCustomersCount += 1;
+    });
+
+    return {
+      byCustomerId,
+      totalReceivablesRp,
+      unpaidCustomersCount,
+      readyCustomersCount,
+    };
+  }, [state.orders]);
+
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return state.customers.filter((c) => {
-      if (segmentFilter !== 'ALL' && c.segment !== segmentFilter) return false;
+      const stats = customerOpsStats.byCustomerId.get(c.id);
+      if (segmentFilter === 'UNPAID' && !(stats && stats.unpaidRp > 0)) return false;
+      if (segmentFilter === 'READY_PICKUP' && !(stats && stats.readyPickupCount > 0)) return false;
+      if (
+        (segmentFilter === 'NEW' || segmentFilter === 'REPEAT' || segmentFilter === 'VIP') &&
+        c.segment !== segmentFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       return `${c.customerCode} ${c.name} ${c.phone} ${c.address || ''}`.toLowerCase().includes(q);
     });
-  }, [state.customers, search, segmentFilter]);
+  }, [state.customers, customerOpsStats, search, segmentFilter]);
 
   const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,23 +262,31 @@ export const CustomersScreen: React.FC = () => {
         <KpiMetricCard
           title="Total Customer"
           value={String(state.customers.length)}
+          subtitle={`${state.customers.filter((c) => c.segment === 'REPEAT' || c.segment === 'VIP').length} Repeat & VIP`}
           icon={<Users className="h-4 w-4" />}
           accent="info"
         />
         <KpiMetricCard
-          title="Repeat & VIP"
-          value={String(state.customers.filter((c) => c.segment === 'REPEAT' || c.segment === 'VIP').length)}
-          icon={<UserCheck className="h-4 w-4" />}
-          accent="gold"
+          title="Piutang Pelanggan"
+          value={formatRupiah(customerOpsStats.totalReceivablesRp)}
+          subtitle={`${customerOpsStats.unpaidCustomersCount} pelanggan belum lunas`}
+          icon={<AlertTriangle className="h-4 w-4" />}
+          accent={customerOpsStats.totalReceivablesRp > 0 ? 'error' : 'success'}
+          onClick={() => setSegmentFilter('UNPAID')}
         />
         <KpiMetricCard
-          title="Total Pasang Retail"
-          value={String(state.customers.reduce((a, c) => a + c.totalPairs, 0))}
+          title="Siap Diambil"
+          value={`${customerOpsStats.readyCustomersCount} Orang`}
+          subtitle="Ketuk untuk filter & kirim WA"
+          icon={<PackageCheck className="h-4 w-4" />}
           accent="success"
+          onClick={() => setSegmentFilter('READY_PICKUP')}
         />
         <KpiMetricCard
           title="Akumulasi Belanja"
           value={formatRupiah(state.customers.reduce((a, c) => a + c.totalSpentRp, 0))}
+          subtitle={`${state.customers.reduce((a, c) => a + c.totalPairs, 0)} pasang retail`}
+          icon={<UserCheck className="h-4 w-4" />}
           accent="purple"
         />
       </div>
@@ -328,6 +413,8 @@ export const CustomersScreen: React.FC = () => {
           onSelect={setSegmentFilter}
           options={[
             { value: 'ALL', label: 'Semua', count: state.customers.length },
+            { value: 'UNPAID', label: 'Belum Lunas', count: customerOpsStats.unpaidCustomersCount },
+            { value: 'READY_PICKUP', label: 'Siap Diambil', count: customerOpsStats.readyCustomersCount },
             { value: 'NEW', label: 'Baru', count: state.customers.filter((c) => c.segment === 'NEW').length },
             { value: 'REPEAT', label: 'Repeat', count: state.customers.filter((c) => c.segment === 'REPEAT').length },
             { value: 'VIP', label: 'VIP', count: state.customers.filter((c) => c.segment === 'VIP').length },
@@ -392,63 +479,163 @@ export const CustomersScreen: React.FC = () => {
           },
           {
             key: 'spent',
-            header: 'Total Belanja',
+            header: 'Belanja & Piutang',
             align: 'right',
-            render: (c) => <span className="font-mono-num font-bold">{formatRupiah(c.totalSpentRp)}</span>,
+            render: (c) => {
+              const stats = customerOpsStats.byCustomerId.get(c.id);
+              return (
+                <div className="space-y-0.5 text-right">
+                  <div className="font-mono-num font-bold">{formatRupiah(c.totalSpentRp)}</div>
+                  {stats && stats.unpaidRp > 0 && (
+                    <div className="font-mono-num text-[11px] font-bold text-[var(--error)]">
+                      Piutang {formatRupiah(stats.unpaidRp)}
+                    </div>
+                  )}
+                  {stats && stats.readyPickupCount > 0 && (
+                    <div className="text-[10px] font-bold text-[#15803D]">
+                      {stats.readyPickupCount} order siap ambil
+                    </div>
+                  )}
+                </div>
+              );
+            },
           },
           {
             key: 'actions',
             header: 'Aksi',
             align: 'right',
-            render: (c) => (
-              <div className="flex justify-end gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setPendingGoogleWrite({ kind: 'DOCS', customer: c })}
-                  className="rounded-lg border border-[var(--border-default)] p-1.5 text-[var(--info)] hover:bg-[var(--surface-secondary)]"
-                  title="Ekspor profil & riwayat ke Google Docs"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditing(c)}
-                  className="rounded-lg border border-[var(--border-default)] p-1.5 hover:bg-[var(--surface-secondary)]"
-                  title="Edit"
-                >
-                  <Edit2 className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void deleteCustomer(c.id)}
-                  className="rounded-lg border border-[var(--error)]/30 p-1.5 text-[var(--error)] hover:bg-[var(--error-bg)]"
-                  title="Hapus"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ),
+            render: (c) => {
+              const stats = customerOpsStats.byCustomerId.get(c.id);
+              const priorityOrder = stats?.priorityOrder;
+              const normPhone = normalizePhoneNumber(c.phone || priorityOrder?.customerPhone);
+              const waBody = priorityOrder
+                ? buildPickupReadyWhatsAppMessage(
+                    priorityOrder,
+                    state.shoes.filter((s) => s.orderId === priorityOrder.id && !s.archived),
+                    state.settings.shopName || 'ReShoes Banjarbaru'
+                  )
+                : '';
+              return (
+                <div className="flex justify-end gap-1.5">
+                  {normPhone && priorityOrder && (
+                    <a
+                      href={buildWaMeUrl(normPhone, waBody)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void recordWhatsAppLog({
+                          eventKey: `${priorityOrder.id}_CUSTOMER_REMINDER_${Date.now()}`,
+                          orderId: priorityOrder.id,
+                          orderNumber: priorityOrder.orderNumber,
+                          templateKey: 'RECEIPT_POS',
+                          recipientPhone: normPhone,
+                          messageBody: waBody,
+                          status: 'OPENED_IN_WHATSAPP',
+                          isResend: true,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#167942] px-2 py-1 text-[11px] font-bold text-white hover:bg-[#126235]"
+                      title="Kirim pengingat ambil / tagihan WA"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" />
+                      WA
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPendingGoogleWrite({ kind: 'DOCS', customer: c })}
+                    className="rounded-lg border border-[var(--border-default)] p-1.5 text-[var(--info)] hover:bg-[var(--surface-secondary)]"
+                    title="Ekspor profil & riwayat ke Google Docs"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditing(c)}
+                    className="rounded-lg border border-[var(--border-default)] p-1.5 hover:bg-[var(--surface-secondary)]"
+                    title="Edit"
+                  >
+                    <Edit2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void deleteCustomer(c.id)}
+                    className="rounded-lg border border-[var(--error)]/30 p-1.5 text-[var(--error)] hover:bg-[var(--error-bg)]"
+                    title="Hapus"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            },
           },
         ]}
-        renderMobileCard={(c) => (
-          <ReShoesCard onClick={() => setDetailCustomer(c)} className="space-y-2">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="font-mono-num text-[11px] font-bold text-[var(--brand-gold)]">{c.customerCode}</div>
-                <div className="text-sm font-bold">{c.name}</div>
-                <div className="text-xs text-[var(--text-muted)]">{c.phone || '-'}</div>
+        renderMobileCard={(c) => {
+          const stats = customerOpsStats.byCustomerId.get(c.id);
+          const priorityOrder = stats?.priorityOrder;
+          const normPhone = normalizePhoneNumber(c.phone || priorityOrder?.customerPhone);
+          const waBody = priorityOrder
+            ? buildPickupReadyWhatsAppMessage(
+                priorityOrder,
+                state.shoes.filter((s) => s.orderId === priorityOrder.id && !s.archived),
+                state.settings.shopName || 'ReShoes Banjarbaru'
+              )
+            : '';
+          return (
+            <ReShoesCard onClick={() => setDetailCustomer(c)} className="space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="font-mono-num text-[11px] font-bold text-[var(--brand-gold)]">{c.customerCode}</div>
+                  <div className="text-sm font-bold">{c.name}</div>
+                  <div className="text-xs text-[var(--text-muted)]">{c.phone || '-'}</div>
+                </div>
+                <div className="flex flex-col items-end gap-1">
+                  <StatusBadge
+                    label={CUSTOMER_SEGMENT_LABELS[c.segment]}
+                    tone={c.segment === 'VIP' ? 'gold' : c.segment === 'REPEAT' ? 'success' : 'info'}
+                  />
+                  {stats && stats.readyPickupCount > 0 && (
+                    <StatusBadge label={`${stats.readyPickupCount} Siap Ambil`} tone="success" />
+                  )}
+                  {stats && stats.unpaidRp > 0 && (
+                    <StatusBadge label={`Piutang ${formatRupiah(stats.unpaidRp)}`} tone="error" />
+                  )}
+                </div>
               </div>
-              <StatusBadge
-                label={CUSTOMER_SEGMENT_LABELS[c.segment]}
-                tone={c.segment === 'VIP' ? 'gold' : c.segment === 'REPEAT' ? 'success' : 'info'}
-              />
-            </div>
-            <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
-              <span>{c.totalOrders} order • {c.totalPairs} pasang</span>
-              <span className="font-mono-num font-bold">{formatRupiah(c.totalSpentRp)}</span>
-            </div>
-          </ReShoesCard>
-        )}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2 text-xs">
+                <span>
+                  {c.totalOrders} order • {c.totalPairs} pasang •{' '}
+                  <strong className="font-mono-num">{formatRupiah(c.totalSpentRp)}</strong>
+                </span>
+                {normPhone && priorityOrder && (
+                  <a
+                    href={buildWaMeUrl(normPhone, waBody)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void recordWhatsAppLog({
+                        eventKey: `${priorityOrder.id}_CUSTOMER_REMINDER_${Date.now()}`,
+                        orderId: priorityOrder.id,
+                        orderNumber: priorityOrder.orderNumber,
+                        templateKey: 'RECEIPT_POS',
+                        recipientPhone: normPhone,
+                        messageBody: waBody,
+                        status: 'OPENED_IN_WHATSAPP',
+                        isResend: true,
+                      });
+                    }}
+                    className="inline-flex min-h-[32px] items-center gap-1 rounded-xl bg-[#167942] px-2.5 py-1 text-[11px] font-bold text-white"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    WA Pengingat
+                  </a>
+                )}
+              </div>
+            </ReShoesCard>
+          );
+        }}
       />
 
       {/* Add/Edit Customer Modal */}
@@ -559,14 +746,27 @@ export const CustomersScreen: React.FC = () => {
                 Riwayat Order & Pembayaran
               </div>
               {state.orders
-                .filter((o) => o.customerId === detailCustomer.id)
+                .filter((o) => !o.archived && o.customerId === detailCustomer.id)
                 .map((order) => {
-                  const orderShoes = state.shoes.filter((s) => s.orderId === order.id);
+                  const orderShoes = state.shoes.filter((s) => s.orderId === order.id && !s.archived);
+                  const rem = Math.max(0, order.totalBillRp - order.amountPaidRp);
+                  const normPhone = normalizePhoneNumber(detailCustomer.phone || order.customerPhone);
+                  const waBody = buildPickupReadyWhatsAppMessage(
+                    order,
+                    orderShoes,
+                    state.settings.shopName || 'ReShoes Banjarbaru'
+                  );
                   return (
                     <div key={order.id} className="rounded-xl border border-[var(--border-default)] p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono-num font-bold">{order.orderNumber}</span>
-                        <StatusBadge label={ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus]} tone="info" />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono-num font-bold">{order.orderNumber}</span>
+                          {order.status === 'COMPLETED' && <StatusBadge label="Siap Diambil" tone="success" />}
+                        </div>
+                        <StatusBadge
+                          label={rem > 0 ? `Sisa ${formatRupiah(rem)}` : ORDER_PAYMENT_STATUS_LABELS[order.paymentStatus]}
+                          tone={rem > 0 ? 'warning' : 'success'}
+                        />
                       </div>
                       <div className="mt-1 flex justify-between text-[11px] text-[var(--text-secondary)]">
                         <span>{formatDateTime(order.createdAt)}</span>
@@ -583,6 +783,42 @@ export const CustomersScreen: React.FC = () => {
                             <span className="font-mono-num font-semibold">{formatRupiah(s.posPriceRp)}</span>
                           </div>
                         ))}
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--divider-subtle)] pt-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(buildOrderTrackingUrl(order.orderNumber));
+                            showToast(`Link lacak ${order.orderNumber} disalin.`, 'success');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--surface-secondary)]"
+                        >
+                          <Link2 className="h-3 w-3" />
+                          Salin Link Lacak
+                        </button>
+                        {normPhone && (
+                          <a
+                            href={buildWaMeUrl(normPhone, waBody)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() =>
+                              void recordWhatsAppLog({
+                                eventKey: `${order.id}_CUSTOMER_DETAIL_WA_${Date.now()}`,
+                                orderId: order.id,
+                                orderNumber: order.orderNumber,
+                                templateKey: 'RECEIPT_POS',
+                                recipientPhone: normPhone,
+                                messageBody: waBody,
+                                status: 'OPENED_IN_WHATSAPP',
+                                isResend: true,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#167942] px-2.5 py-1 text-[11px] font-bold text-white"
+                          >
+                            <MessageCircle className="h-3 w-3" />
+                            {order.status === 'COMPLETED' ? 'WA Siap Diambil' : 'WA Update / Tagihan'}
+                          </a>
+                        )}
                       </div>
                     </div>
                   );

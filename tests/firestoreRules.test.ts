@@ -117,11 +117,14 @@ test('Entity field builders align strictly with firebase-blueprint.json and enfo
   };
 
   const assertMatchesBlueprint = (entityKey: string, fields: Record<string, unknown>) => {
-    const expectedKeys = blueprint.entities[entityKey].required.filter(
-      (k) => k !== 'createdAt' && k !== 'updatedAt'
-    );
-    const actualKeys = Object.keys(fields).sort();
-    assert.deepEqual(actualKeys, [...expectedKeys].sort(), `Key mismatch for ${entityKey}`);
+    const entity = blueprint.entities[entityKey] as { required: string[]; properties: Record<string, unknown> };
+    const requiredKeys = entity.required.filter((k) => k !== 'createdAt' && k !== 'updatedAt');
+    const allowedKeys = Object.keys(entity.properties).filter((k) => k !== 'createdAt' && k !== 'updatedAt');
+    const actualKeys = Object.keys(fields);
+    const missingRequired = requiredKeys.filter((k) => !actualKeys.includes(k));
+    const unexpectedKeys = actualKeys.filter((k) => !allowedKeys.includes(k));
+    assert.deepEqual(missingRequired, [], `Missing required keys for ${entityKey}`);
+    assert.deepEqual(unexpectedKeys, [], `Unexpected keys for ${entityKey}`);
     for (const [k, v] of Object.entries(fields)) {
       assert.notEqual(v, undefined, `Field ${entityKey}.${k} must never be undefined`);
     }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -9,6 +9,8 @@ import {
   Building2,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardList,
   Coffee,
   Compass,
@@ -27,6 +29,7 @@ import {
   Package,
   Printer,
   RefreshCw,
+  Search,
   ShieldCheck,
   ShoppingBag,
   Sliders,
@@ -50,6 +53,7 @@ import { formatCompactNotificationTime } from '../utils/formatters';
 import { PWAInstallButton } from './PWAInstall';
 import { QuickAttendanceFab } from './QuickAttendanceFab';
 import { ModuleSystemInfoBanner } from './VisionMissionSystemShowcase';
+import { registerNativeBackHandler } from '../utils/nativeMotion';
 
 interface NavEntry {
   id: AppScreenId;
@@ -89,6 +93,8 @@ const FOCUS_CORE_SCREENS_MANAGER = new Set<AppScreenId>([
   'production_queue',
   'qc',
   'orders',
+  'partners',
+  'pos_printer_wa',
   'customers',
   'finance',
   'hr_management',
@@ -126,6 +132,26 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [notifOpen, setNotifOpen] = useState(false);
   const [ownerSwitchOpen, setOwnerSwitchOpen] = useState(false);
   const [switchingUser, setSwitchingUser] = useState(false);
+  const [navSearch, setNavSearch] = useState('');
+
+  useEffect(() => {
+    if (!mobileDrawerOpen && !notifOpen && !ownerSwitchOpen) return;
+    return registerNativeBackHandler(() => {
+      if (mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+        return true;
+      }
+      if (notifOpen) {
+        setNotifOpen(false);
+        return true;
+      }
+      if (ownerSwitchOpen) {
+        setOwnerSwitchOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [mobileDrawerOpen, notifOpen, ownerSwitchOpen]);
   const [navFocusMode, setNavFocusMode] = useState<boolean>(() => {
     try {
       const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(NAV_FOCUS_MODE_STORAGE_KEY) : null;
@@ -145,13 +171,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     }
     return {
       ops: true,
-      hris_kas: true,
-      sop_center: true,
       pos_crm: true,
-      catalog_team: false,
-      owner_bi: true,
-      company_profile: true,
-      reports_sys: false,
+      hris_kas: true,
+      catalog_reports: false,
+      system_profile: false,
     };
   });
 
@@ -213,41 +236,54 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     Boolean(state.kasDapurSettings?.technicianCanViewSummary) ||
     Boolean(state.kasDapurSettings?.technicianCanSubmitRequest);
 
-  const primaryBottomTabs: NavEntry[] = isManager
+  const primaryBottomTabs: Array<NavEntry & { isMenuTrigger?: boolean }> = isManager
     ? [
-        { id: 'dashboard', label: 'Beranda', icon: <Home className="h-4 w-4" /> },
-        { id: 'production_queue', label: 'Antrean FIFO', icon: <Workflow className="h-4 w-4" />, badge: readyQueueCount },
-        { id: 'hr_management', label: 'Absensi', icon: <Users className="h-4 w-4" />, badge: pendingHrReviews },
-        { id: 'kas_dapur', label: 'Kas Dapur', icon: <Coffee className="h-4 w-4" />, badge: pendingKasRequests },
-        { id: 'finance', label: 'Keuangan', icon: <Wallet className="h-4 w-4" /> },
+        { id: 'dashboard', label: 'Beranda', icon: <Home className="h-[18px] w-[18px]" /> },
+        { id: 'orders', label: 'Order', icon: <ShoppingBag className="h-[18px] w-[18px]" /> },
+        { id: 'production_queue', label: 'Antrean', icon: <Workflow className="h-[18px] w-[18px]" />, badge: readyQueueCount },
+        { id: 'qc', label: 'QC', icon: <CheckCircle2 className="h-[18px] w-[18px]" />, badge: pendingQcCount },
+        { id: 'dashboard', label: 'Menu', icon: <Menu className="h-[18px] w-[18px]" />, isMenuTrigger: true },
       ]
     : [
-        { id: 'production_queue', label: 'Antrean', icon: <Workflow className="h-4 w-4" />, badge: readyQueueCount },
-        { id: 'tasks', label: 'Tugas', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
-        { id: 'dashboard', label: 'Beranda', icon: <Home className="h-4 w-4" /> },
-        { id: 'absensi_saya', label: 'Absen GPS', icon: <MapPin className="h-4 w-4" /> },
-        { id: 'finance', label: 'Upah', icon: <Wallet className="h-4 w-4" /> },
+        { id: 'dashboard', label: 'Beranda', icon: <Home className="h-[18px] w-[18px]" /> },
+        { id: 'production_queue', label: 'Antrean', icon: <Workflow className="h-[18px] w-[18px]" />, badge: readyQueueCount },
+        { id: 'tasks', label: 'Tugas', icon: <ClipboardList className="h-[18px] w-[18px]" />, badge: activeTaskCount },
+        { id: 'absensi_saya', label: 'Absen', icon: <MapPin className="h-[18px] w-[18px]" /> },
+        { id: 'dashboard', label: 'Menu', icon: <Menu className="h-[18px] w-[18px]" />, isMenuTrigger: true },
       ];
 
   const navGroups: NavGroup[] = useMemo(() => {
     const groups: NavGroup[] = [
       {
         key: 'ops',
-        label: 'Operasional Produksi',
+        label: 'Utama & Produksi',
         defaultOpen: true,
         items: [
           { id: 'dashboard', label: 'Beranda', icon: <Home className="h-4 w-4" /> },
           { id: 'production_queue', label: 'Antrean FIFO', icon: <Workflow className="h-4 w-4" />, badge: readyQueueCount },
-          { id: 'production_control_center', label: 'Production Control', icon: <Sliders className="h-4 w-4" />, badge: pendingHoldCount, managerOnly: true },
           { id: 'qc', label: 'QC Inspection', icon: <CheckCircle2 className="h-4 w-4" />, badge: pendingQcCount, managerOnly: true },
-          { id: 'waiting_list', label: 'Waiting List Tahap', icon: <ListChecks className="h-4 w-4" />, badge: readyQueueCount },
           { id: 'tasks', label: 'Daftar Tugas Kerja', icon: <ClipboardList className="h-4 w-4" />, badge: activeTaskCount },
+          { id: 'waiting_list', label: 'Waiting List Tahap', icon: <ListChecks className="h-4 w-4" />, badge: readyQueueCount },
+          { id: 'production_control_center', label: 'Production Control', icon: <Sliders className="h-4 w-4" />, badge: pendingHoldCount, managerOnly: true },
           ...(!isManager ? [{ id: 'finance' as AppScreenId, label: 'Upah & Riwayat', icon: <Wallet className="h-4 w-4" /> }] : []),
         ],
       },
       {
+        key: 'pos_crm',
+        label: 'Order, Mitra & WhatsApp',
+        managerOnly: true,
+        defaultOpen: true,
+        items: [
+          { id: 'orders', label: 'Order & POS', icon: <ShoppingBag className="h-4 w-4" />, managerOnly: true },
+          { id: 'partners', label: 'Mitra B2B / Portal', icon: <Building2 className="h-4 w-4" />, managerOnly: true },
+          { id: 'customers', label: 'Database Customer', icon: <UserCheck className="h-4 w-4" />, managerOnly: true },
+          { id: 'pos_printer_wa', label: 'Printer & Agent WA', icon: <Printer className="h-4 w-4" />, managerOnly: true },
+          { id: 'finance', label: 'Keuangan & Upah', icon: <Wallet className="h-4 w-4" />, managerOnly: true },
+        ],
+      },
+      {
         key: 'hris_kas',
-        label: 'HRIS, Absensi & Kas Dapur',
+        label: 'SDM, Absensi & Kas Dapur',
         defaultOpen: true,
         items: [
           ...(!isOwner
@@ -271,55 +307,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               ]
             : []),
           {
-            id: 'report_center',
-            label: 'Pusat Ekspor (PDF/Excel)',
-            icon: <FileSpreadsheet className="h-4 w-4 text-purple-500" />,
-            managerOnly: true,
-          },
-        ],
-      },
-      {
-        key: 'sop_center',
-        label: 'SOP Perusahaan',
-        defaultOpen: true,
-        items: [
-          {
             id: 'sop_library',
-            label: 'SOP Perusahaan (GDrive)',
+            label: 'SOP Perusahaan',
             icon: <BookOpen className="h-4 w-4 text-[var(--brand-gold)]" />,
             badge: sopDocumentCount > 0 ? sopDocumentCount : undefined,
           },
         ],
       },
       {
-        key: 'pos_crm',
-        label: 'Order, Kasir & Pelanggan',
-        managerOnly: true,
-        defaultOpen: true,
-        items: [
-          { id: 'orders', label: 'Order & POS', icon: <ShoppingBag className="h-4 w-4" />, managerOnly: true },
-          { id: 'customers', label: 'Database Customer', icon: <UserCheck className="h-4 w-4" />, managerOnly: true },
-          { id: 'partners', label: 'Mitra B2B / Reseller', icon: <Building2 className="h-4 w-4" />, managerOnly: true },
-          { id: 'finance', label: 'Keuangan & Upah', icon: <Wallet className="h-4 w-4" />, managerOnly: true },
-          { id: 'pos_printer_wa', label: 'Printer & WhatsApp', icon: <Printer className="h-4 w-4" />, managerOnly: true },
-        ],
-      },
-      {
-        key: 'catalog_team',
-        label: 'Katalog, Stok & Tim',
+        key: 'catalog_reports',
+        label: 'Laporan, Katalog & Stok',
         managerOnly: true,
         defaultOpen: false,
-        items: [
-          { id: 'services', label: 'Master Layanan & Katalog', icon: <Layers className="h-4 w-4" />, managerOnly: true },
-          { id: 'inventory', label: 'Persediaan Bahan', icon: <Package className="h-4 w-4" />, badge: reorderCount, managerOnly: true },
-          { id: 'technicians', label: 'Tim Teknisi', icon: <Users className="h-4 w-4" />, managerOnly: true },
-        ],
-      },
-      {
-        key: 'owner_bi',
-        label: 'Owner Command Center',
-        ownerOnly: true,
-        defaultOpen: true,
         items: [
           {
             id: 'owner_financial_center',
@@ -328,31 +327,24 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             badge: openAnomalyCount + pendingMarketingCount,
             ownerOnly: true,
           },
-        ],
-      },
-      {
-        key: 'company_profile',
-        label: 'Profil & Visi Misi Usaha',
-        defaultOpen: true,
-        items: [
-          {
-            id: 'company_vision_mission',
-            label: 'Visi & Misi Perusahaan',
-            icon: <Compass className="h-4 w-4 text-[var(--brand-gold)]" />,
-          },
-        ],
-      },
-      {
-        key: 'reports_sys',
-        label: 'Laporan, Arsip & Sistem',
-        defaultOpen: false,
-        items: [
+          { id: 'report_center', label: 'Pusat Ekspor (PDF/Excel)', icon: <FileSpreadsheet className="h-4 w-4 text-purple-500" />, managerOnly: true },
           { id: 'payroll_summary', label: 'Ringkasan Payroll', icon: <DollarSign className="h-4 w-4" />, managerOnly: true },
           { id: 'reports', label: 'Laporan Operasional', icon: <FileText className="h-4 w-4" />, managerOnly: true },
+          { id: 'services', label: 'Master Layanan & Katalog', icon: <Layers className="h-4 w-4" />, managerOnly: true },
+          { id: 'inventory', label: 'Persediaan Bahan', icon: <Package className="h-4 w-4" />, badge: reorderCount, managerOnly: true },
+          { id: 'technicians', label: 'Tim Teknisi', icon: <Users className="h-4 w-4" />, managerOnly: true },
+        ],
+      },
+      {
+        key: 'system_profile',
+        label: 'Sistem, Backup & Profil',
+        defaultOpen: false,
+        items: [
           { id: 'archive', label: 'Arsip & Reset Bulanan', icon: <Archive className="h-4 w-4" />, managerOnly: true },
+          { id: 'audit_profile', label: 'Akun, Backup & Setting', icon: <ShieldCheck className="h-4 w-4" /> },
+          { id: 'company_vision_mission', label: 'Visi & Misi Perusahaan', icon: <Compass className="h-4 w-4 text-[var(--brand-gold)]" /> },
+          { id: 'system_architecture', label: 'Workflow & Arsitektur', icon: <GitBranch className="h-4 w-4" /> },
           { id: 'uwsae_audit', label: 'UWSAE Audit Engine', icon: <Activity className="h-4 w-4" />, managerOnly: true },
-          { id: 'system_architecture', label: 'Workflow & Arsitektur Sistem', icon: <GitBranch className="h-4 w-4" /> },
-          { id: 'audit_profile', label: 'Akun, Tema & Audit', icon: <ShieldCheck className="h-4 w-4" /> },
         ],
       },
     ];
@@ -385,11 +377,27 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     }
   };
 
+  const activeScreenLabel = useMemo(() => {
+    for (const g of navGroups) {
+      const found = g.items.find((i) => i.id === currentScreen);
+      if (found) return found.label;
+    }
+    return 'ReShoes';
+  }, [currentScreen, navGroups]);
+
   const { visibleNavGroups, hiddenFocusItemCount } = useMemo(() => {
     const coreSet = isManager ? FOCUS_CORE_SCREENS_MANAGER : FOCUS_CORE_SCREENS_TECH;
+    const q = navSearch.trim().toLowerCase();
     let hiddenCount = 0;
     const groups = navGroups
       .map((group) => {
+        if (q) {
+          const matched = group.items.filter(
+            (item) =>
+              item.label.toLowerCase().includes(q) || group.label.toLowerCase().includes(q),
+          );
+          return { ...group, items: matched };
+        }
         if (!navFocusMode) return group;
         const filtered = group.items.filter((item) => coreSet.has(item.id) || item.id === currentScreen);
         hiddenCount += group.items.length - filtered.length;
@@ -397,7 +405,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       })
       .filter((group) => group.items.length > 0);
     return { visibleNavGroups: groups, hiddenFocusItemCount: hiddenCount };
-  }, [currentScreen, isManager, navFocusMode, navGroups]);
+  }, [currentScreen, isManager, navFocusMode, navGroups, navSearch]);
 
   const toggleGroup = (key: string) => {
     setOpenGroups((prev) => {
@@ -437,23 +445,26 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       <button
         key={entry.id}
         type="button"
-        onClick={() => navigate(entry.id)}
-        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-left text-xs font-semibold transition-colors ${
+        onClick={() => {
+          navigate(entry.id);
+          setNavSearch('');
+        }}
+        className={`group relative flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold transition-all ${
           active
-            ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
+            ? 'bg-[var(--primary)] text-[var(--text-inverted)] shadow-sm'
             : 'text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--text-primary)]'
         }`}
       >
-        <span className="flex items-center gap-2.5 truncate">
-          {entry.icon}
+        <span className="flex min-w-0 items-center gap-2.5 truncate">
+          <span className="shrink-0">{entry.icon}</span>
           <span className="truncate">{entry.label}</span>
         </span>
         {entry.badge !== undefined && entry.badge > 0 && (
           <span
-            className={`font-mono-num rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+            className={`font-mono-num shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none ${
               active
-                ? 'bg-white/20 text-current'
-                : 'bg-[var(--primary-tint)] text-[var(--warning)]'
+                ? 'bg-white/25 text-current'
+                : 'bg-[var(--brand-gold)]/20 text-[var(--warning)]'
             }`}
           >
             {entry.badge}
@@ -463,71 +474,108 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     );
   };
 
-  const renderNavGroups = () => (
-    <div className="space-y-2.5">
-      <div className="flex items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-1">
-        <button
-          type="button"
-          onClick={() => toggleNavFocusMode(true)}
-          className={`flex-1 rounded-lg px-2 py-1 text-[10px] font-bold transition-colors ${
-            navFocusMode
-              ? 'bg-[var(--primary)] text-[var(--text-inverted)] shadow-sm'
-              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          Menu Fokus
-        </button>
-        <button
-          type="button"
-          onClick={() => toggleNavFocusMode(false)}
-          className={`flex-1 rounded-lg px-2 py-1 text-[10px] font-bold transition-colors ${
-            !navFocusMode
-              ? 'bg-[var(--primary)] text-[var(--text-inverted)] shadow-sm'
-              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          Semua Menu
-        </button>
-      </div>
-      {visibleNavGroups.map((group) => {
-        const hasActiveChild = group.items.some((i) => i.id === currentScreen);
-        const isOpen = navFocusMode || (openGroups[group.key] ?? group.defaultOpen ?? true) || hasActiveChild;
-        const groupBadge = group.items.reduce((s, i) => s + (i.badge ?? 0), 0);
-        return (
-          <div
-            key={group.key}
-            className="rounded-xl border border-[var(--border-default)]/60 bg-[var(--surface-secondary)]/35 p-1.5"
-          >
+  const renderNavGroups = () => {
+    const searching = navSearch.trim().length > 0;
+    return (
+      <div className="space-y-3">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+          <input
+            type="text"
+            value={navSearch}
+            onChange={(e) => setNavSearch(e.target.value)}
+            placeholder="Cari menu cepat..."
+            className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] py-1.5 pl-8 pr-7 text-xs outline-none transition-colors focus:border-[var(--primary)] focus:bg-[var(--surface-primary)]"
+          />
+          {navSearch && (
             <button
               type="button"
-              onClick={() => toggleGroup(group.key)}
-              className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[10px] font-extrabold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              onClick={() => setNavSearch('')}
+              className="absolute right-2 top-2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              aria-label="Hapus pencarian menu"
             >
-              <span className="truncate">{group.label}</span>
-              <span className="flex shrink-0 items-center gap-1.5">
-                {!isOpen && groupBadge > 0 && (
-                  <span className="font-mono-num rounded bg-[var(--primary-tint)] px-1.5 py-px text-[9px] font-bold text-[var(--warning)]">
-                    {groupBadge}
-                  </span>
-                )}
-                <span className="text-[11px] font-bold leading-none">{isOpen ? '−' : '+'}</span>
-              </span>
+              <X className="h-3 w-3" />
             </button>
-            {isOpen && <div className="mt-1 space-y-0.5">{group.items.map(renderNavButton)}</div>}
+          )}
+        </div>
+
+        {!searching && (
+          <div className="flex items-center gap-1 rounded-xl bg-[var(--surface-secondary)] p-1">
+            <button
+              type="button"
+              onClick={() => toggleNavFocusMode(true)}
+              className={`flex-1 rounded-lg px-2 py-1 text-[10px] font-bold transition-colors ${
+                navFocusMode
+                  ? 'bg-[var(--surface-primary)] text-[var(--primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Ringkas
+            </button>
+            <button
+              type="button"
+              onClick={() => toggleNavFocusMode(false)}
+              className={`flex-1 rounded-lg px-2 py-1 text-[10px] font-bold transition-colors ${
+                !navFocusMode
+                  ? 'bg-[var(--surface-primary)] text-[var(--primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Lengkap
+            </button>
           </div>
-        );
-      })}
-      {navFocusMode && hiddenFocusItemCount > 0 && (
-        <button
-          type="button"
-          onClick={() => toggleNavFocusMode(false)}
-          className="w-full rounded-xl border border-dashed border-[var(--border-default)] py-2 text-[11px] font-semibold text-[var(--text-muted)] hover:border-[var(--primary)] hover:text-[var(--text-primary)]"
-        >
-          Tampilkan {hiddenFocusItemCount} menu lainnya
-        </button>
-      )}
-    </div>
-  );
+        )}
+
+        {visibleNavGroups.length === 0 ? (
+          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-4 text-center text-[11px] text-[var(--text-muted)]">
+            Menu tidak ditemukan.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {visibleNavGroups.map((group) => {
+              const hasActiveChild = group.items.some((i) => i.id === currentScreen);
+              const isOpen = searching || navFocusMode || (openGroups[group.key] ?? group.defaultOpen ?? true) || hasActiveChild;
+              const groupBadge = group.items.reduce((s, i) => s + (i.badge ?? 0), 0);
+              return (
+                <div key={group.key}>
+                  <button
+                    type="button"
+                    onClick={() => toggleGroup(group.key)}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[10px] font-extrabold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <span className="truncate">{group.label}</span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {!isOpen && groupBadge > 0 && (
+                        <span className="font-mono-num rounded-full bg-[var(--brand-gold)]/20 px-1.5 py-px text-[9px] font-bold text-[var(--warning)]">
+                          {groupBadge}
+                        </span>
+                      )}
+                      {isOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 opacity-70" />
+                      )}
+                    </span>
+                  </button>
+                  {isOpen && <div className="mt-1 space-y-0.5">{group.items.map(renderNavButton)}</div>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {!searching && navFocusMode && hiddenFocusItemCount > 0 && (
+          <button
+            type="button"
+            onClick={() => toggleNavFocusMode(false)}
+            className="w-full rounded-xl border border-dashed border-[var(--border-default)] py-2 text-[11px] font-semibold text-[var(--text-muted)] transition-colors hover:border-[var(--primary)] hover:text-[var(--text-primary)]"
+          >
+            Lihat {hiddenFocusItemCount} menu lainnya
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="bg-grain-canvas min-h-screen overflow-x-hidden bg-[var(--bg)] text-[var(--text-primary)]">
@@ -536,7 +584,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           {toasts.map((t) => (
             <div
               key={t.id}
-              className={`flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] font-semibold leading-snug shadow-lg ${
+              className={`rn-toast-enter flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] font-semibold leading-snug shadow-lg ${
                 t.tone === 'success'
                   ? 'border-[var(--success)]/30 bg-[var(--success-bg)] text-[var(--success)]'
                   : t.tone === 'error'
@@ -625,8 +673,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
         {mobileDrawerOpen && (
           <div className="no-print fixed inset-0 z-50 flex lg:hidden">
-            <div className="fixed inset-0 bg-black/50" onClick={() => setMobileDrawerOpen(false)} />
-            <div className="relative z-10 flex w-72 max-w-[85vw] flex-col bg-[var(--surface-primary)] shadow-2xl">
+            <div
+              className="rn-backdrop-enter fixed inset-0 bg-black/50 backdrop-blur-[1px]"
+              onClick={() => setMobileDrawerOpen(false)}
+            />
+            <div className="rn-drawer-enter relative z-10 flex w-72 max-w-[85vw] flex-col bg-[var(--surface-primary)] shadow-2xl">
               <div className="flex items-center justify-between border-b border-[var(--border-default)] px-4 py-3.5">
                 <div className="flex items-center gap-2.5">
                   <img
@@ -697,7 +748,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </button>
               <div className="flex min-w-0 items-center gap-1.5 lg:hidden">
                 <Briefcase className="h-4 w-4 shrink-0 text-[var(--brand-gold)]" />
-                <span className="truncate text-xs font-extrabold sm:text-sm">ReShoes</span>
+                <span className="truncate text-xs font-extrabold sm:text-sm">{activeScreenLabel}</span>
               </div>
               <div className="hidden items-center gap-2 lg:flex">
                 <span className="text-xs font-semibold text-[var(--text-muted)]">Workshop:</span>
@@ -979,22 +1030,32 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
           <QuickAttendanceFab />
 
-          <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-[var(--border-default)] bg-[var(--surface-primary)] py-0.5 pb-[max(0.2rem,env(safe-area-inset-bottom))] lg:hidden">
+          <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-[var(--border-default)] bg-[var(--surface-primary)]/95 pb-[max(0.25rem,env(safe-area-inset-bottom))] pt-1 shadow-[0_-4px_16px_rgba(0,0,0,0.06)] backdrop-blur-md lg:hidden">
             {primaryBottomTabs.map((tab) => {
-              const active = currentScreen === tab.id;
+              const active = tab.isMenuTrigger ? mobileDrawerOpen : currentScreen === tab.id;
               return (
                 <button
-                  key={tab.id}
+                  key={tab.isMenuTrigger ? '__menu__' : tab.id}
                   type="button"
-                  onClick={() => navigate(tab.id)}
-                  className={`relative flex min-h-[42px] flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-semibold transition-colors ${
-                    active ? 'text-[var(--primary)] font-bold' : 'text-[var(--text-muted)]'
+                  onClick={() => (tab.isMenuTrigger ? setMobileDrawerOpen(true) : navigate(tab.id))}
+                  className={`relative flex min-h-[46px] flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-semibold transition-colors ${
+                    active ? 'font-bold text-[var(--primary)]' : 'text-[var(--text-muted)]'
                   }`}
                 >
-                  <div className="relative">
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="rn-tab-indicator absolute top-0 h-0.5 w-8 rounded-full bg-[var(--primary)]"
+                    />
+                  )}
+                  <div
+                    className={`relative flex h-6 w-10 items-center justify-center rounded-full transition-colors ${
+                      active ? 'rn-tab-icon-active bg-[var(--primary)]/12' : ''
+                    }`}
+                  >
                     {tab.icon}
                     {tab.badge !== undefined && tab.badge > 0 && (
-                      <span className="font-mono-num absolute -right-2.5 -top-1.5 rounded-full bg-[var(--brand-gold)] px-1 text-[9px] font-bold text-[#031827]">
+                      <span className="font-mono-num absolute -right-0.5 -top-1 rounded-full bg-[var(--brand-gold)] px-1 text-[9px] font-extrabold text-[#031827]">
                         {tab.badge}
                       </span>
                     )}

@@ -54,6 +54,7 @@ import {
   formatCompactRupiah,
   formatLiveCountdown,
   formatRupiah,
+  setPendingOrdersFilter,
 } from '../utils/formatters';
 
 export const DashboardScreen: React.FC = () => {
@@ -134,6 +135,42 @@ export const DashboardScreen: React.FC = () => {
     const id = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(id);
   }, []);
+
+  const todayBounds = useMemo(() => {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    const startMs = start.getTime();
+    return { startMs, endMs: startMs + 86_400_000 };
+  }, [now]);
+
+  const dueTodayStats = useMemo(() => {
+    let overdue = 0;
+    let dueToday = 0;
+    for (const s of activeShoes) {
+      if (!s.deadlineMillis) continue;
+      if (s.deadlineMillis < todayBounds.startMs) overdue += 1;
+      else if (s.deadlineMillis < todayBounds.endMs) dueToday += 1;
+    }
+    return { overdue, dueToday, total: overdue + dueToday };
+  }, [activeShoes, todayBounds]);
+
+  const todayCashInRp = useMemo(() => {
+    const txsToday = (state.paymentTransactions || []).filter((tx) => {
+      const ts = tx.paymentDateMillis || tx.createdAt;
+      return ts >= todayBounds.startMs && ts < todayBounds.endMs;
+    });
+    if (txsToday.length > 0) {
+      return txsToday.reduce((sum, tx) => sum + (tx.amountRp || 0), 0);
+    }
+    return nonArchivedOrders
+      .filter((o) => o.createdAt >= todayBounds.startMs && o.createdAt < todayBounds.endMs)
+      .reduce((sum, o) => sum + Math.max(0, o.amountPaidRp), 0);
+  }, [nonArchivedOrders, state.paymentTransactions, todayBounds]);
+
+  const readyPickupUnpaidCount = useMemo(
+    () => completedReadyOrders.filter((o) => o.totalBillRp - o.amountPaidRp > 0).length,
+    [completedReadyOrders]
+  );
 
   const deadlineAlerts = useMemo(
     () =>
@@ -848,6 +885,103 @@ export const DashboardScreen: React.FC = () => {
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Prioritas Hari Ini (Top Actionable Summary Strip) */}
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+        {isManager ? (
+          <>
+            <KpiMetricCard
+              title="Deadline Hari Ini"
+              value={`${dueTodayStats.total} Pasang`}
+              subtitle={
+                dueTodayStats.overdue > 0
+                  ? `${dueTodayStats.overdue} lewat • ${dueTodayStats.dueToday} hari ini`
+                  : `${dueTodayStats.dueToday} jatuh tempo hari ini`
+              }
+              accent={dueTodayStats.overdue > 0 ? 'error' : dueTodayStats.dueToday > 0 ? 'warning' : 'neutral'}
+              icon={<AlertTriangle className="h-4 w-4" />}
+              onClick={() => setCurrentScreen('production_queue')}
+            />
+            <KpiMetricCard
+              title="Tunggu QC"
+              value={`${pendingQcStages.length} Tahap`}
+              subtitle={pendingQcStages.length > 0 ? 'Ketuk untuk inspeksi QC' : 'Antrean QC bersih'}
+              accent={pendingQcStages.length > 0 ? 'warning' : 'success'}
+              icon={<CheckCircle2 className="h-4 w-4" />}
+              onClick={() => setCurrentScreen('qc')}
+            />
+            <KpiMetricCard
+              title="Siap Diambil"
+              value={`${completedReadyOrders.length} Order`}
+              subtitle={
+                readyPickupUnpaidCount > 0
+                  ? `${readyPickupUnpaidCount} masih ada sisa bayar`
+                  : 'Ketuk untuk lihat & WA pelanggan'
+              }
+              accent="success"
+              icon={<PackageCheck className="h-4 w-4" />}
+              onClick={() => {
+                setPendingOrdersFilter('READY_PICKUP');
+                setCurrentScreen('orders');
+              }}
+            />
+            <KpiMetricCard
+              title="Omzet Kasir Hari Ini"
+              value={formatCompactRupiah(todayCashInRp)}
+              subtitle={
+                operationalFinancialMetrics.unpaidOrdersCount > 0
+                  ? `Piutang ${formatCompactRupiah(operationalFinancialMetrics.totalReceivablesRp)} (${operationalFinancialMetrics.unpaidOrdersCount})`
+                  : 'Semua order sudah lunas'
+              }
+              accent="gold"
+              icon={<Wallet className="h-4 w-4" />}
+              onClick={() => {
+                setPendingOrdersFilter(operationalFinancialMetrics.unpaidOrdersCount > 0 ? 'UNPAID' : 'ALL');
+                setCurrentScreen('orders');
+              }}
+            />
+          </>
+        ) : (
+          <>
+            <KpiMetricCard
+              title="Deadline Hari Ini"
+              value={`${dueTodayStats.total} Pasang`}
+              subtitle={
+                dueTodayStats.overdue > 0
+                  ? `${dueTodayStats.overdue} lewat • ${dueTodayStats.dueToday} hari ini`
+                  : `${dueTodayStats.dueToday} jatuh tempo hari ini`
+              }
+              accent={dueTodayStats.overdue > 0 ? 'error' : dueTodayStats.dueToday > 0 ? 'warning' : 'neutral'}
+              icon={<AlertTriangle className="h-4 w-4" />}
+              onClick={() => setCurrentScreen('production_queue')}
+            />
+            <KpiMetricCard
+              title="Tugas Aktif Saya"
+              value={`${activeTechStages.length} Tahap`}
+              subtitle="Ketuk untuk lanjutkan kerja"
+              accent="info"
+              icon={<ClipboardList className="h-4 w-4" />}
+              onClick={() => setCurrentScreen('tasks')}
+            />
+            <KpiMetricCard
+              title="Siap Klaim"
+              value={`${readyStages.length} Tahap`}
+              subtitle="Antrean FIFO siap diambil"
+              accent="purple"
+              icon={<ListChecks className="h-4 w-4" />}
+              onClick={() => setCurrentScreen('waiting_list')}
+            />
+            <KpiMetricCard
+              title="Upah Bulan Ini"
+              value={formatCompactRupiah(myMonthEarnings)}
+              subtitle="Akumulasi upah lolos QC"
+              accent="gold"
+              icon={<Wallet className="h-4 w-4" />}
+              onClick={() => setCurrentScreen('finance')}
+            />
+          </>
+        )}
       </div>
 
       {/* Hold Approval & Live Deadline Alert Strip */}

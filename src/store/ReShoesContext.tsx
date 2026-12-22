@@ -895,7 +895,10 @@ interface ReShoesContextValue {
 
   setupInitialOwnerPin: (pin: string) => Promise<ActionResult>;
   connectedGmail: ConnectedGmailState;
-  connectAndLoginWithGmail: (forcePickAccount?: boolean) => Promise<ActionResult>;
+  connectAndLoginWithGmail: (
+    forcePickAccount?: boolean,
+    options?: { nextScreen?: AppScreenId }
+  ) => Promise<ActionResult>;
   disconnectGmailAccount: () => Promise<void>;
   loginWithEmail: (email: string) => Promise<ActionResult>;
   switchToMember: (targetMemberId: string) => Promise<ActionResult>;
@@ -1341,6 +1344,7 @@ interface ReShoesContextValue {
   exportDatabaseBackup: (options?: {
     includePhotos?: boolean;
     photoResolutionMode?: BackupPhotoResolutionMode;
+    forceAll?: boolean;
   }) => Promise<{ ok: boolean; backup?: unknown; error?: string }>;
   restoreDatabaseBackup: (payload: unknown) => Promise<ActionResult>;
   getSupabaseBackupStatus: () => Promise<{ ok: boolean; status?: SupabaseBackupStatusInfo; error?: string }>;
@@ -2057,6 +2061,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           printerSettings: snapshot.printerSettings ?? prev.printerSettings,
           whatsappTemplates: snapshot.whatsappTemplates ?? prev.whatsappTemplates,
           whatsappLogs: snapshot.whatsappLogs ?? prev.whatsappLogs,
+          whatsappAgentConfig: snapshot.whatsappAgentConfig ?? prev.whatsappAgentConfig,
           stageHistory: nextStageHistory,
           notifications: nextNotifications,
           queueOverrides: nextQueueOverrides,
@@ -3097,7 +3102,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const connectAndLoginWithGmail = useCallback(
-    async (forcePickAccount = false): Promise<ActionResult> => {
+    async (
+      forcePickAccount = false,
+      options?: { nextScreen?: AppScreenId }
+    ): Promise<ActionResult> => {
       try {
         const existingProof = forcePickAccount ? null : await getCurrentGmailLoginProof(false);
         let proof = existingProof ?? (await connectPhoneGmailAccount(true));
@@ -3176,7 +3184,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           applyServerSnapshot(json.snapshot, { force: true });
         }
         setState((prev) => ({ ...prev, activeMemberId: json.member!.id }));
-        setCurrentScreen(json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
+        const targetScreen: AppScreenId =
+          options?.nextScreen ?? (json.member.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
+        setCurrentScreen(targetScreen);
         setConnectionStatus('online');
         showToast(`Terhubung Gmail (${proof.email}) · Selamat datang, ${json.member.displayName}`, 'success');
         cloudRestoreAttemptedKeyRef.current = null;
@@ -5668,6 +5678,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (options?.photoResolutionMode) {
         params.set('photoMode', options.photoResolutionMode);
       }
+      if (options?.forceAll) {
+        params.set('forceAll', 'true');
+      }
       const query = params.toString();
       const res = await apiRequest<unknown>(query ? `/api/backup/export?${query}` : '/api/backup/export', {
         method: 'GET',
@@ -5678,9 +5691,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: res.error };
       }
       showToast(
-        options?.includePhotos === false
-          ? 'Backup data (tanpa foto) siap diunduh.'
-          : 'Backup penuh database beserta seluruh foto siap diunduh.',
+        options?.forceAll
+          ? 'Backup lengkap (semua data, foto & settingan) siap diunduh.'
+          : options?.includePhotos === false
+            ? 'Backup data (tanpa foto) siap diunduh.'
+            : 'Backup penuh database beserta seluruh foto siap diunduh.',
         'success'
       );
       return { ok: true, backup: res.data };
@@ -5732,35 +5747,36 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }));
       }
 
-      const headers: Record<string, string> = {};
-      if (authTokenRef.current) {
-        headers.Authorization = `Bearer ${authTokenRef.current}`;
-      }
-      const res = await fetch(buildApiUrl('/api/ssot/status'), { headers });
-      if (res.ok) {
-        const json = (await res.json()) as {
-          status?: {
-            lastSyncedAt: number | null;
-            ordersCount: number;
-            shoesCount: number;
-            cloudRevision: number;
-            stateVersion: number;
-            error: string | null;
+      const token = authTokenRef.current;
+      if (token) {
+        const res = await fetch(buildApiUrl('/api/ssot/status'), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const json = (await res.json()) as {
+            status?: {
+              lastSyncedAt: number | null;
+              ordersCount: number;
+              shoesCount: number;
+              cloudRevision: number;
+              stateVersion: number;
+              error: string | null;
+            };
           };
-        };
-        const st = json.status;
-        if (st) {
-          hasLocalSsotStatus = true;
-          setFirestoreSyncStatus((prev) => ({
-            ...prev,
-            status: 'synced',
-            lastSyncedAt: st.lastSyncedAt ?? prev.lastSyncedAt ?? Date.now(),
-            cloudOrdersCount: Math.max(prev.cloudOrdersCount, st.ordersCount),
-            cloudShoesCount: Math.max(prev.cloudShoesCount, st.shoesCount),
-            cloudRevision: Math.max(prev.cloudRevision, st.cloudRevision || 0, st.stateVersion || 0),
-            error: null,
-            quotaUrl: isFirestoreQuotaPaused() ? FIRESTORE_QUOTA_UPGRADE_URL : null,
-          }));
+          const st = json.status;
+          if (st) {
+            hasLocalSsotStatus = true;
+            setFirestoreSyncStatus((prev) => ({
+              ...prev,
+              status: 'synced',
+              lastSyncedAt: st.lastSyncedAt ?? prev.lastSyncedAt ?? Date.now(),
+              cloudOrdersCount: Math.max(prev.cloudOrdersCount, st.ordersCount),
+              cloudShoesCount: Math.max(prev.cloudShoesCount, st.shoesCount),
+              cloudRevision: Math.max(prev.cloudRevision, st.cloudRevision || 0, st.stateVersion || 0),
+              error: null,
+              quotaUrl: isFirestoreQuotaPaused() ? FIRESTORE_QUOTA_UPGRADE_URL : null,
+            }));
+          }
         }
       }
 
@@ -7111,24 +7127,24 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     resumeGmailSessionSilently,
   ]);
 
-  // AuthScreen SSOT preview enrichment when server rotated
+  // AuthScreen SSOT preview enrichment when server rotated (from local IndexedDB vault to avoid 401 before login)
   useEffect(() => {
     if (activeMember?.id || !needsCloudRestore) {
       setCloudPreview(null);
       return;
     }
     let cancelled = false;
-    void fetch(buildApiUrl('/api/ssot/status'))
-      .then((r) => (r.ok ? r.json() : null))
-      .then((json: { status?: { ordersCount: number; shoesCount: number; cloudRevision: number; lastSyncedAt: number | null; workshopName: string } } | null) => {
-        if (!cancelled && json?.status && json.status.ordersCount > 0) {
+    void loadStateFromIndexedDbVault()
+      .then((vault) => {
+        if (!cancelled && vault && vault.ordersCount > 0) {
           setCloudPreview({
             role: 'OWNER',
-            shopName: json.status.workshopName || 'ReShoes Banjarbaru',
-            ordersCount: json.status.ordersCount,
-            shoesCount: json.status.shoesCount,
-            cloudRevision: json.status.cloudRevision || 1,
-            updatedAtMillis: json.status.lastSyncedAt,
+            shopName: vault.snapshot?.settings?.shopName || 'ReShoes Banjarbaru',
+            ordersCount: vault.ordersCount,
+            shoesCount: vault.shoesCount,
+            cloudRevision: vault.cloudRevision || vault.stateVersion || 1,
+            updatedAtMillis: vault.savedAt || null,
+            members: Array.isArray(vault.snapshot?.members) ? vault.snapshot.members : undefined,
           });
         }
       })
@@ -7140,7 +7156,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => {
       cancelled = true;
     };
-  }, [activeMember?.id, buildApiUrl, needsCloudRestore]);
+  }, [activeMember?.id, needsCloudRestore]);
 
   // Trigger role-aware Firestore cloud recovery using primitive dependencies (never canceled by snapshot updates)
   useEffect(() => {

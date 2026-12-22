@@ -10,6 +10,7 @@ import {
   StatusBadge,
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
+import { WhatsAppBusinessAgentPanel } from '../components/WhatsAppBusinessAgentPanel';
 import {
   AndroidPairedPrinterInfo,
   connectAndroidThermalPrinter,
@@ -51,7 +52,7 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
     showToast,
   } = useReShoes();
 
-  const [tab, setTab] = useState<'PRINTER' | 'WA_TEMPLATES' | 'WA_LOGS'>('PRINTER');
+  const [tab, setTab] = useState<'PRINTER' | 'WA_AGENT' | 'WA_TEMPLATES' | 'WA_LOGS'>('PRINTER');
   const [printerDraft, setPrinterDraft] = useState<PrinterReceiptSettings>(state.printerSettings);
   const [testPrintOpen, setTestPrintOpen] = useState(false);
   const [editingTpl, setEditingTpl] = useState<WhatsAppTemplate | null>(null);
@@ -158,12 +159,15 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
       <FilterChipRow
         options={[
           { value: 'PRINTER' as const, label: 'Printer & Layout Kwitansi' },
+          { value: 'WA_AGENT' as const, label: 'Agent WA Business' },
           { value: 'WA_TEMPLATES' as const, label: 'Template WhatsApp', count: state.whatsappTemplates.length },
           { value: 'WA_LOGS' as const, label: 'Riwayat Pesan WA', count: state.whatsappLogs.length },
         ]}
         selected={tab}
         onSelect={setTab}
       />
+
+      {tab === 'WA_AGENT' && <WhatsAppBusinessAgentPanel />}
 
       {tab === 'PRINTER' && (
         <div className="space-y-5">

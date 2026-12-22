@@ -1,3 +1,6 @@
+import type { Order, QcInspection, Shoe, WorkAssignment } from '../types/models.ts';
+import { formatDate, formatDateTime, formatPeriodMonthLabel } from './formatters.ts';
+
 export interface ExportColumn<T = Record<string, unknown>> {
   header: string;
   key: keyof T | string;
@@ -151,7 +154,7 @@ function toPdfSafeAscii(text: string): string {
   return text
     .replace(/[^\x20-\x7E]/g, (ch) => {
       if (ch === '–' || ch === '—') return '-';
-      if (ch === '•') return '*';
+      if (ch === '•' || ch === '·') return '*';
       return ' ';
     })
     .replace(/\\/g, '\\\\')
@@ -163,6 +166,83 @@ function truncateChars(text: string, maxChars: number): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length <= maxChars) return clean;
   return `${clean.slice(0, Math.max(1, maxChars - 2))}..`;
+}
+
+function wrapTextLines(text: string, maxCharsPerLine: number): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return ['-'];
+  if (clean.length <= maxCharsPerLine) return [clean];
+  const words = clean.split(' ');
+  const lines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    if (!current) {
+      if (word.length <= maxCharsPerLine) {
+        current = word;
+      } else {
+        for (let i = 0; i < word.length; i += maxCharsPerLine) {
+          lines.push(word.slice(i, i + maxCharsPerLine));
+        }
+      }
+      continue;
+    }
+    if (current.length + 1 + word.length <= maxCharsPerLine) {
+      current = `${current} ${word}`;
+    } else {
+      lines.push(current);
+      if (word.length <= maxCharsPerLine) {
+        current = word;
+      } else {
+        current = '';
+        for (let i = 0; i < word.length; i += maxCharsPerLine) {
+          const chunk = word.slice(i, i + maxCharsPerLine);
+          if (chunk.length === maxCharsPerLine) lines.push(chunk);
+          else current = chunk;
+        }
+      }
+    }
+  }
+  if (current) lines.push(current);
+  return lines.length > 0 ? lines : ['-'];
+}
+
+function assemblePdf14Bytes(pageStreams: string[], pageWidth: number, pageHeight: number): Uint8Array {
+  const objects: string[] = [];
+  const addObj = (body: string) => {
+    objects.push(body);
+    return objects.length;
+  };
+
+  const f1Obj = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  const f2Obj = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>');
+  const pagesKids: number[] = [];
+  const pagesPlaceholderIdx = addObj(''); // index 3
+
+  for (const streamText of pageStreams) {
+    const contentObj = addObj(`<< /Length ${streamText.length} >>\nstream\n${streamText}\nendstream`);
+    const pageObj = addObj(
+      `<< /Type /Page /Parent ${pagesPlaceholderIdx} 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /Font << /F1 ${f1Obj} 0 R /F2 ${f2Obj} 0 R >> >> /Contents ${contentObj} 0 R >>`,
+    );
+    pagesKids.push(pageObj);
+  }
+
+  objects[pagesPlaceholderIdx - 1] = `<< /Type /Pages /Kids [${pagesKids.map((id) => `${id} 0 R`).join(' ')}] /Count ${pagesKids.length} >>`;
+  const catalogObj = addObj(`<< /Type /Catalog /Pages ${pagesPlaceholderIdx} 0 R >>`);
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  objects.forEach((body, idx) => {
+    offsets.push(pdf.length);
+    pdf += `${idx + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xrefPos = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i += 1) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogObj} 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
+
+  return new TextEncoder().encode(pdf);
 }
 
 /**
@@ -282,43 +362,7 @@ export function buildPdfDocumentBytes<T extends Record<string, unknown>>(params:
   );
   pageStreams.push(commands.join('\n'));
 
-  // Assemble PDF 1.4 objects
-  const objects: string[] = [];
-  const addObj = (body: string) => {
-    objects.push(body);
-    return objects.length;
-  };
-
-  const f1Obj = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
-  const f2Obj = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>');
-  const pagesKids: number[] = [];
-  const pagesPlaceholderIdx = addObj(''); // index 3
-
-  for (const streamText of pageStreams) {
-    const contentObj = addObj(`<< /Length ${streamText.length} >>\nstream\n${streamText}\nendstream`);
-    const pageObj = addObj(
-      `<< /Type /Page /Parent ${pagesPlaceholderIdx} 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /Font << /F1 ${f1Obj} 0 R /F2 ${f2Obj} 0 R >> >> /Contents ${contentObj} 0 R >>`,
-    );
-    pagesKids.push(pageObj);
-  }
-
-  objects[pagesPlaceholderIdx - 1] = `<< /Type /Pages /Kids [${pagesKids.map((id) => `${id} 0 R`).join(' ')}] /Count ${pagesKids.length} >>`;
-  const catalogObj = addObj(`<< /Type /Catalog /Pages ${pagesPlaceholderIdx} 0 R >>`);
-
-  let pdf = '%PDF-1.4\n';
-  const offsets: number[] = [0];
-  objects.forEach((body, idx) => {
-    offsets.push(pdf.length);
-    pdf += `${idx + 1} 0 obj\n${body}\nendobj\n`;
-  });
-  const xrefPos = pdf.length;
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i <= objects.length; i += 1) {
-    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-  }
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogObj} 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
-
-  return new TextEncoder().encode(pdf);
+  return assemblePdf14Bytes(pageStreams, pageWidth, pageHeight);
 }
 
 export function exportPdfReport<T extends Record<string, unknown>>(params: {
@@ -336,3 +380,595 @@ export function exportPdfReport<T extends Record<string, unknown>>(params: {
   const name = params.fileName.endsWith('.pdf') ? params.fileName : `${params.fileName}.pdf`;
   triggerBlobDownload(blob, name);
 }
+
+// ============================================================================
+// MONTHLY PER-SHOE & PER-STAGE TECHNICIAN PRODUCTION REPORT + PDF/EXCEL EXPORT
+// ============================================================================
+
+export interface ShoeStageProductionItem {
+  stageOrder: number;
+  stageNumber: number;
+  stageName: string;
+  requiredSkill: string;
+  technicianName: string;
+  hasTechnician: boolean;
+  statusCode: string;
+  statusLabel: string;
+  activityMillis: number | null;
+  activityLabel: string;
+  qcInspectorName: string | null;
+  qcNote: string;
+  reworkCount: number;
+}
+
+export interface MonthlyShoeProductionItem {
+  shoeId: string;
+  shoeCode: string;
+  queueCode: string;
+  orderNumber: string;
+  customerLabel: string;
+  shoeDisplay: string;
+  serviceName: string;
+  shoeStatus: string;
+  shoeStatusLabel: string;
+  createdAt: number;
+  createdAtLabel: string;
+  techniciansInvolved: string[];
+  techniciansSummary: string;
+  completedStages: number;
+  totalStages: number;
+  stages: ShoeStageProductionItem[];
+}
+
+export interface MonthlyShoeProductionReport {
+  monthKey: string;
+  monthLabel: string;
+  shoes: MonthlyShoeProductionItem[];
+  totalShoes: number;
+  completedShoes: number;
+  totalOrders: number;
+  totalStages: number;
+  completedStages: number;
+  technicianSummary: Array<{
+    technicianName: string;
+    stagesCount: number;
+    shoesCount: number;
+  }>;
+}
+
+function toLocalMonthKey(millis: number): string {
+  const d = new Date(millis);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function formatStageStatusLabel(status: string): string {
+  switch (status) {
+    case 'APPROVED':
+      return 'Selesai (QC Lulus)';
+    case 'PENDING_QC':
+      return 'Menunggu QC';
+    case 'IN_PROGRESS':
+      return 'Dikerjakan';
+    case 'CLAIMED':
+      return 'Diambil Teknisi';
+    case 'REWORK':
+      return 'Rework / Revisi';
+    case 'READY':
+      return 'Siap Diambil';
+    case 'WAITING':
+      return 'Menunggu Antrean';
+    case 'LOCKED':
+      return 'Belum Terbuka';
+    case 'ARCHIVED':
+      return 'Diarsipkan';
+    default:
+      return status || '-';
+  }
+}
+
+function formatShoeStatusLabel(shoe: Shoe): string {
+  if (shoe.queueStatus === 'HOLD') return 'HOLD';
+  switch (shoe.status) {
+    case 'COMPLETED':
+      return 'Siap Diambil';
+    case 'ARCHIVED':
+      return 'Selesai & Arsip';
+    case 'IN_PROGRESS':
+      return 'Diproses';
+    case 'PENDING_QC':
+      return 'Menunggu QC';
+    case 'REWORK':
+      return 'Rework';
+    case 'WAITING':
+      return 'Menunggu';
+    default:
+      return shoe.status || '-';
+  }
+}
+
+export function buildMonthlyShoeProductionReport(params: {
+  monthKey: string;
+  orders: Order[];
+  shoes: Shoe[];
+  assignments: WorkAssignment[];
+  qcInspections?: QcInspection[];
+}): MonthlyShoeProductionReport {
+  const { monthKey, orders, shoes, assignments, qcInspections = [] } = params;
+  const orderById = new Map(orders.map((o) => [o.id, o]));
+  const assignmentsByShoeId = new Map<string, WorkAssignment[]>();
+  for (const asg of assignments) {
+    const list = assignmentsByShoeId.get(asg.shoeId);
+    if (list) list.push(asg);
+    else assignmentsByShoeId.set(asg.shoeId, [asg]);
+  }
+
+  const latestQcByAssignmentId = new Map<string, QcInspection>();
+  for (const qc of qcInspections) {
+    const existing = latestQcByAssignmentId.get(qc.assignmentId);
+    if (!existing || qc.createdAt >= existing.createdAt) {
+      latestQcByAssignmentId.set(qc.assignmentId, qc);
+    }
+  }
+
+  const items: MonthlyShoeProductionItem[] = [];
+  const techStatMap = new Map<string, { stagesCount: number; shoeIds: Set<string> }>();
+  const orderIdsSeen = new Set<string>();
+
+  const sortedShoes = [...shoes].sort(
+    (a, b) => a.createdAt - b.createdAt || (a.globalQueueSeq ?? 0) - (b.globalQueueSeq ?? 0),
+  );
+
+  for (const shoe of sortedShoes) {
+    const rawAssignments = [...(assignmentsByShoeId.get(shoe.id) ?? [])].sort(
+      (a, b) => a.stageOrder - b.stageOrder,
+    );
+
+    const createdInMonth = toLocalMonthKey(shoe.createdAt) === monthKey;
+    const workedInMonth = rawAssignments.some((a) =>
+      [a.claimedAtMillis, a.startedAtMillis, a.completedAtMillis, a.approvedAtMillis].some(
+        (ts) => ts && toLocalMonthKey(ts) === monthKey,
+      ),
+    );
+    if (!createdInMonth && !workedInMonth) continue;
+
+    orderIdsSeen.add(shoe.orderId);
+    const parentOrder = orderById.get(shoe.orderId);
+    const isPartner = (parentOrder?.entityType ?? shoe.entityType) === 'PARTNER';
+    const customerName = isPartner
+      ? `Mitra: ${parentOrder?.partnerName || shoe.partnerName || shoe.customerName}`
+      : parentOrder?.customerName || shoe.customerName;
+
+    const techSet = new Set<string>();
+    const stages: ShoeStageProductionItem[] = rawAssignments.map((a, idx) => {
+      const techName = a.technicianName?.trim() || '';
+      const hasTech = techName.length > 0;
+      if (hasTech) {
+        techSet.add(techName);
+        const stat = techStatMap.get(techName) ?? { stagesCount: 0, shoeIds: new Set<string>() };
+        stat.stagesCount += 1;
+        stat.shoeIds.add(shoe.id);
+        techStatMap.set(techName, stat);
+      }
+      const qc = latestQcByAssignmentId.get(a.id);
+      const activityTs =
+        a.approvedAtMillis || a.completedAtMillis || a.startedAtMillis || a.claimedAtMillis || null;
+      const qcInspectorName = qc?.inspectorName?.trim() || null;
+      const qcParts: string[] = [];
+      if (qcInspectorName) qcParts.push(`QC: ${qcInspectorName}`);
+      else if (a.status === 'APPROVED' && !a.requireQc) qcParts.push('Auto-QC');
+      else if (a.requireQc) qcParts.push('Wajib QC');
+      if (a.reworkCount > 0) qcParts.push(`Rework ${a.reworkCount}x`);
+
+      return {
+        stageOrder: a.stageOrder,
+        stageNumber: idx + 1,
+        stageName: a.stageName,
+        requiredSkill: a.requiredSkill,
+        technicianName: hasTech ? techName : 'Belum diambil',
+        hasTechnician: hasTech,
+        statusCode: a.status,
+        statusLabel: formatStageStatusLabel(a.status),
+        activityMillis: activityTs,
+        activityLabel: activityTs ? formatDateTime(activityTs) : '-',
+        qcInspectorName,
+        qcNote: qcParts.join(' | ') || '-',
+        reworkCount: a.reworkCount,
+      };
+    });
+
+    const techniciansInvolved = Array.from(techSet);
+    const completedStages = stages.filter((st) => st.statusCode === 'APPROVED').length;
+    const totalStages = Math.max(stages.length, shoe.totalStages || 0);
+    const shoeLabelParts = [shoe.brand, shoe.model || ''].filter(Boolean).join(' ');
+
+    items.push({
+      shoeId: shoe.id,
+      shoeCode: shoe.shoeCode,
+      queueCode: shoe.queueCode || '-',
+      orderNumber: shoe.orderNumber,
+      customerLabel: customerName,
+      shoeDisplay: shoe.color ? `${shoeLabelParts} (${shoe.color})` : shoeLabelParts,
+      serviceName: shoe.serviceName,
+      shoeStatus: shoe.status,
+      shoeStatusLabel: formatShoeStatusLabel(shoe),
+      createdAt: shoe.createdAt,
+      createdAtLabel: formatDate(shoe.createdAt),
+      techniciansInvolved,
+      techniciansSummary:
+        techniciansInvolved.length > 0 ? techniciansInvolved.join(', ') : 'Belum ada teknisi',
+      completedStages,
+      totalStages,
+      stages,
+    });
+  }
+
+  const technicianSummary = Array.from(techStatMap.entries())
+    .map(([technicianName, data]) => ({
+      technicianName,
+      stagesCount: data.stagesCount,
+      shoesCount: data.shoeIds.size,
+    }))
+    .sort((a, b) => b.stagesCount - a.stagesCount || a.technicianName.localeCompare(b.technicianName));
+
+  return {
+    monthKey,
+    monthLabel: formatPeriodMonthLabel(monthKey),
+    shoes: items,
+    totalShoes: items.length,
+    completedShoes: items.filter((s) => s.shoeStatus === 'COMPLETED' || s.shoeStatus === 'ARCHIVED').length,
+    totalOrders: orderIdsSeen.size,
+    totalStages: items.reduce((s, item) => s + item.stages.length, 0),
+    completedStages: items.reduce((s, item) => s + item.completedStages, 0),
+    technicianSummary,
+  };
+}
+
+/**
+ * Generates a structured multi-page A4 landscape PDF detailing every shoe pair for a month,
+ * listing all technicians involved on the pair and every individual production stage with its technician,
+ * status, timestamp, and QC inspector — without truncating multi-stage or multi-technician details.
+ */
+export function buildMonthlyShoeProductionPdfBytes(params: {
+  report: MonthlyShoeProductionReport;
+  shopName?: string;
+  generatedBy?: string;
+}): Uint8Array {
+  const { report, shopName = 'ReShoes Banjarbaru', generatedBy = 'Admin / Owner' } = params;
+  const pageWidth = 842;
+  const pageHeight = 595;
+  const marginX = 34;
+  const usableWidth = pageWidth - marginX * 2; // 774pt
+
+  const stageCols = [
+    { header: 'Thp', widthPt: 26 },
+    { header: 'Tahapan Pengerjaan', widthPt: 204 },
+    { header: 'Skill', widthPt: 86 },
+    { header: 'Teknisi Pengerja', widthPt: 136 },
+    { header: 'Status Tahap', widthPt: 108 },
+    { header: 'Waktu Aktivitas', widthPt: 104 },
+    { header: 'QC / Keterangan', widthPt: 110 },
+  ];
+
+  const pageStreams: string[] = [];
+  let commands: string[] = [];
+  let cursorY = pageHeight - 36;
+
+  const drawText = (x: number, y: number, text: string, size = 8.5, bold = false, rgb = '0.11 0.10 0.09') => {
+    const font = bold ? '/F2' : '/F1';
+    commands.push(`BT ${font} ${size} Tf ${rgb} rg ${x.toFixed(1)} ${y.toFixed(1)} Td (${toPdfSafeAscii(text)}) Tj ET`);
+  };
+
+  const drawRect = (x: number, y: number, w: number, h: number, fillRgb: string) => {
+    commands.push(`q ${fillRgb} rg ${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)} re f Q`);
+  };
+
+  const drawLine = (x1: number, y1: number, x2: number, y2: number, rgb = '0.84 0.82 0.79') => {
+    commands.push(`q 0.55 w ${rgb} RG ${x1.toFixed(1)} ${y1.toFixed(1)} m ${x2.toFixed(1)} ${y2.toFixed(1)} l S Q`);
+  };
+
+  const pushPageBreak = () => {
+    drawText(
+      marginX,
+      20,
+      `${shopName} - Laporan Pengerjaan Per Sepatu & Tahapan (${report.monthLabel}) - Halaman ${pageStreams.length + 1}`,
+      7.5,
+      false,
+      '0.48 0.45 0.42',
+    );
+    pageStreams.push(commands.join('\n'));
+    commands = [];
+    drawDocHeader(false);
+  };
+
+  const drawDocHeader = (isFirstPage: boolean) => {
+    cursorY = pageHeight - 34;
+    drawRect(marginX, cursorY - 6, usableWidth, 24, '0.11 0.10 0.09');
+    drawText(
+      marginX + 10,
+      cursorY + 2,
+      `RESHOES WORKSHOP - LAPORAN PENGERJAAN PER SEPATU & TAHAPAN (${report.monthLabel.toUpperCase()})`,
+      10.5,
+      true,
+      '0.98 0.96 0.92',
+    );
+    cursorY -= 19;
+    drawText(
+      marginX,
+      cursorY,
+      `Workshop: ${shopName} | Dicetak oleh: ${generatedBy} | Waktu cetak: ${new Date().toLocaleString('id-ID')}`,
+      7.8,
+      false,
+      '0.35 0.33 0.31',
+    );
+    cursorY -= 14;
+
+    if (isFirstPage) {
+      const kpis: ExportSummaryItem[] = [
+        { label: 'Total Pasang Sepatu', value: `${report.totalShoes} psg (${report.completedShoes} selesai)` },
+        { label: 'Total Order Terkait', value: `${report.totalOrders} order` },
+        { label: 'Total Tahapan Kerja', value: `${report.completedStages} / ${report.totalStages} tahap lulus` },
+        { label: 'Teknisi Terlibat', value: `${report.technicianSummary.length} teknisi aktif` },
+      ];
+      const boxW = usableWidth / 4;
+      kpis.forEach((item, i) => {
+        const bx = marginX + i * boxW;
+        drawRect(bx + 2, cursorY - 22, boxW - 5, 26, '0.96 0.95 0.93');
+        drawText(bx + 8, cursorY - 5, item.label, 7, false, '0.45 0.42 0.39');
+        drawText(bx + 8, cursorY - 16, item.value, 8.8, true, '0.11 0.10 0.09');
+      });
+      cursorY -= 31;
+
+      const techRecapText =
+        report.technicianSummary.length > 0
+          ? `Kontribusi Tim Bulan Ini: ${report.technicianSummary
+              .map((t) => `${t.technicianName} (${t.stagesCount} tahap / ${t.shoesCount} psg)`)
+              .join(', ')}`
+          : 'Kontribusi Tim Bulan Ini: Belum ada teknisi yang mengambil tahapan kerja.';
+      const recapLines = wrapTextLines(techRecapText, 128);
+      recapLines.forEach((line) => {
+        drawText(marginX + 2, cursorY, line, 7.8, true, '0.24 0.21 0.18');
+        cursorY -= 11;
+      });
+      cursorY -= 4;
+    }
+  };
+
+  const drawStageTableHeader = (continuationShoeLabel?: string) => {
+    if (continuationShoeLabel) {
+      drawRect(marginX, cursorY - 12, usableWidth, 16, '0.93 0.91 0.88');
+      drawText(marginX + 6, cursorY - 8, `${continuationShoeLabel} (lanjutan tahapan)`, 8, true, '0.15 0.13 0.11');
+      cursorY -= 16;
+    }
+    drawRect(marginX, cursorY - 12, usableWidth, 15, '0.88 0.86 0.82');
+    let cx = marginX + 4;
+    stageCols.forEach((col) => {
+      drawText(cx, cursorY - 8, col.header, 7.5, true, '0.12 0.11 0.10');
+      cx += col.widthPt;
+    });
+    cursorY -= 15;
+  };
+
+  drawDocHeader(true);
+
+  if (report.shoes.length === 0) {
+    drawText(
+      marginX + 6,
+      cursorY - 16,
+      `Tidak ada data pengerjaan sepatu pada periode ${report.monthLabel}.`,
+      9.5,
+      false,
+      '0.45 0.42 0.39',
+    );
+  } else {
+    report.shoes.forEach((shoe, shoeIdx) => {
+      const techLineText = `Teknisi yang Mengerjakan: ${shoe.techniciansSummary}`;
+      const techWrapped = wrapTextLines(techLineText, 124);
+      const headerHeight = 32 + techWrapped.length * 10;
+      const minNeededToStart = headerHeight + 15 + 15; // header + table header + at least 1 row
+
+      if (cursorY - minNeededToStart < 34) {
+        pushPageBreak();
+      }
+
+      // Draw Shoe Banner Card Header
+      drawRect(marginX, cursorY - headerHeight + 6, usableWidth, headerHeight, '0.95 0.94 0.91');
+      drawLine(marginX, cursorY + 6, marginX + usableWidth, cursorY + 6, '0.32 0.29 0.26');
+
+      const titleLine = `#${shoeIdx + 1} ${shoe.shoeCode}${shoe.queueCode && shoe.queueCode !== '-' ? ` / ${shoe.queueCode}` : ''} | ${shoe.orderNumber} | ${shoe.shoeDisplay}`;
+      drawText(marginX + 7, cursorY - 5, truncateChars(titleLine, 122), 8.8, true, '0.10 0.09 0.08');
+
+      const metaLine = `Pelanggan: ${shoe.customerLabel} | Layanan: ${shoe.serviceName} | Status: ${shoe.shoeStatusLabel} (${shoe.completedStages}/${shoe.totalStages} tahap) | Masuk: ${shoe.createdAtLabel}`;
+      drawText(marginX + 7, cursorY - 16, truncateChars(metaLine, 132), 7.6, false, '0.32 0.29 0.27');
+
+      let ty = cursorY - 27;
+      techWrapped.forEach((line) => {
+        drawText(marginX + 7, ty, line, 7.8, true, shoe.techniciansInvolved.length > 0 ? '0.13 0.35 0.20' : '0.55 0.28 0.12');
+        ty -= 10;
+      });
+
+      cursorY -= headerHeight - 6;
+      drawStageTableHeader();
+
+      if (shoe.stages.length === 0) {
+        drawText(marginX + 8, cursorY - 10, 'Belum ada tahapan kerja terdaftar pada pasang ini.', 7.6, false, '0.45 0.42 0.39');
+        drawLine(marginX, cursorY - 14, marginX + usableWidth, cursorY - 14);
+        cursorY -= 20;
+      } else {
+        shoe.stages.forEach((stg, rowIdx) => {
+          const stageNameLines = wrapTextLines(stg.stageName, 40);
+          const techNameLines = wrapTextLines(stg.technicianName, 26);
+          const lineCount = Math.max(stageNameLines.length, techNameLines.length, 1);
+          const rowHeight = Math.max(14, 5 + lineCount * 9.5);
+
+          if (cursorY - rowHeight < 34) {
+            pushPageBreak();
+            drawStageTableHeader(`${shoe.shoeCode} (${shoe.orderNumber}) - ${shoe.shoeDisplay}`);
+          }
+
+          if (rowIdx % 2 === 1) {
+            drawRect(marginX, cursorY - rowHeight + 3, usableWidth, rowHeight, '0.985 0.982 0.976');
+          }
+
+          const cellValues: string[][] = [
+            [String(stg.stageNumber)],
+            stageNameLines,
+            [truncateChars(stg.requiredSkill, 16)],
+            techNameLines,
+            [truncateChars(stg.statusLabel, 21)],
+            [truncateChars(stg.activityLabel, 20)],
+            [truncateChars(stg.qcNote, 22)],
+          ];
+
+          let cx = marginX + 4;
+          cellValues.forEach((linesForCol, colIdx) => {
+            linesForCol.forEach((txt, lineOffset) => {
+              const isTechCol = colIdx === 3;
+              const rgb =
+                isTechCol && !stg.hasTechnician
+                  ? '0.52 0.48 0.44'
+                  : isTechCol
+                    ? '0.10 0.25 0.45'
+                    : '0.15 0.14 0.13';
+              drawText(cx, cursorY - 7 - lineOffset * 9.5, txt, 7.6, isTechCol && stg.hasTechnician, rgb);
+            });
+            cx += stageCols[colIdx].widthPt;
+          });
+
+          drawLine(marginX, cursorY - rowHeight + 3, marginX + usableWidth, cursorY - rowHeight + 3, '0.90 0.89 0.87');
+          cursorY -= rowHeight;
+        });
+        cursorY -= 8;
+      }
+    });
+  }
+
+  drawText(
+    marginX,
+    20,
+    `${shopName} - Laporan Pengerjaan Per Sepatu & Tahapan (${report.monthLabel}) - Halaman ${pageStreams.length + 1} (${report.totalShoes} pasang, ${report.totalStages} tahap)`,
+    7.5,
+    false,
+    '0.48 0.45 0.42',
+  );
+  pageStreams.push(commands.join('\n'));
+
+  return assemblePdf14Bytes(pageStreams, pageWidth, pageHeight);
+}
+
+export function exportMonthlyShoeProductionPdf(params: {
+  monthKey: string;
+  orders: Order[];
+  shoes: Shoe[];
+  assignments: WorkAssignment[];
+  qcInspections?: QcInspection[];
+  shopName?: string;
+  generatedBy?: string;
+}): MonthlyShoeProductionReport {
+  const report = buildMonthlyShoeProductionReport({
+    monthKey: params.monthKey,
+    orders: params.orders,
+    shoes: params.shoes,
+    assignments: params.assignments,
+    qcInspections: params.qcInspections,
+  });
+  const bytes = buildMonthlyShoeProductionPdfBytes({
+    report,
+    shopName: params.shopName,
+    generatedBy: params.generatedBy,
+  });
+  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' });
+  triggerBlobDownload(blob, `pengerjaan-sepatu-per-tahap-${params.monthKey}.pdf`);
+  return report;
+}
+
+export function exportMonthlyShoeProductionExcel(params: {
+  monthKey: string;
+  orders: Order[];
+  shoes: Shoe[];
+  assignments: WorkAssignment[];
+  qcInspections?: QcInspection[];
+}): MonthlyShoeProductionReport {
+  const report = buildMonthlyShoeProductionReport(params);
+
+  const pairRows = report.shoes.map((s) => ({
+    shoeCode: s.shoeCode,
+    queueCode: s.queueCode,
+    orderNumber: s.orderNumber,
+    customerLabel: s.customerLabel,
+    shoeDisplay: s.shoeDisplay,
+    serviceName: s.serviceName,
+    statusLabel: s.shoeStatusLabel,
+    progress: `${s.completedStages}/${s.totalStages}`,
+    technicians: s.techniciansSummary,
+    createdAt: s.createdAtLabel,
+  }));
+
+  const stageRows = report.shoes.flatMap((s) =>
+    s.stages.map((st) => ({
+      orderNumber: s.orderNumber,
+      shoeCode: s.shoeCode,
+      shoeDisplay: s.shoeDisplay,
+      customerLabel: s.customerLabel,
+      serviceName: s.serviceName,
+      stageNumber: st.stageNumber,
+      stageName: st.stageName,
+      requiredSkill: st.requiredSkill,
+      technicianName: st.technicianName,
+      statusLabel: st.statusLabel,
+      activityLabel: st.activityLabel,
+      qcNote: st.qcNote,
+      reworkCount: st.reworkCount,
+    })),
+  );
+
+  exportExcelWorkbook({
+    fileName: `pengerjaan-sepatu-per-tahap-${params.monthKey}.xls`,
+    sheets: [
+      {
+        sheetName: 'Per Pasang Sepatu',
+        title: `Rekap Pengerjaan Tiap Pasang Sepatu (${report.monthLabel})`,
+        summary: [
+          { label: 'Total Pasang Sepatu', value: `${report.totalShoes} pasang` },
+          { label: 'Total Tahapan', value: `${report.completedStages}/${report.totalStages} selesai` },
+          { label: 'Teknisi Terlibat', value: `${report.technicianSummary.length} teknisi` },
+        ],
+        columns: [
+          { header: 'Kode Sepatu', key: 'shoeCode', width: 15 },
+          { header: 'Antrean', key: 'queueCode', width: 12 },
+          { header: 'No Order', key: 'orderNumber', width: 13 },
+          { header: 'Pelanggan / Mitra', key: 'customerLabel', width: 22 },
+          { header: 'Sepatu', key: 'shoeDisplay', width: 24 },
+          { header: 'Layanan', key: 'serviceName', width: 24 },
+          { header: 'Status', key: 'statusLabel', width: 15 },
+          { header: 'Progres', key: 'progress', width: 10 },
+          { header: 'Tim Teknisi Pengerja', key: 'technicians', width: 28 },
+          { header: 'Tanggal Masuk', key: 'createdAt', width: 15 },
+        ],
+        rows: pairRows,
+      },
+      {
+        sheetName: 'Detail Per Tahapan',
+        title: `Rincian Pengerjaan Per Tahapan & Teknisi (${report.monthLabel})`,
+        columns: [
+          { header: 'No Order', key: 'orderNumber', width: 13 },
+          { header: 'Kode Sepatu', key: 'shoeCode', width: 15 },
+          { header: 'Sepatu', key: 'shoeDisplay', width: 22 },
+          { header: 'Pelanggan / Mitra', key: 'customerLabel', width: 20 },
+          { header: 'Layanan', key: 'serviceName', width: 22 },
+          { header: 'Tahap Ke', key: 'stageNumber', width: 9 },
+          { header: 'Nama Tahapan', key: 'stageName', width: 26 },
+          { header: 'Skill', key: 'requiredSkill', width: 14 },
+          { header: 'Teknisi Pengerja', key: 'technicianName', width: 22 },
+          { header: 'Status Tahap', key: 'statusLabel', width: 18 },
+          { header: 'Waktu Aktivitas', key: 'activityLabel', width: 19 },
+          { header: 'QC / Keterangan', key: 'qcNote', width: 22 },
+          { header: 'Rework', key: 'reworkCount', width: 8 },
+        ],
+        rows: stageRows,
+      },
+    ],
+  });
+
+  return report;
+}
+

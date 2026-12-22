@@ -1,11 +1,18 @@
 import React, { useMemo, useState } from 'react';
-import { FileSpreadsheet, FileText, Download, Users, MapPin, Coins, Wallet, ShieldCheck } from 'lucide-react';
+import { FileSpreadsheet, FileText, Download, Users, MapPin, Coins, Wallet, ShieldCheck, Layers } from 'lucide-react';
 import { useReShoes } from '../store/ReShoesContext';
 import { ReShoesCard, SectionHeader, KpiMetricCard, EmptyStateCard } from '../components/SharedComponents';
 import { ATTENDANCE_STATUS_LABELS, GPS_STATUS_LABELS, KAS_DAPUR_TXN_TYPE_LABELS, PENALTY_STATUS_LABELS } from '../types/models';
 import { buildHrisAnalytics, formatMonthKey } from '../domain/hrisAttendanceEngine';
 import { computeKasDapurLedgerState } from '../domain/kasDapurEngine';
-import { exportCsvFile, exportExcelWorkbook, exportPdfReport } from '../utils/reportExport';
+import {
+  buildMonthlyShoeProductionReport,
+  exportCsvFile,
+  exportExcelWorkbook,
+  exportMonthlyShoeProductionExcel,
+  exportMonthlyShoeProductionPdf,
+  exportPdfReport,
+} from '../utils/reportExport';
 import { formatDateTime, formatRupiah } from '../utils/formatters';
 
 export const ReportCenterScreen: React.FC = () => {
@@ -50,6 +57,18 @@ export const ReportCenterScreen: React.FC = () => {
         monthKey,
       }),
     [state.kasDapurTransactions, state.kasDapurExpenseRequests, state.kasDapurCategories, state.kasDapurSettings, monthKey],
+  );
+
+  const monthlyShoeReport = useMemo(
+    () =>
+      buildMonthlyShoeProductionReport({
+        monthKey,
+        orders: state.orders || [],
+        shoes: state.shoes || [],
+        assignments: state.assignments || [],
+        qcInspections: state.qcInspections || [],
+      }),
+    [monthKey, state.orders, state.shoes, state.assignments, state.qcInspections],
   );
 
   if (!isManager) {
@@ -301,7 +320,68 @@ export const ReportCenterScreen: React.FC = () => {
       });
   };
 
-  const packages = [
+    const exportShoeProductionByStage = (fmt: 'PDF' | 'EXCEL' | 'CSV') => {
+      if (fmt === 'PDF') {
+        exportMonthlyShoeProductionPdf({
+          monthKey,
+          orders: state.orders || [],
+          shoes: state.shoes || [],
+          assignments: state.assignments || [],
+          qcInspections: state.qcInspections || [],
+          shopName: state.settings.shopName || 'ReShoes Banjarbaru',
+          generatedBy: activeMember?.displayName || 'Owner / Admin',
+        });
+        return;
+      }
+      if (fmt === 'EXCEL') {
+        exportMonthlyShoeProductionExcel({
+          monthKey,
+          orders: state.orders || [],
+          shoes: state.shoes || [],
+          assignments: state.assignments || [],
+          qcInspections: state.qcInspections || [],
+        });
+        return;
+      }
+      const rows = monthlyShoeReport.shoes.flatMap((s) =>
+        s.stages.map((st) => ({
+          orderNumber: s.orderNumber,
+          shoeCode: s.shoeCode,
+          shoeDisplay: s.shoeDisplay,
+          customerLabel: s.customerLabel,
+          serviceName: s.serviceName,
+          pairTechnicians: s.techniciansSummary,
+          stageNumber: st.stageNumber,
+          stageName: st.stageName,
+          requiredSkill: st.requiredSkill,
+          technicianName: st.technicianName,
+          statusLabel: st.statusLabel,
+          activityLabel: st.activityLabel,
+          qcNote: st.qcNote,
+        })),
+      );
+      exportCsvFile({
+        fileName: `pengerjaan-sepatu-per-tahap-${monthKey}.csv`,
+        columns: [
+          { header: 'No Order', key: 'orderNumber', width: 14 },
+          { header: 'Kode Sepatu', key: 'shoeCode', width: 14 },
+          { header: 'Sepatu', key: 'shoeDisplay', width: 22 },
+          { header: 'Pelanggan / Mitra', key: 'customerLabel', width: 20 },
+          { header: 'Layanan', key: 'serviceName', width: 22 },
+          { header: 'Tim Pasang Ini', key: 'pairTechnicians', width: 24 },
+          { header: 'Tahap Ke', key: 'stageNumber', width: 8 },
+          { header: 'Nama Tahapan', key: 'stageName', width: 24 },
+          { header: 'Skill', key: 'requiredSkill', width: 14 },
+          { header: 'Teknisi Tahap', key: 'technicianName', width: 20 },
+          { header: 'Status Tahap', key: 'statusLabel', width: 18 },
+          { header: 'Waktu Aktivitas', key: 'activityLabel', width: 18 },
+          { header: 'QC / Keterangan', key: 'qcNote', width: 20 },
+        ],
+        rows,
+      });
+    };
+
+    const packages = [
     {
       id: 'att-recap',
       title: '1. Rekap Absensi Bulanan & Disiplin Teknisi',
@@ -341,6 +421,14 @@ export const ReportCenterScreen: React.FC = () => {
       icon: <ShieldCheck className="h-5 w-5 text-rose-500" />,
       countLabel: `${Math.min(200, (state.auditLogs || []).length)} entri terbaru`,
       onExport: exportAuditLogs,
+    },
+    {
+      id: 'shoe-stage-production',
+      title: '6. Pengerjaan Tiap Pasang Sepatu & Tahapan per Teknisi',
+      subtitle: 'Rincian lengkap setiap pasang sepatu per bulan, siapa saja yang mengerjakan, hingga detail teknisi & QC per tahapan.',
+      icon: <Layers className="h-5 w-5 text-[var(--primary)]" />,
+      countLabel: `${monthlyShoeReport.totalShoes} pasang • ${monthlyShoeReport.totalStages} tahap`,
+      onExport: exportShoeProductionByStage,
     },
   ];
 

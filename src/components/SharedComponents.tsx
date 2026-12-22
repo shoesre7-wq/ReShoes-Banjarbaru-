@@ -37,6 +37,7 @@ import {
 import { DeadlineUrgency, formatCompactRupiah, formatDate, formatLiveCountdown, formatRupiah } from '../utils/formatters';
 import { printDirectToThermal, useThermalPrinterStatus } from '../services/thermalPrinter';
 import { SmartMediaImage } from './SmartMediaImage';
+import { registerNativeBackHandler } from '../utils/nativeMotion';
 
 export const ReShoesCard: React.FC<{
   children: React.ReactNode;
@@ -57,7 +58,7 @@ export const ReShoesCard: React.FC<{
             onClick();
           }
         }}
-        className={`${base} cursor-pointer hover:border-[var(--border-strong)] active:scale-[0.995] ${className}`}
+        className={`${base} rn-pressable cursor-pointer hover:border-[var(--border-strong)] ${className}`}
       >
         {children}
       </div>
@@ -95,6 +96,9 @@ export function getStatusToneAndLabel(status: string): { label: string; tone: Ba
     case 'PAID':
     case 'RESET_EXECUTED':
     case 'OPENED_IN_WHATSAPP':
+    case 'SENT_AUTO':
+    case 'DELIVERED':
+    case 'READ':
       return {
         label:
           ASSIGNMENT_STATUS_LABELS[status as keyof typeof ASSIGNMENT_STATUS_LABELS] ??
@@ -108,6 +112,8 @@ export function getStatusToneAndLabel(status: string): { label: string; tone: Ba
     case 'DP':
     case 'PARTIALLY_PAID':
     case 'PENDING_APPROVAL':
+    case 'QUEUED_AGENT':
+    case 'SKIPPED_UNCONFIGURED':
     case 'REVIEWED':
     case 'VERIFIED':
       return {
@@ -124,6 +130,7 @@ export function getStatusToneAndLabel(status: string): { label: string; tone: Ba
     case 'REJECTED':
     case 'UNPAID':
     case 'FAILED':
+    case 'FAILED_AUTO':
     case 'HOLD':
     case 'BLOCKED':
       return {
@@ -468,13 +475,26 @@ export const ModalDialog: React.FC<{
   maxWidthClass?: string;
   children: React.ReactNode;
 }> = ({ open, onClose, title, subtitle, maxWidthClass = 'max-w-xl', children }) => {
+  useEffect(() => {
+    if (!open) return;
+    return registerNativeBackHandler(() => {
+      onClose();
+      return true;
+    });
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
-    <div className="no-print fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-1.5 sm:items-center sm:p-4">
+    <div
+      className="rn-backdrop-enter no-print fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-[2px] sm:items-center sm:p-4"
+      onClick={onClose}
+    >
       <div
-        className={`flex max-h-[92dvh] w-full max-w-[calc(100vw-0.75rem)] ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-xl`}
+        onClick={(e) => e.stopPropagation()}
+        className={`rn-sheet-enter flex max-h-[92dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-t-3xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl sm:max-w-[calc(100vw-1.5rem)] sm:rounded-2xl`}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--border-default)] px-3.5 py-2.5 sm:px-5 sm:py-3.5">
+        <div className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-[var(--border-strong)] sm:hidden" />
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--border-default)] px-4 py-2.5 sm:px-5 sm:py-3.5">
           <div className="min-w-0">
             <h3 className="truncate text-sm font-bold text-[var(--text-primary)] sm:text-base">{title}</h3>
             {subtitle && <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-secondary)] sm:text-xs">{subtitle}</p>}
@@ -488,7 +508,7 @@ export const ModalDialog: React.FC<{
             <X className="h-4 w-4 sm:h-5 sm:w-5" />
           </button>
         </div>
-        <div className="overflow-y-auto p-3.5 sm:p-5">{children}</div>
+        <div className="overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-5">{children}</div>
       </div>
     </div>
   );
@@ -697,7 +717,15 @@ const FullScreenPhotoViewer: React.FC<{
 
     window.addEventListener('keydown', handleKeyDown);
     document.addEventListener('fullscreenchange', handleFullscreenChange);
+    const unregisterBack = registerNativeBackHandler(() => {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+      onClose();
+      return true;
+    });
     return () => {
+      unregisterBack();
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
@@ -729,7 +757,7 @@ const FullScreenPhotoViewer: React.FC<{
       role="dialog"
       aria-modal="true"
       aria-label={caption || 'Tampilan foto layar penuh'}
-      className="no-print fixed inset-0 z-[100] flex h-dvh w-screen flex-col bg-black/95 text-white"
+      className="rn-backdrop-enter no-print fixed inset-0 z-[100] flex h-dvh w-screen flex-col bg-black/95 text-white"
       onClick={onClose}
     >
       {/* Top Action Bar */}

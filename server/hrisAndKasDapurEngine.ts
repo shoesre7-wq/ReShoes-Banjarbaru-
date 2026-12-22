@@ -376,25 +376,25 @@ export class HrisAndKasDapurEngine {
 
   readSnapshotSlice(opts?: { fullBackup?: boolean }): HrisKasSnapshotSlice {
     const full = Boolean(opts?.fullBackup);
-    const lim = (n: number) => (full ? '' : ` LIMIT ${n}`);
+    const lim = (n: number) => (full ? -1 : n);
     return {
       attendanceSettings: this.getAttendanceSettings(),
       attendanceRateHistory: this.getAll<AttendanceRateChangeLog>('SELECT data_json FROM attendance_rate_history ORDER BY rate_version DESC'),
       workSchedules: this.getAll<WorkSchedule>('SELECT data_json FROM work_schedules ORDER BY is_default DESC, updated_at DESC'),
       workScheduleAssignments: this.getAll<WorkScheduleAssignment>('SELECT data_json FROM work_schedule_assignments ORDER BY effective_from DESC'),
       holidayCalendar: this.getAll<HolidayCalendarItem>('SELECT data_json FROM holiday_calendar ORDER BY holiday_date ASC'),
-      attendanceRecords: this.getAll<AttendanceRecord>(`SELECT data_json FROM attendance_records ORDER BY attendance_date DESC, created_at DESC${lim(1500)}`),
-      attendanceLocationLogs: this.getAll<AttendanceLocationLog>(`SELECT data_json FROM attendance_location_logs ORDER BY captured_at DESC${lim(1500)}`),
-      attendanceLeaves: this.getAll<AttendanceLeaveRequest>(`SELECT data_json FROM attendance_leave_requests ORDER BY created_at DESC${lim(600)}`),
-      attendanceCorrections: this.getAll<AttendanceCorrectionRequest>(`SELECT data_json FROM attendance_correction_requests ORDER BY created_at DESC${lim(600)}`),
-      attendancePenalties: this.getAll<AttendancePenalty>(`SELECT data_json FROM attendance_penalties ORDER BY attendance_date DESC, created_at DESC${lim(1200)}`),
-      attendancePenaltyPayments: this.getAll<AttendancePenaltyPayment>(`SELECT data_json FROM attendance_penalty_payments ORDER BY paid_at DESC${lim(1200)}`),
+      attendanceRecords: this.getAll<AttendanceRecord>('SELECT data_json FROM attendance_records ORDER BY attendance_date DESC, created_at DESC LIMIT ?', lim(1500)),
+      attendanceLocationLogs: this.getAll<AttendanceLocationLog>('SELECT data_json FROM attendance_location_logs ORDER BY captured_at DESC LIMIT ?', lim(1500)),
+      attendanceLeaves: this.getAll<AttendanceLeaveRequest>('SELECT data_json FROM attendance_leave_requests ORDER BY created_at DESC LIMIT ?', lim(600)),
+      attendanceCorrections: this.getAll<AttendanceCorrectionRequest>('SELECT data_json FROM attendance_correction_requests ORDER BY created_at DESC LIMIT ?', lim(600)),
+      attendancePenalties: this.getAll<AttendancePenalty>('SELECT data_json FROM attendance_penalties ORDER BY attendance_date DESC, created_at DESC LIMIT ?', lim(1200)),
+      attendancePenaltyPayments: this.getAll<AttendancePenaltyPayment>('SELECT data_json FROM attendance_penalty_payments ORDER BY paid_at DESC LIMIT ?', lim(1200)),
       attendanceMonthlyLocks: this.getAll<AttendanceMonthlySummary>('SELECT data_json FROM attendance_monthly_summaries ORDER BY month_key DESC'),
       kasDapurSettings: this.getKasDapurSettings(),
       kasDapurCategories: this.getAll<KasDapurCategory>('SELECT data_json FROM kas_dapur_categories ORDER BY sort_order ASC, code ASC'),
-      kasDapurTransactions: this.getAll<KasDapurTransaction>(`SELECT data_json FROM kas_dapur_transactions ORDER BY transaction_time DESC, created_at DESC${lim(2000)}`),
-      kasDapurAttachments: this.getAll<KasDapurAttachment>(`SELECT data_json FROM kas_dapur_attachments ORDER BY created_at DESC${lim(500)}`),
-      kasDapurExpenseRequests: this.getAll<KasDapurExpenseRequest>(`SELECT data_json FROM kas_dapur_expense_requests ORDER BY created_at DESC${lim(600)}`),
+      kasDapurTransactions: this.getAll<KasDapurTransaction>('SELECT data_json FROM kas_dapur_transactions ORDER BY transaction_time DESC, created_at DESC LIMIT ?', lim(2000)),
+      kasDapurAttachments: this.getAll<KasDapurAttachment>('SELECT data_json FROM kas_dapur_attachments ORDER BY created_at DESC LIMIT ?', lim(500)),
+      kasDapurExpenseRequests: this.getAll<KasDapurExpenseRequest>('SELECT data_json FROM kas_dapur_expense_requests ORDER BY created_at DESC LIMIT ?', lim(600)),
       kasDapurReconciliations: this.getAll<KasDapurReconciliation>('SELECT data_json FROM kas_dapur_reconciliations ORDER BY month_key DESC'),
     };
   }

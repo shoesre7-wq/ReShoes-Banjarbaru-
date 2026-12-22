@@ -514,6 +514,9 @@
         "recognizedAtMillis": {
           "type": "number"
         },
+        "pricePending": {
+          "type": "boolean"
+        },
         "createdByUid": {
           "type": "string",
           "minLength": 1,
@@ -744,6 +747,9 @@
         "priorityReason": {
           "type": "string",
           "maxLength": 300
+        },
+        "pricePending": {
+          "type": "boolean"
         },
         "createdByUid": {
           "type": "string",

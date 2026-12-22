@@ -83,13 +83,24 @@
     touch-action: manipulation;
   }
 
+  :root {
+    --rn-spring: cubic-bezier(0.22, 1, 0.36, 1);
+    --rn-spring-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+    --rn-sheet-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
   button {
     cursor: pointer;
-    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease, opacity 140ms ease;
+    transition:
+      background-color 160ms var(--rn-spring),
+      border-color 160ms var(--rn-spring),
+      color 160ms var(--rn-spring),
+      transform 140ms var(--rn-spring-bounce),
+      opacity 160ms var(--rn-spring);
   }
 
   button:active:not(:disabled) {
-    transform: scale(0.985);
+    transform: scale(0.968);
   }
 
   button:focus-visible,
@@ -135,6 +146,204 @@
   background-image:
     radial-gradient(640px 260px at 12% 0%, rgba(245, 199, 68, 0.11), transparent 65%),
     radial-gradient(540px 240px at 88% 15%, rgba(56, 189, 248, 0.07), transparent 65%);
+}
+
+/* ============================================================================
+   React Native-Style 60fps GPU Spring Motion System (APK & Mobile Web)
+   ============================================================================ */
+@keyframes rnScreenPush {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, 6px, 0) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnFadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnBottomSheetUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 44px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnModalPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnBackdropFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes rnDrawerSlideIn {
+  from {
+    opacity: 0.7;
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rnToastDrop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -16px, 0) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnFabSpring {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 24px, 0) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnTabPop {
+  0% {
+    transform: scale(0.86);
+  }
+  60% {
+    transform: scale(1.14);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes rnTabPillExpand {
+  from {
+    opacity: 0;
+    transform: scaleX(0.4);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+.rn-screen-enter {
+  animation: rnScreenPush 280ms var(--rn-spring) both;
+  will-change: transform, opacity;
+}
+
+.rn-stagger-1 {
+  animation: rnFadeSlideUp 340ms var(--rn-spring) 20ms both;
+}
+
+.rn-stagger-2 {
+  animation: rnFadeSlideUp 360ms var(--rn-spring) 85ms both;
+}
+
+.rn-stagger-3 {
+  animation: rnFadeSlideUp 380ms var(--rn-spring) 150ms both;
+}
+
+.rn-backdrop-enter {
+  animation: rnBackdropFade 200ms ease-out both;
+}
+
+.rn-sheet-enter {
+  animation: rnBottomSheetUp 310ms var(--rn-sheet-spring) both;
+  will-change: transform, opacity;
+}
+
+@media (min-width: 640px) {
+  .rn-sheet-enter {
+    animation: rnModalPop 260ms var(--rn-spring-bounce) both;
+  }
+}
+
+.rn-drawer-enter {
+  animation: rnDrawerSlideIn 270ms var(--rn-sheet-spring) both;
+  will-change: transform, opacity;
+}
+
+.rn-toast-enter {
+  animation: rnToastDrop 290ms var(--rn-spring-bounce) both;
+  will-change: transform, opacity;
+}
+
+.rn-fab-enter {
+  animation: rnFabSpring 360ms var(--rn-spring-bounce) 80ms both;
+  will-change: transform, opacity;
+}
+
+.rn-tab-icon-active {
+  animation: rnTabPop 280ms var(--rn-spring-bounce) both;
+}
+
+.rn-tab-indicator {
+  animation: rnTabPillExpand 220ms var(--rn-spring) both;
+}
+
+.rn-pressable {
+  transition:
+    transform 150ms var(--rn-spring-bounce),
+    border-color 160ms var(--rn-spring),
+    box-shadow 180ms var(--rn-spring);
+}
+
+.rn-pressable:active {
+  transform: scale(0.975);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rn-screen-enter,
+  .rn-stagger-1,
+  .rn-stagger-2,
+  .rn-stagger-3,
+  .rn-backdrop-enter,
+  .rn-sheet-enter,
+  .rn-drawer-enter,
+  .rn-toast-enter,
+  .rn-fab-enter,
+  .rn-tab-icon-active,
+  .rn-tab-indicator {
+    animation: none !important;
+  }
+  button:active:not(:disabled),
+  .rn-pressable:active {
+    transform: none !important;
+  }
 }
 
 @media print {
