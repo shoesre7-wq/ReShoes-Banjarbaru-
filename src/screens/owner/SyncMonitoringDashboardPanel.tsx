@@ -465,7 +465,7 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
           {!driveStagingStatus.driveConnected ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] p-2.5 text-xs">
               <span className="text-[var(--text-secondary)]">
-                Foto tetap aman tersimpan di server; hubungkan Google Drive agar foto otomatis dicerminkan dan bisa dilihat semua role lewat tautan Drive.
+                <strong>Pemisahan aktif:</strong> Firebase Firestore khusus database &amp; tautan foto, sedangkan file foto disimpan di <strong>Google Drive</strong> (server menahan salinan aman sementara sampai Drive terhubung).
               </span>
               <button
                 type="button"

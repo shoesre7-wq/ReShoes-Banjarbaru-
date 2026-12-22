@@ -7,8 +7,13 @@ import type {
   OfflineMutationRecord,
 } from '../types/models';
 import { blobToDataUrl, optimizeImageIntoThreeTiers } from '../utils/imageOptimizer';
-import { buildDriveMediaFileName, uploadThreeTierMediaToGoogleDrive } from './googleDriveMedia';
-import { DEFAULT_WORKSHOP_ID, uploadThreeTierToFirebaseStorage } from './firebaseStorageMedia';
+import {
+  buildDriveMediaFileName,
+  buildGoogleDriveImageUrl,
+  uploadThreeTierMediaToGoogleDrive,
+} from './googleDriveMedia';
+
+const DEFAULT_WORKSHOP_ID = 'reshoes-banjarbaru';
 
 const SYNC_DB_NAME = 'reshoes_enterprise_sync_v1';
 const SYNC_DB_VERSION = 1;
@@ -495,51 +500,61 @@ export async function processAsyncMediaUploadQueue(params: {
               throw new Error('Blob gambar lokal tidak lengkap atau rusak. Silakan unggah ulang foto.');
             }
 
-            // 1. Upload to centralized Firebase Storage first (if enabled/available) & strictly verify all 3 variants
-            let fbStorageRes = {
-              uploaded: false,
-              verified: false,
-              storagePaths: {
-                thumbnailPath: item.thumbnailPath || '',
-                mediumPath: item.mediumPath || '',
-                originalPath: item.originalPath || '',
-              },
-              downloadUrls: {
-                thumbnailUrl: item.thumbnailUrl || null,
-                mediumUrl: item.mediumUrl || null,
-                originalUrl: item.originalUrl || null,
-              },
-              verifiedAt: item.verifiedAt || null,
+            // 1. Primary photo storage: upload 3-tier images directly to Google Drive (NEVER Firebase Storage).
+            //    Firebase Firestore is strictly reserved for database records & lightweight photo metadata/links.
+            let driveRes: {
+              uploaded: boolean;
+              originalFileId: string | null;
+              thumbnailFileId: string | null;
+              mediumFileId: string | null;
+              driveWebViewLink: string | null;
+            } = {
+              uploaded: Boolean(item.driveUploaded),
+              originalFileId: item.originalFileId ?? null,
+              thumbnailFileId: item.thumbnailFileId ?? null,
+              mediumFileId: item.mediumFileId ?? null,
+              driveWebViewLink: item.driveWebViewLink ?? null,
             };
-            if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.storageVerified) {
-              const attempted = await uploadThreeTierToFirebaseStorage({
-                workshopId: item.workshopId || DEFAULT_WORKSHOP_ID,
-                photoId: item.photoId,
-                orderId: item.orderId,
-                mimeType: item.mimeType || 'image/webp',
-                checksumSha256: item.checksumSha256,
-                checksumThumbSha256: item.checksumThumbSha256,
-                checksumMediumSha256: item.checksumMediumSha256,
-                sourcePlatform: item.sourcePlatform || detectSourcePlatform(),
-                thumbnailBlob: item.thumbnailBlob,
-                mediumBlob: item.mediumBlob,
-                originalBlob: item.originalBlob,
-              });
-              fbStorageRes = attempted;
-            } else if (item.storageVerified) {
-              fbStorageRes = {
-                ...fbStorageRes,
-                uploaded: true,
-                verified: true,
-              };
+
+            if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.driveUploaded) {
+              try {
+                const attemptedDrive = await uploadThreeTierMediaToGoogleDrive({
+                  photoId: item.photoId,
+                  transactionId: item.transactionId,
+                  stageType: item.stageType,
+                  createdAt: item.createdAt,
+                  checksumSha256: item.checksumSha256,
+                  thumbnailBlob: item.thumbnailBlob,
+                  mediumBlob: item.mediumBlob,
+                  originalBlob: item.originalBlob,
+                });
+                if (attemptedDrive.uploaded) {
+                  driveRes = attemptedDrive;
+                }
+              } catch {
+                // Non-fatal: central server durable store keeps the photo safely until Drive is connected/available
+              }
             }
 
+            const driveUrls = {
+              thumbnailUrl: driveRes.thumbnailFileId
+                ? buildGoogleDriveImageUrl(driveRes.thumbnailFileId, 'THUMBNAIL')
+                : null,
+              mediumUrl: driveRes.mediumFileId
+                ? buildGoogleDriveImageUrl(driveRes.mediumFileId, 'MEDIUM')
+                : null,
+              originalUrl: driveRes.originalFileId
+                ? buildGoogleDriveImageUrl(driveRes.originalFileId, 'ORIGINAL')
+                : null,
+            };
+            const hasDriveUrls = Boolean(driveUrls.thumbnailUrl || driveUrls.mediumUrl || driveUrls.originalUrl);
+
             const uploadDurationMs = Math.max(1, Date.now() - uploadStartedAt);
-            const resolvedProvider: MediaStorageProvider = fbStorageRes.verified
-              ? 'FIREBASE_STORAGE'
+            const resolvedProvider: MediaStorageProvider = driveRes.uploaded
+              ? 'GOOGLE_DRIVE'
               : 'SERVER_DURABLE';
 
-            // 2. Upload & commit to ReShoes Central Server API (SQLite durable media_blobs + relational reference)
+            // 2. Upload & commit to ReShoes Central Server API (durable mirror & relational Drive metadata)
             const res = await fetch(params.buildApiUrl('/api/media/upload'), {
               method: 'POST',
               headers: {
@@ -567,13 +582,13 @@ export async function processAsyncMediaUploadQueue(params: {
                 checksumThumbSha256: item.checksumThumbSha256 ?? null,
                 checksumMediumSha256: item.checksumMediumSha256 ?? null,
                 idempotencyKey: item.idempotencyKey,
-                originalFileId: item.originalFileId ?? null,
-                thumbnailFileId: item.thumbnailFileId ?? null,
-                mediumFileId: item.mediumFileId ?? null,
-                driveWebViewLink: item.driveWebViewLink ?? null,
-                thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
-                mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
-                originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
+                originalFileId: driveRes.originalFileId,
+                thumbnailFileId: driveRes.thumbnailFileId,
+                mediumFileId: driveRes.mediumFileId,
+                driveWebViewLink: driveRes.driveWebViewLink,
+                thumbnailPath: null,
+                mediumPath: null,
+                originalPath: null,
                 storageProvider: resolvedProvider,
                 sourcePlatform: item.sourcePlatform || detectSourcePlatform(),
                 deviceId: params.deviceId ?? item.deviceId ?? null,
@@ -596,7 +611,7 @@ export async function processAsyncMediaUploadQueue(params: {
             const variants = data.variantsPresent;
             const serverReallyVerified =
               Boolean(data.asset?.photoId) &&
-              (data.serverVerified !== false) &&
+              data.serverVerified !== false &&
               (!variants || (variants.thumbnail !== false && variants.medium !== false && variants.original !== false));
 
             if (!serverReallyVerified) {
@@ -607,42 +622,57 @@ export async function processAsyncMediaUploadQueue(params: {
               ...uploadingState,
               status: 'SERVER_RECEIVED',
               serverReceived: true,
+              driveUploaded: driveRes.uploaded,
+              originalFileId: driveRes.originalFileId,
+              thumbnailFileId: driveRes.thumbnailFileId,
+              mediumFileId: driveRes.mediumFileId,
+              driveWebViewLink: driveRes.driveWebViewLink,
               progressPct: 60,
               updatedAt: Date.now(),
             });
             void notifyEngineSubscribers();
 
-            const verifiedAt = fbStorageRes.verifiedAt || data.asset?.verifiedAt || Date.now();
+            const verifiedAt = data.asset?.verifiedAt || Date.now();
             await idbPut(STORE_MEDIA_QUEUE, {
               ...uploadingState,
               status: 'STORAGE_VERIFIED',
               serverReceived: true,
               storageVerified: true,
               storageProvider: resolvedProvider,
-              thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
-              mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
-              originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
+              thumbnailPath: null,
+              mediumPath: null,
+              originalPath: null,
+              driveUploaded: driveRes.uploaded,
+              originalFileId: driveRes.originalFileId,
+              thumbnailFileId: driveRes.thumbnailFileId,
+              mediumFileId: driveRes.mediumFileId,
+              driveWebViewLink: driveRes.driveWebViewLink,
               verifiedAt,
               progressPct: 78,
               updatedAt: Date.now(),
             });
             void notifyEngineSubscribers();
 
-            // 3. Commit metadata to Firestore (prefers clean storage paths/URLs, falls back to Base64 recovery only when Storage is unavailable)
+            // 3. Commit metadata & Google Drive URLs ONLY to Firestore (never binary image blobs / Firebase Storage paths)
             try {
               await params.onPhotoReadyForCloud?.({
                 item: {
                   ...item,
                   storageProvider: resolvedProvider,
-                  thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
-                  mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
-                  originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
+                  thumbnailPath: null,
+                  mediumPath: null,
+                  originalPath: null,
+                  driveUploaded: driveRes.uploaded,
+                  originalFileId: driveRes.originalFileId,
+                  thumbnailFileId: driveRes.thumbnailFileId,
+                  mediumFileId: driveRes.mediumFileId,
+                  driveWebViewLink: driveRes.driveWebViewLink,
                   verifiedAt,
                 },
                 mediumDataUrl,
                 thumbnailDataUrl,
-                firebaseUrls: fbStorageRes.verified ? fbStorageRes.downloadUrls : undefined,
-                storagePaths: fbStorageRes.verified ? fbStorageRes.storagePaths : undefined,
+                firebaseUrls: hasDriveUrls ? driveUrls : undefined,
+                storagePaths: undefined,
                 storageProvider: resolvedProvider,
               });
             } catch {
@@ -661,78 +691,24 @@ export async function processAsyncMediaUploadQueue(params: {
             });
             void notifyEngineSubscribers();
 
-            // 4. Notify UI right away with the shared server snapshot before optional Google Drive backup
+            // 4. Notify UI right away with the shared server snapshot
             params.onAssetCompleted?.({ photoId: item.photoId, snapshot: data.snapshot });
 
-            let driveRes: {
-              uploaded: boolean;
-              originalFileId: string | null;
-              thumbnailFileId: string | null;
-              mediumFileId: string | null;
-              driveWebViewLink: string | null;
-            } = {
-              uploaded: Boolean(item.driveUploaded),
-              originalFileId: item.originalFileId ?? null,
-              thumbnailFileId: item.thumbnailFileId ?? null,
-              mediumFileId: item.mediumFileId ?? null,
-              driveWebViewLink: item.driveWebViewLink ?? null,
-            };
-
-            // 5. Optional Google Drive extra backup mirror
-            if (item.thumbnailBlob && item.mediumBlob && item.originalBlob && !item.driveUploaded) {
-              try {
-                driveRes = await uploadThreeTierMediaToGoogleDrive({
-                  photoId: item.photoId,
-                  transactionId: item.transactionId,
-                  stageType: item.stageType,
-                  createdAt: item.createdAt,
-                  checksumSha256: item.checksumSha256,
-                  thumbnailBlob: item.thumbnailBlob,
-                  mediumBlob: item.mediumBlob,
-                  originalBlob: item.originalBlob,
-                });
-                if (driveRes.uploaded && (driveRes.originalFileId || driveRes.driveWebViewLink)) {
-                  const linkRes = await fetch(
-                    params.buildApiUrl(`/api/media/${encodeURIComponent(item.photoId)}/drive-links`),
-                    {
-                      method: 'PATCH',
-                      headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: `Bearer ${freshToken}`,
-                      },
-                      body: JSON.stringify({
-                        originalFileId: driveRes.originalFileId,
-                        thumbnailFileId: driveRes.thumbnailFileId,
-                        mediumFileId: driveRes.mediumFileId,
-                        driveWebViewLink: driveRes.driveWebViewLink,
-                        uploadStatus: 'COMPLETED',
-                      }),
-                    }
-                  );
-                  if (linkRes.ok) {
-                    const linkJson = (await linkRes.json().catch(() => ({}))) as { snapshot?: unknown };
-                    if (linkJson.snapshot) {
-                      params.onAssetCompleted?.({ photoId: item.photoId, snapshot: linkJson.snapshot });
-                    }
-                  }
-                }
-              } catch {
-                // Non-fatal: central storage/server already verified all 3 tiers
-              }
-            }
-
-            // 6. Purge heavy raw blobs ONLY after storage & metadata verification succeeded!
+            // 5. Persist Drive link reference on completed queue item & purge heavy raw blobs
             const completedItem: MediaUploadQueueItem = {
               ...item,
               status: 'COMPLETED',
               progressPct: 100,
               storageProvider: resolvedProvider,
-              thumbnailPath: fbStorageRes.verified ? fbStorageRes.storagePaths.thumbnailPath : null,
-              mediumPath: fbStorageRes.verified ? fbStorageRes.storagePaths.mediumPath : null,
-              originalPath: fbStorageRes.verified ? fbStorageRes.storagePaths.originalPath : null,
-              thumbnailUrl: fbStorageRes.verified ? fbStorageRes.downloadUrls.thumbnailUrl : `/api/media/${encodeURIComponent(item.photoId)}/thumbnail`,
-              mediumUrl: fbStorageRes.verified ? fbStorageRes.downloadUrls.mediumUrl : `/api/media/${encodeURIComponent(item.photoId)}/medium`,
-              originalUrl: fbStorageRes.verified ? fbStorageRes.downloadUrls.originalUrl : `/api/media/${encodeURIComponent(item.photoId)}/original`,
+              thumbnailPath: null,
+              mediumPath: null,
+              originalPath: null,
+              thumbnailUrl:
+                driveUrls.thumbnailUrl || `/api/media/${encodeURIComponent(item.photoId)}/thumbnail`,
+              mediumUrl:
+                driveUrls.mediumUrl || `/api/media/${encodeURIComponent(item.photoId)}/medium`,
+              originalUrl:
+                driveUrls.originalUrl || `/api/media/${encodeURIComponent(item.photoId)}/original`,
               serverReceived: true,
               storageVerified: true,
               metadataCommitted: true,

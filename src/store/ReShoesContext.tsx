@@ -8154,17 +8154,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
-          onPhotoReadyForCloud: async ({ item, mediumDataUrl, thumbnailDataUrl, firebaseUrls, storagePaths, storageProvider }) => {
-            const httpsMed = firebaseUrls?.mediumUrl ?? null;
-            const bestDataUrl =
-              httpsMed && /^https:\/\//i.test(httpsMed)
-                ? httpsMed
-                : mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
-                  ? mediumDataUrl
-                  : thumbnailDataUrl.startsWith('data:image/')
-                    ? thumbnailDataUrl
-                    : mediumDataUrl;
-            if (!bestDataUrl) return;
+          onPhotoReadyForCloud: async ({ item, firebaseUrls, storageProvider }) => {
+            const driveMed = firebaseUrls?.mediumUrl ?? null;
+            const serverFallbackMed = `/api/media/${encodeURIComponent(item.photoId)}/medium`;
+            const serverFallbackThumb = `/api/media/${encodeURIComponent(item.photoId)}/thumbnail`;
+            const serverFallbackOrig = `/api/media/${encodeURIComponent(item.photoId)}/original`;
+            const metadataUrl =
+              driveMed && /^https:\/\//i.test(driveMed) ? driveMed : serverFallbackMed;
             if (item.entityKind === 'WORK_PHOTO') {
               await pushPhotoToFirestoreImmediately({
                 kind: 'WORK',
@@ -8175,14 +8171,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   assignmentId: item.assignmentId || optimisticPhoto.assignmentId,
                   shoeId: item.shoeId ?? optimisticPhoto.shoeId,
                   photoType: (item.stageType as PhotoType) || optimisticPhoto.photoType,
-                  imageDataUrl: bestDataUrl,
-                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? optimisticPhoto.thumbnailUrl,
-                  mediumUrl: firebaseUrls?.mediumUrl ?? optimisticPhoto.mediumUrl,
-                  originalUrl: firebaseUrls?.originalUrl ?? optimisticPhoto.originalUrl,
-                  thumbnailPath: storagePaths?.thumbnailPath ?? null,
-                  mediumPath: storagePaths?.mediumPath ?? null,
-                  originalPath: storagePaths?.originalPath ?? null,
-                  storageProvider: storageProvider ?? null,
+                  imageDataUrl: metadataUrl,
+                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? serverFallbackThumb,
+                  mediumUrl: firebaseUrls?.mediumUrl ?? serverFallbackMed,
+                  originalUrl: firebaseUrls?.originalUrl ?? serverFallbackOrig,
+                  thumbnailPath: null,
+                  mediumPath: null,
+                  originalPath: null,
+                  storageProvider: storageProvider ?? 'GOOGLE_DRIVE',
                 },
               });
             }
@@ -8260,17 +8256,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
-          onPhotoReadyForCloud: async ({ item, mediumDataUrl, thumbnailDataUrl, firebaseUrls, storagePaths, storageProvider }) => {
-            const httpsMed = firebaseUrls?.mediumUrl ?? null;
-            const bestDataUrl =
-              httpsMed && /^https:\/\//i.test(httpsMed)
-                ? httpsMed
-                : mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 700_000
-                  ? mediumDataUrl
-                  : thumbnailDataUrl.startsWith('data:image/')
-                    ? thumbnailDataUrl
-                    : mediumDataUrl;
-            if (!bestDataUrl) return;
+          onPhotoReadyForCloud: async ({ item, firebaseUrls, storageProvider }) => {
+            const driveMed = firebaseUrls?.mediumUrl ?? null;
+            const serverFallbackMed = `/api/media/${encodeURIComponent(item.photoId)}/medium`;
+            const serverFallbackThumb = `/api/media/${encodeURIComponent(item.photoId)}/thumbnail`;
+            const serverFallbackOrig = `/api/media/${encodeURIComponent(item.photoId)}/original`;
+            const metadataUrl =
+              driveMed && /^https:\/\//i.test(driveMed) ? driveMed : serverFallbackMed;
             if (item.entityKind === 'ORDER_PHOTO') {
               await pushPhotoToFirestoreImmediately({
                 kind: 'ORDER',
@@ -8280,14 +8272,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   orderId: item.orderId,
                   shoeId: item.shoeId ?? null,
                   docType: (item.stageType as OrderPhotoDocType) || 'INITIAL_CONDITION',
-                  imageDataUrl: bestDataUrl,
-                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? null,
-                  mediumUrl: firebaseUrls?.mediumUrl ?? null,
-                  originalUrl: firebaseUrls?.originalUrl ?? null,
-                  thumbnailPath: storagePaths?.thumbnailPath ?? null,
-                  mediumPath: storagePaths?.mediumPath ?? null,
-                  originalPath: storagePaths?.originalPath ?? null,
-                  storageProvider: storageProvider ?? null,
+                  imageDataUrl: metadataUrl,
+                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? serverFallbackThumb,
+                  mediumUrl: firebaseUrls?.mediumUrl ?? serverFallbackMed,
+                  originalUrl: firebaseUrls?.originalUrl ?? serverFallbackOrig,
+                  thumbnailPath: null,
+                  mediumPath: null,
+                  originalPath: null,
+                  storageProvider: storageProvider ?? 'GOOGLE_DRIVE',
                   isPrimary: optimisticList.find((x) => x.id === item.photoId)?.isPrimary ?? false,
                   caption: item.caption ?? 'Dokumentasi Order',
                   uploadedById: activeMember?.id ?? 'system',
