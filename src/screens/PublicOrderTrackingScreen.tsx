@@ -84,6 +84,8 @@ export const PublicOrderTrackingScreen: React.FC<{ initialOrderNumber: string }>
   const [resolvedKey, setResolvedKey] = useState('');
   const [data, setData] = useState<PublicOrderTrackingData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [shoePage, setShoePage] = useState(1);
+  const [expandedShoeStages, setExpandedShoeStages] = useState<Record<string, boolean>>({});
 
   const requestKey = activeCode ? `${activeCode}#${refreshSeq}` : '';
   const loading = Boolean(requestKey) && resolvedKey !== requestKey;
@@ -135,6 +137,7 @@ export const PublicOrderTrackingScreen: React.FC<{ initialOrderNumber: string }>
     }
     setQuery(nextCode);
     setError(null);
+    setShoePage(1);
     if (nextCode === activeCode) {
       setRefreshSeq((prev) => prev + 1);
     } else {
@@ -153,8 +156,8 @@ export const PublicOrderTrackingScreen: React.FC<{ initialOrderNumber: string }>
   const allDone = data ? data.totalShoes > 0 && data.completedShoes >= data.totalShoes : false;
 
   return (
-    <div className="min-h-screen bg-[#F4F6F7] px-3 py-6 text-[#06243A] sm:px-6">
-      <div className="mx-auto max-w-xl space-y-4">
+    <div className="min-h-screen bg-[#F4F6F7] px-3 py-4 text-[#06243A] sm:px-6">
+      <div className="mx-auto max-w-xl space-y-3">
         {/* Header Brand */}
         <div className="flex items-center justify-between rounded-2xl bg-[#06243A] p-4 text-white shadow-sm">
           <div className="flex items-center gap-3">
@@ -263,98 +266,150 @@ export const PublicOrderTrackingScreen: React.FC<{ initialOrderNumber: string }>
               </div>
             </div>
 
-            {data.shoes.map((shoe) => {
-              const shoeDone = shoe.status === 'COMPLETED' || shoe.progressPct === 100;
+            {(() => {
+              const pageSize = 2;
+              const totalPages = Math.max(1, Math.ceil(data.shoes.length / pageSize));
+              const safePage = Math.min(Math.max(1, shoePage), totalPages);
+              const pagedShoes = data.shoes.slice((safePage - 1) * pageSize, safePage * pageSize);
               return (
-                <div
-                  key={shoe.shoeCode}
-                  className="space-y-3 rounded-2xl border border-[#D9E0E5] bg-white p-4 shadow-xs"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-mono-num text-[11px] font-bold text-[#667887]">
-                        {shoe.shoeCode}
-                      </div>
-                      <div className="text-sm font-extrabold">
-                        {shoe.brand} {shoe.model || ''}
-                      </div>
-                      <div className="text-xs font-semibold text-[#3E5263]">
-                        {shoe.serviceName}
-                        {shoe.color ? ` • ${shoe.color}` : ''}
-                      </div>
-                    </div>
-                    <span
-                      className={`font-mono-num shrink-0 rounded-lg px-2 py-1 text-xs font-extrabold ${
-                        shoeDone ? 'bg-emerald-100 text-emerald-800' : 'bg-[#FEF6DC] text-[#B45309]'
-                      }`}
-                    >
-                      {shoe.progressPct}%
-                    </span>
-                  </div>
-
-                  {/* Progress Bar */}
-                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#EDF1F4]">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        shoeDone ? 'bg-emerald-600' : 'bg-[#06243A]'
-                      }`}
-                      style={{ width: `${Math.max(shoeDone ? 100 : 8, shoe.progressPct)}%` }}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="inline-flex items-center gap-1.5 font-bold text-[#06243A]">
-                      {shoeDone ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                      ) : (
-                        <Clock className="h-3.5 w-3.5 text-amber-600" />
-                      )}
-                      {shoe.queueStatus === 'HOLD' ? 'Sementara Ditahan (Hold)' : shoe.currentStageName}
-                    </span>
-                    <span className="text-[#667887]">Est. {formatDateId(shoe.deadlineMillis)}</span>
-                  </div>
-
-                  {/* Stage Timeline */}
-                  {shoe.stages.length > 0 && (
-                    <div className="space-y-1.5 border-t border-[#E6EBEF] pt-2.5">
-                      {shoe.stages.map((st, idx) => {
-                        const isApproved = st.status === 'APPROVED';
-                        const isActive =
-                          st.status === 'IN_PROGRESS' ||
-                          st.status === 'CLAIMED' ||
-                          st.status === 'PENDING_QC' ||
-                          st.status === 'REWORK';
-                        return (
-                          <div key={`${shoe.shoeCode}_${idx}`} className="flex items-center justify-between text-xs">
-                            <span className="flex items-center gap-2">
-                              <span
-                                className={`h-2.5 w-2.5 rounded-full ${
-                                  isApproved
-                                    ? 'bg-emerald-600'
-                                    : isActive
-                                      ? 'bg-[#F5C744] ring-2 ring-[#F5C744]/40'
-                                      : 'bg-[#CBD5E1]'
-                                }`}
-                              />
-                              <span className={isApproved ? 'font-semibold text-[#06243A]' : isActive ? 'font-bold text-[#06243A]' : 'text-[#667887]'}>
-                                {st.stageName}
-                              </span>
-                            </span>
-                            <span
-                              className={`text-[10px] font-bold ${
-                                isApproved ? 'text-emerald-700' : isActive ? 'text-amber-700' : 'text-[#667887]'
-                              }`}
-                            >
-                              {stageBadgeText(st.status)}
-                            </span>
+                <>
+                  {pagedShoes.map((shoe) => {
+                    const shoeDone = shoe.status === 'COMPLETED' || shoe.progressPct === 100;
+                    const showStages = data.shoes.length === 1 || Boolean(expandedShoeStages[shoe.shoeCode]);
+                    return (
+                      <div
+                        key={shoe.shoeCode}
+                        className="space-y-2.5 rounded-2xl border border-[#D9E0E5] bg-white p-3.5 shadow-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-mono-num text-[11px] font-bold text-[#667887]">
+                              {shoe.shoeCode}
+                            </div>
+                            <div className="text-sm font-extrabold">
+                              {shoe.brand} {shoe.model || ''}
+                            </div>
+                            <div className="text-xs font-semibold text-[#3E5263]">
+                              {shoe.serviceName}
+                              {shoe.color ? ` • ${shoe.color}` : ''}
+                            </div>
                           </div>
-                        );
-                      })}
+                          <span
+                            className={`font-mono-num shrink-0 rounded-lg px-2 py-1 text-xs font-extrabold ${
+                              shoeDone ? 'bg-emerald-100 text-emerald-800' : 'bg-[#FEF6DC] text-[#B45309]'
+                            }`}
+                          >
+                            {shoe.progressPct}%
+                          </span>
+                        </div>
+
+                        {/* Progress Bar */}
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#EDF1F4]">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              shoeDone ? 'bg-emerald-600' : 'bg-[#06243A]'
+                            }`}
+                            style={{ width: `${Math.max(shoeDone ? 100 : 8, shoe.progressPct)}%` }}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 font-bold text-[#06243A]">
+                            {shoeDone ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                            ) : (
+                              <Clock className="h-3.5 w-3.5 text-amber-600" />
+                            )}
+                            {shoe.queueStatus === 'HOLD' ? 'Sementara Ditahan (Hold)' : shoe.currentStageName}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[#667887]">Est. {formatDateId(shoe.deadlineMillis)}</span>
+                            {shoe.stages.length > 0 && data.shoes.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedShoeStages((prev) => ({
+                                    ...prev,
+                                    [shoe.shoeCode]: !prev[shoe.shoeCode],
+                                  }))
+                                }
+                                className="rounded-lg border border-[#D9E0E5] px-2 py-0.5 text-[10px] font-bold text-[#06243A] hover:bg-[#F4F6F7]"
+                              >
+                                {showStages ? 'Tutup Tahapan' : `Tahapan (${shoe.stages.length})`}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Stage Timeline */}
+                        {shoe.stages.length > 0 && showStages && (
+                          <div className="space-y-1.5 border-t border-[#E6EBEF] pt-2.5">
+                            {shoe.stages.map((st, idx) => {
+                              const isApproved = st.status === 'APPROVED';
+                              const isActive =
+                                st.status === 'IN_PROGRESS' ||
+                                st.status === 'CLAIMED' ||
+                                st.status === 'PENDING_QC' ||
+                                st.status === 'REWORK';
+                              return (
+                                <div key={`${shoe.shoeCode}_${idx}`} className="flex items-center justify-between text-xs">
+                                  <span className="flex items-center gap-2">
+                                    <span
+                                      className={`h-2.5 w-2.5 rounded-full ${
+                                        isApproved
+                                          ? 'bg-emerald-600'
+                                          : isActive
+                                            ? 'bg-[#F5C744] ring-2 ring-[#F5C744]/40'
+                                            : 'bg-[#CBD5E1]'
+                                      }`}
+                                    />
+                                    <span className={isApproved ? 'font-semibold text-[#06243A]' : isActive ? 'font-bold text-[#06243A]' : 'text-[#667887]'}>
+                                      {st.stageName}
+                                    </span>
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-bold ${
+                                      isApproved ? 'text-emerald-700' : isActive ? 'text-amber-700' : 'text-[#667887]'
+                                    }`}
+                                  >
+                                    {stageBadgeText(st.status)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {totalPages > 1 && (
+                    <div className="flex items-center justify-between rounded-2xl border border-[#D9E0E5] bg-white px-3.5 py-2.5 text-xs">
+                      <span className="font-semibold text-[#667887]">
+                        Sepatu {(safePage - 1) * pageSize + 1}–{Math.min(safePage * pageSize, data.shoes.length)} dari {data.shoes.length}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safePage <= 1}
+                          onClick={() => setShoePage((p) => Math.max(1, p - 1))}
+                          className="rounded-lg border border-[#D9E0E5] px-2.5 py-1 font-bold disabled:opacity-40"
+                        >
+                          Sebelumnya
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safePage >= totalPages}
+                          onClick={() => setShoePage((p) => Math.min(totalPages, p + 1))}
+                          className="rounded-lg bg-[#06243A] px-2.5 py-1 font-bold text-white disabled:opacity-40"
+                        >
+                          Berikutnya
+                        </button>
+                      </div>
                     </div>
                   )}
-                </div>
+                </>
               );
-            })}
+            })()}
 
             <div className="flex items-center justify-center gap-1.5 pt-2 text-center text-[11px] text-[#667887]">
               <ShieldCheck className="h-3.5 w-3.5" />

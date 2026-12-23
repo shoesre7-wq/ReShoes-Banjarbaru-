@@ -34,6 +34,7 @@ import type {
   DimensionWeightConfig,
   RiskCategory,
 } from '../../audit-engine/types';
+import { PaginationBar } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
 
 type DashboardTab =
@@ -140,6 +141,15 @@ export const SystemAuditEngineScreen: React.FC = () => {
   const [findingFilter, setFindingFilter] = useState<'ALL' | 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'RESOLVED' | 'UNRESOLVED'>('ALL');
   const [expandedFindingIds, setExpandedFindingIds] = useState<Record<string, boolean>>({});
   const [selectedIntelDim, setSelectedIntelDim] = useState<AuditDimensionId>('functional_integrity');
+  const [intelSubTab, setIntelSubTab] = useState<'AI_DIM' | 'REPORT_18'>('AI_DIM');
+  const [execSubTab, setExecSubTab] = useState<'CONFIG_LOGS' | 'TESTS'>('CONFIG_LOGS');
+  const [latencyPage, setLatencyPage] = useState(1);
+  const [modulePage, setModulePage] = useState(1);
+  const [logPage, setLogPage] = useState(1);
+  const [testPage, setTestPage] = useState(1);
+  const [findingPage, setFindingPage] = useState(1);
+  const [reportSecPage, setReportSecPage] = useState(1);
+  const [historyPage, setHistoryPage] = useState(1);
   const [testDimFilter, setTestDimFilter] = useState<'ALL' | AuditDimensionId>('ALL');
   const [exportingFormat, setExportingFormat] = useState<string | null>(null);
 
@@ -475,6 +485,8 @@ export const SystemAuditEngineScreen: React.FC = () => {
     };
   }, [latencySamples]);
 
+  const reversedLatency = useMemo(() => [...latencySamples].reverse(), [latencySamples]);
+
   if (!isManager) {
     return (
       <div className="rounded-2xl border border-slate-800 bg-[#0B1220] p-6 text-slate-200">
@@ -489,8 +501,67 @@ export const SystemAuditEngineScreen: React.FC = () => {
     );
   }
 
+  const latencyPageSize = 5;
+  const latencyTotalPages = Math.max(1, Math.ceil(reversedLatency.length / latencyPageSize));
+  const safeLatencyPage = Math.min(Math.max(1, latencyPage), latencyTotalPages);
+  const pagedLatency = reversedLatency.slice(
+    (safeLatencyPage - 1) * latencyPageSize,
+    safeLatencyPage * latencyPageSize
+  );
+
+  const dims = report?.dimensions ?? [];
+  const modulePageSize = 4;
+  const moduleTotalPages = Math.max(1, Math.ceil(dims.length / modulePageSize));
+  const safeModulePage = Math.min(Math.max(1, modulePage), moduleTotalPages);
+  const pagedModules = dims.slice(
+    (safeModulePage - 1) * modulePageSize,
+    safeModulePage * modulePageSize
+  );
+
+  const activeExecLogs = job.logs.length > 0 ? job.logs : (report?.logs ?? []);
+  const logPageSize = 8;
+  const logTotalPages = Math.max(1, Math.ceil(activeExecLogs.length / logPageSize));
+  const safeLogPage = Math.min(Math.max(1, logPage), logTotalPages);
+  const pagedExecLogs = activeExecLogs.slice(
+    (safeLogPage - 1) * logPageSize,
+    safeLogPage * logPageSize
+  );
+
+  const testPageSize = 6;
+  const testTotalPages = Math.max(1, Math.ceil(filteredTests.length / testPageSize));
+  const safeTestPage = Math.min(Math.max(1, testPage), testTotalPages);
+  const pagedTests = filteredTests.slice(
+    (safeTestPage - 1) * testPageSize,
+    safeTestPage * testPageSize
+  );
+
+  const findingPageSize = 5;
+  const findingTotalPages = Math.max(1, Math.ceil(filteredFindings.length / findingPageSize));
+  const safeFindingPage = Math.min(Math.max(1, findingPage), findingTotalPages);
+  const pagedFindings = filteredFindings.slice(
+    (safeFindingPage - 1) * findingPageSize,
+    safeFindingPage * findingPageSize
+  );
+
+  const reportSections = report?.reportSections ?? [];
+  const reportSecPageSize = 4;
+  const reportSecTotalPages = Math.max(1, Math.ceil(reportSections.length / reportSecPageSize));
+  const safeReportSecPage = Math.min(Math.max(1, reportSecPage), reportSecTotalPages);
+  const pagedReportSections = reportSections.slice(
+    (safeReportSecPage - 1) * reportSecPageSize,
+    safeReportSecPage * reportSecPageSize
+  );
+
+  const historyPageSize = 6;
+  const historyTotalPages = Math.max(1, Math.ceil(history.length / historyPageSize));
+  const safeHistoryPage = Math.min(Math.max(1, historyPage), historyTotalPages);
+  const pagedHistory = history.slice(
+    (safeHistoryPage - 1) * historyPageSize,
+    safeHistoryPage * historyPageSize
+  );
+
   return (
-    <div className="space-y-4 rounded-2xl border border-slate-800 bg-[#0B1220] p-3.5 text-slate-100 sm:p-5">
+    <div className="space-y-3 rounded-2xl border border-slate-800 bg-[#0B1220] p-3.5 text-slate-100 sm:p-4">
       {/* Top Enterprise Header */}
       <div className="flex flex-col gap-3 border-b border-slate-800 pb-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">
@@ -1023,7 +1094,7 @@ export const SystemAuditEngineScreen: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="font-mono-num divide-y divide-slate-800/70">
-                    {[...latencySamples].reverse().slice(0, 15).map((s) => {
+                    {pagedLatency.map((s) => {
                       const evalText = !s.ok
                         ? s.error || 'Gagal'
                         : s.apiRttMs <= 100
@@ -1057,6 +1128,14 @@ export const SystemAuditEngineScreen: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              <PaginationBar
+                className="mt-3"
+                currentPage={safeLatencyPage}
+                totalItems={reversedLatency.length}
+                pageSize={latencyPageSize}
+                onPageChange={setLatencyPage}
+                itemLabel="sampel"
+              />
             </div>
           )}
         </div>
@@ -1064,50 +1143,84 @@ export const SystemAuditEngineScreen: React.FC = () => {
 
       {/* 2. AUDIT MODULE EXPLORER */}
       {activeTab === 'modules' && report && (
-        <div className="grid gap-3 md:grid-cols-2">
-          {report.dimensions.map((d) => {
-            const st = STATUS_STYLE[d.status];
-            return (
-              <div key={d.dimension} className="rounded-xl border border-slate-800 bg-[#111A2E] p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-bold text-white">{d.label}</div>
-                    <div className="mt-0.5 text-[11px] text-slate-400">
-                      Bobot {Math.round(d.weight * 100)}% · Coverage {d.coveragePercent}% · {d.findingsCount} findings
+        <div className="space-y-3">
+          <div className="grid gap-3 md:grid-cols-2">
+            {pagedModules.map((d) => {
+              const st = STATUS_STYLE[d.status];
+              return (
+                <div key={d.dimension} className="rounded-xl border border-slate-800 bg-[#111A2E] p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-bold text-white">{d.label}</div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">
+                        Bobot {Math.round(d.weight * 100)}% · Coverage {d.coveragePercent}% · {d.findingsCount} findings
+                      </div>
+                    </div>
+                    <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${st.cls}`}>{st.label}</span>
+                  </div>
+                  <div className="mt-3 flex items-baseline justify-between">
+                    <div className="font-mono-num text-2xl font-extrabold text-white">
+                      {d.score !== null ? `${d.score}/100` : 'N/A'}
+                    </div>
+                    <div className="font-mono-num text-xs text-slate-400">
+                      PASS {d.passedChecks} · FAIL {d.failedChecks} · WARN {d.warningChecks} · BLOCKED {d.blockedChecks}
                     </div>
                   </div>
-                  <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${st.cls}`}>{st.label}</span>
-                </div>
-                <div className="mt-3 flex items-baseline justify-between">
-                  <div className="font-mono-num text-2xl font-extrabold text-white">
-                    {d.score !== null ? `${d.score}/100` : 'N/A'}
+                  <p className="mt-2 text-xs text-slate-300">{d.summary}</p>
+                  <div className="mt-3 flex items-center justify-between border-t border-slate-800 pt-2.5 text-[11px] text-slate-400">
+                    <span className="font-mono-num">Durasi: {d.durationMs} ms</span>
+                    <button
+                      type="button"
+                      disabled={job.status === 'RUNNING'}
+                      onClick={() => void startAudit({ modules: [d.dimension] })}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:border-sky-500/50 disabled:opacity-50"
+                    >
+                      <Play className="h-3 w-3" /> Run Module
+                    </button>
                   </div>
-                  <div className="font-mono-num text-xs text-slate-400">
-                    PASS {d.passedChecks} · FAIL {d.failedChecks} · WARN {d.warningChecks} · BLOCKED {d.blockedChecks}
-                  </div>
                 </div>
-                <p className="mt-2 text-xs text-slate-300">{d.summary}</p>
-                <div className="mt-3 flex items-center justify-between border-t border-slate-800 pt-2.5 text-[11px] text-slate-400">
-                  <span className="font-mono-num">Durasi: {d.durationMs} ms</span>
-                  <button
-                    type="button"
-                    disabled={job.status === 'RUNNING'}
-                    onClick={() => void startAudit({ modules: [d.dimension] })}
-                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:border-sky-500/50 disabled:opacity-50"
-                  >
-                    <Play className="h-3 w-3" /> Run Module
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
+          <PaginationBar
+            currentPage={safeModulePage}
+            totalItems={dims.length}
+            pageSize={modulePageSize}
+            onPageChange={setModulePage}
+            itemLabel="modul"
+          />
         </div>
       )}
 
       {/* 3. TEST EXECUTION CENTER */}
       {activeTab === 'execution' && (
-        <div className="space-y-4">
-          <div className="grid gap-3 rounded-xl border border-slate-800 bg-[#111A2E] p-4 md:grid-cols-3">
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-1 rounded-xl border border-slate-800 bg-[#0F172A] p-1">
+            <button
+              type="button"
+              onClick={() => setExecSubTab('CONFIG_LOGS')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                execSubTab === 'CONFIG_LOGS' ? 'bg-[#1E293B] text-[#F5C744]' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Konfigurasi &amp; Live Log ({activeExecLogs.length})
+            </button>
+            {report && (
+              <button
+                type="button"
+                onClick={() => setExecSubTab('TESTS')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  execSubTab === 'TESTS' ? 'bg-[#1E293B] text-[#F5C744]' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Test Case Execution Log ({filteredTests.length})
+              </button>
+            )}
+          </div>
+
+          {execSubTab === 'CONFIG_LOGS' && (
+          <>
+          <div className="grid gap-3 rounded-xl border border-slate-800 bg-[#111A2E] p-3.5 md:grid-cols-3">
             <div>
               <label className="mb-1 block text-[11px] font-semibold text-slate-400">Target Repository Path</label>
               <input
@@ -1140,7 +1253,7 @@ export const SystemAuditEngineScreen: React.FC = () => {
                 <option value="production">Production (Stress Load Safely Blocked)</option>
               </select>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-3">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 md:col-span-3">
               <label className="flex items-center gap-2 text-xs text-slate-300">
                 <input
                   type="checkbox"
@@ -1149,7 +1262,7 @@ export const SystemAuditEngineScreen: React.FC = () => {
                 />
                 Tangkap screenshot viewport 390px & 1440px via Chromium
               </label>
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap gap-1.5">
                 {dimensionsMeta.map((dim) => (
                   <button
                     key={dim.id}
@@ -1165,16 +1278,16 @@ export const SystemAuditEngineScreen: React.FC = () => {
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-[#070B14] p-4">
+          <div className="rounded-xl border border-slate-800 bg-[#070B14] p-3.5">
             <div className="mb-2 flex items-center justify-between text-xs font-bold text-slate-300">
               <span className="flex items-center gap-1.5">
                 <Terminal className="h-4 w-4 text-sky-400" />
-                Live Execution Logs ({job.logs.length || report?.logs.length || 0})
+                Live Execution Logs ({activeExecLogs.length})
               </span>
               <span className="font-mono-num text-[11px] text-slate-400">{job.currentPhase}</span>
             </div>
-            <div className="max-h-64 space-y-1 overflow-y-auto font-mono text-[11px]">
-              {(job.logs.length > 0 ? job.logs : report?.logs ?? []).map((log, i) => (
+            <div className="space-y-1 font-mono text-[11px]">
+              {pagedExecLogs.map((log, i) => (
                 <div key={i} className="flex gap-2">
                   <span className="shrink-0 text-slate-500">{new Date(log.timestamp).toLocaleTimeString('id-ID')}</span>
                   <span
@@ -1193,19 +1306,34 @@ export const SystemAuditEngineScreen: React.FC = () => {
                   <span className="text-slate-200">{log.message}</span>
                 </div>
               ))}
-              {job.logs.length === 0 && !(report?.logs.length) && (
+              {activeExecLogs.length === 0 && (
                 <div className="text-slate-500">Belum ada log eksekusi. Tekan Start Full Audit untuk memulai.</div>
               )}
             </div>
+            {activeExecLogs.length > 0 && (
+              <PaginationBar
+                className="mt-2.5"
+                currentPage={safeLogPage}
+                totalItems={activeExecLogs.length}
+                pageSize={logPageSize}
+                onPageChange={setLogPage}
+                itemLabel="log"
+              />
+            )}
           </div>
+          </>
+          )}
 
-          {report && (
+          {execSubTab === 'TESTS' && report && (
             <div className="rounded-xl border border-slate-800 bg-[#111A2E] p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-white">Test Case Execution Log ({filteredTests.length})</h2>
                 <select
                   value={testDimFilter}
-                  onChange={(e) => setTestDimFilter(e.target.value as 'ALL' | AuditDimensionId)}
+                  onChange={(e) => {
+                    setTestDimFilter(e.target.value as 'ALL' | AuditDimensionId);
+                    setTestPage(1);
+                  }}
                   className="rounded-lg border border-slate-700 bg-[#0B1220] px-2.5 py-1 text-xs text-slate-200"
                 >
                   <option value="ALL">Semua Dimensi</option>
@@ -1228,7 +1356,7 @@ export const SystemAuditEngineScreen: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {filteredTests.map((t) => {
+                    {pagedTests.map((t) => {
                       const st = STATUS_STYLE[t.status];
                       return (
                         <tr key={t.testId} className="hover:bg-slate-800/30">
@@ -1245,6 +1373,14 @@ export const SystemAuditEngineScreen: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              <PaginationBar
+                className="mt-3"
+                currentPage={safeTestPage}
+                totalItems={filteredTests.length}
+                pageSize={testPageSize}
+                onPageChange={setTestPage}
+                itemLabel="test case"
+              />
             </div>
           )}
         </div>
@@ -1259,7 +1395,10 @@ export const SystemAuditEngineScreen: React.FC = () => {
                 <button
                   key={f}
                   type="button"
-                  onClick={() => setFindingFilter(f)}
+                  onClick={() => {
+                    setFindingFilter(f);
+                    setFindingPage(1);
+                  }}
                   className={`rounded px-2.5 py-1 text-[11px] font-bold ${
                     findingFilter === f ? 'bg-[#1E293B] text-[#F5C744]' : 'text-slate-400 hover:text-slate-200'
                   }`}
@@ -1280,7 +1419,7 @@ export const SystemAuditEngineScreen: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-2">
-              {filteredFindings.map((f) => {
+              {pagedFindings.map((f) => {
                 const open = Boolean(expandedFindingIds[f.findingId]);
                 return (
                   <div key={f.findingId} className="rounded-xl border border-slate-800 bg-[#111A2E]">
@@ -1346,6 +1485,13 @@ export const SystemAuditEngineScreen: React.FC = () => {
                   </div>
                 );
               })}
+              <PaginationBar
+                currentPage={safeFindingPage}
+                totalItems={filteredFindings.length}
+                pageSize={findingPageSize}
+                onPageChange={setFindingPage}
+                itemLabel="temuan"
+              />
             </div>
           )}
         </div>
@@ -1535,77 +1681,105 @@ export const SystemAuditEngineScreen: React.FC = () => {
 
       {/* 7. INTELLIGENCE & 18-SECTION REPORT */}
       {activeTab === 'intelligence' && report && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap gap-1 rounded-xl border border-slate-800 bg-[#0F172A] p-1">
-            {report.dimensions.map((d) => (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex gap-1 rounded-xl border border-slate-800 bg-[#0F172A] p-1">
               <button
-                key={d.dimension}
                 type="button"
-                onClick={() => setSelectedIntelDim(d.dimension)}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
-                  selectedIntelDim === d.dimension
-                    ? 'bg-[#1E293B] text-[#F5C744]'
-                    : 'text-slate-400 hover:text-slate-200'
+                onClick={() => setIntelSubTab('AI_DIM')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  intelSubTab === 'AI_DIM' ? 'bg-[#1E293B] text-[#F5C744]' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {d.label}
+                Intelligence per Dimensi
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setIntelSubTab('REPORT_18')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  intelSubTab === 'REPORT_18' ? 'bg-[#1E293B] text-[#F5C744]' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                18-Section Audit Report ({report.reportSections.length})
+              </button>
+            </div>
           </div>
 
-          {activeIntel && (
-            <div className="space-y-3 rounded-xl border border-slate-800 bg-[#111A2E] p-4 text-xs">
-              <h2 className="text-sm font-bold text-white">
-                Automated Audit Intelligence — {activeIntel.dimensionLabel}
-              </h2>
-              <div className="grid gap-3 md:grid-cols-2">
-                <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
-                  <div className="font-bold text-sky-400">A. Descriptive Analysis</div>
-                  <p className="mt-1 text-slate-300">{activeIntel.descriptiveAnalysis}</p>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
-                  <div className="font-bold text-amber-300">B. Diagnostic Analysis</div>
-                  <p className="mt-1 text-slate-300">{activeIntel.diagnosticAnalysis}</p>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
-                  <div className="font-bold text-rose-300">C. Impact Analysis</div>
-                  <ul className="mt-1 space-y-1 text-slate-300">
-                    <li>UX: {activeIntel.impactAnalysis.endUserExperience}</li>
-                    <li>Security: {activeIntel.impactAnalysis.security}</li>
-                    <li>Data Integrity: {activeIntel.impactAnalysis.dataIntegrity}</li>
-                  </ul>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
-                  <div className="font-bold text-emerald-400">D. Prescriptive Analysis</div>
-                  <p className="mt-1 text-slate-300">{activeIntel.prescriptiveAnalysis.summary}</p>
-                  <ul className="mt-1 list-disc pl-4 text-slate-400">
-                    {activeIntel.prescriptiveAnalysis.executionOrder.map((step, i) => (
-                      <li key={i}>{step}</li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-2 font-bold text-white">E. Strategic Recommendations</div>
-                <div className="grid gap-2 md:grid-cols-2">
-                  {activeIntel.strategicRecommendations.map((opt) => (
-                    <div key={opt.tier} className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
-                      <div className="font-bold text-[#F5C744]">{opt.tier}</div>
-                      <div className="mt-0.5 font-semibold text-white">{opt.title}</div>
-                      <p className="mt-1 text-slate-400">{opt.description}</p>
-                      <div className="mt-1 text-[11px] text-slate-500">Kapan dipakai: {opt.whenToUse}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
+          {intelSubTab === 'AI_DIM' && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-1 rounded-xl border border-slate-800 bg-[#0F172A] p-1">
+              {report.dimensions.map((d) => (
+                <button
+                  key={d.dimension}
+                  type="button"
+                  onClick={() => setSelectedIntelDim(d.dimension)}
+                  className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
+                    selectedIntelDim === d.dimension
+                      ? 'bg-[#1E293B] text-[#F5C744]'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
             </div>
+
+            {activeIntel && (
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-[#111A2E] p-4 text-xs">
+                <h2 className="text-sm font-bold text-white">
+                  Automated Audit Intelligence — {activeIntel.dimensionLabel}
+                </h2>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
+                    <div className="font-bold text-sky-400">A. Descriptive Analysis</div>
+                    <p className="mt-1 text-slate-300">{activeIntel.descriptiveAnalysis}</p>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
+                    <div className="font-bold text-amber-300">B. Diagnostic Analysis</div>
+                    <p className="mt-1 text-slate-300">{activeIntel.diagnosticAnalysis}</p>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
+                    <div className="font-bold text-rose-300">C. Impact Analysis</div>
+                    <ul className="mt-1 space-y-1 text-slate-300">
+                      <li>UX: {activeIntel.impactAnalysis.endUserExperience}</li>
+                      <li>Security: {activeIntel.impactAnalysis.security}</li>
+                      <li>Data Integrity: {activeIntel.impactAnalysis.dataIntegrity}</li>
+                    </ul>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
+                    <div className="font-bold text-emerald-400">D. Prescriptive Analysis</div>
+                    <p className="mt-1 text-slate-300">{activeIntel.prescriptiveAnalysis.summary}</p>
+                    <ul className="mt-1 list-disc pl-4 text-slate-400">
+                      {activeIntel.prescriptiveAnalysis.executionOrder.map((step, i) => (
+                        <li key={i}>{step}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-2 font-bold text-white">E. Strategic Recommendations</div>
+                  <div className="grid gap-2 md:grid-cols-2">
+                    {activeIntel.strategicRecommendations.map((opt) => (
+                      <div key={opt.tier} className="rounded-lg border border-slate-800 bg-[#0B1220] p-3">
+                        <div className="font-bold text-[#F5C744]">{opt.tier}</div>
+                        <div className="mt-0.5 font-semibold text-white">{opt.title}</div>
+                        <p className="mt-1 text-slate-400">{opt.description}</p>
+                        <div className="mt-1 text-[11px] text-slate-500">Kapan dipakai: {opt.whenToUse}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
           )}
 
-          <div className="rounded-xl border border-slate-800 bg-[#111A2E] p-4">
-            <h2 className="mb-3 text-sm font-bold text-white">18-Section Independent Audit Report</h2>
+          {intelSubTab === 'REPORT_18' && (
+          <div className="space-y-3 rounded-xl border border-slate-800 bg-[#111A2E] p-4">
+            <h2 className="text-sm font-bold text-white">18-Section Independent Audit Report</h2>
             <div className="grid gap-2.5 md:grid-cols-2">
-              {report.reportSections.map((sec) => (
+              {pagedReportSections.map((sec) => (
                 <div key={sec.number} className="rounded-lg border border-slate-800 bg-[#0B1220] p-3 text-xs">
                   <div className="font-bold text-white">
                     {sec.number}. {sec.title}
@@ -1619,7 +1793,15 @@ export const SystemAuditEngineScreen: React.FC = () => {
                 </div>
               ))}
             </div>
+            <PaginationBar
+              currentPage={safeReportSecPage}
+              totalItems={reportSections.length}
+              pageSize={reportSecPageSize}
+              onPageChange={setReportSecPage}
+              itemLabel="bagian"
+            />
           </div>
+          )}
         </div>
       )}
 
@@ -1667,6 +1849,7 @@ export const SystemAuditEngineScreen: React.FC = () => {
             {history.length === 0 ? (
               <p className="text-xs text-slate-400">Belum ada riwayat audit tersimpan.</p>
             ) : (
+              <>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
@@ -1681,7 +1864,7 @@ export const SystemAuditEngineScreen: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {history.map((h) => (
+                    {pagedHistory.map((h) => (
                       <tr key={h.auditId} className={report?.auditId === h.auditId ? 'bg-slate-800/40' : ''}>
                         <td className="font-mono-num py-2 pr-3 font-semibold text-sky-300">{h.auditId}</td>
                         <td className="py-2 pr-3 text-slate-400">{new Date(h.createdAt).toLocaleString('id-ID')}</td>
@@ -1705,6 +1888,15 @@ export const SystemAuditEngineScreen: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              <PaginationBar
+                className="mt-3"
+                currentPage={safeHistoryPage}
+                totalItems={history.length}
+                pageSize={historyPageSize}
+                onPageChange={setHistoryPage}
+                itemLabel="riwayat"
+              />
+              </>
             )}
           </div>
         </div>

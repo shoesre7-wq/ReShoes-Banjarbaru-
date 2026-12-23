@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { CalendarRange, Download, FileSpreadsheet, FileText, Layers, Printer } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
+  PaginationBar,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
@@ -31,6 +33,8 @@ import {
 export const ReportsScreen: React.FC = () => {
   const { state, activeMember, isManager, showToast } = useReShoes();
   const [periodMonth, setPeriodMonth] = useState(currentPeriodMonth());
+  const [activeTab, setActiveTab] = useState<'PERIODIC' | 'DETAIL'>('PERIODIC');
+  const [detailPage, setDetailPage] = useState(1);
   const [previewType, setPreviewType] = useState<ReportType | null>(null);
   const [periodicPreview, setPeriodicPreview] = useState<OperationalReportPeriod | null>(null);
   const [renderTimestamp] = useState(() => Date.now());
@@ -82,8 +86,9 @@ export const ReportsScreen: React.FC = () => {
         shoes: state.shoes,
         assignments: state.assignments,
         qcInspections: state.qcInspections,
+        earnings: state.earnings,
       }),
-    [periodMonth, state.orders, state.shoes, state.assignments, state.qcInspections]
+    [periodMonth, state.orders, state.shoes, state.assignments, state.qcInspections, state.earnings]
   );
 
   if (!isManager) {
@@ -335,15 +340,27 @@ export const ReportsScreen: React.FC = () => {
     }
   };
 
+  const reportTypes = Object.keys(REPORT_TYPE_META) as ReportType[];
+  const detailPageSize = 6;
+  const detailTotalPages = Math.max(1, Math.ceil(reportTypes.length / detailPageSize));
+  const safeDetailPage = Math.min(Math.max(1, detailPage), detailTotalPages);
+  const pagedReportTypes = reportTypes.slice(
+    (safeDetailPage - 1) * detailPageSize,
+    safeDetailPage * detailPageSize
+  );
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Pusat Laporan Operasional & Cetak PDF"
         subtitle="Laporan Bisnis Periodik (Harian, Mingguan, Bulanan) serta 7 laporan detail workshop siap PDF"
         action={
           <select
             value={periodMonth}
-            onChange={(e) => setPeriodMonth(e.target.value)}
+            onChange={(e) => {
+              setPeriodMonth(e.target.value);
+              setDetailPage(1);
+            }}
             className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs font-semibold"
           >
             {monthOptions.map((m) => (
@@ -355,170 +372,197 @@ export const ReportsScreen: React.FC = () => {
         }
       />
 
-      {/* Periodic Business Reports (Daily / Weekly / Monthly) */}
-      <ReShoesCard className="space-y-3">
-        <div className="flex items-center gap-2">
-          <CalendarRange className="h-4 w-4 text-[var(--brand-gold)]" />
-          <div>
-            <h3 className="text-sm font-extrabold">Laporan Bisnis Periodik ReShoes Banjarbaru (Print-Ready PDF)</h3>
-            <p className="text-xs text-[var(--text-secondary)]">
-              Ringkasan terpadu Retail vs Mitra B2B, Kas Diterima, Revenue Diakui, HPP, SLA, Waiting Queue, dan Narasi 4-Layer.
-            </p>
-          </div>
-        </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {(['DAILY', 'WEEKLY', 'MONTHLY'] as OperationalReportPeriod[]).map((p) => (
-            <div
-              key={p}
-              className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3"
-            >
+      <CompactTabBar
+        ariaLabel="Kategori laporan operasional"
+        tabs={[
+          { id: 'PERIODIC', label: 'Laporan Periodik & Ekspor Sepatu' },
+          { id: 'DETAIL', label: 'Laporan Detail Workshop', count: reportTypes.length },
+        ]}
+        activeTab={activeTab}
+        onChange={setActiveTab}
+      />
+
+      {activeTab === 'PERIODIC' && (
+        <div className="space-y-3">
+          {/* Periodic Business Reports (Daily / Weekly / Monthly) */}
+          <ReShoesCard className="space-y-2.5">
+            <div className="flex items-center gap-2">
+              <CalendarRange className="h-4 w-4 text-[var(--brand-gold)]" />
               <div>
-                <div className="text-sm font-extrabold">{OPERATIONAL_PERIOD_LABELS[p]}</div>
-                <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                  {p === 'DAILY'
-                    ? 'Ringkasan aktivitas masuk, selesai QC, kas hari ini, dan antrean kritis.'
-                    : p === 'WEEKLY'
-                      ? 'Performa 7 hari berjalan, SLA tim, dan bottleneck tahapan mingguan.'
-                      : 'Rekap bulanan lengkap Retail + Mitra B2B, profit kotor, & produktivitas.'}
+                <h3 className="text-sm font-extrabold">Laporan Bisnis Periodik ReShoes Banjarbaru (Print-Ready PDF)</h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Ringkasan terpadu Retail vs Mitra B2B, Kas Diterima, Revenue Diakui, HPP, SLA, Waiting Queue, dan Narasi 4-Layer.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setPeriodicPreview(p)}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)]"
-              >
-                <Printer className="h-3.5 w-3.5" />
-                Cetak {OPERATIONAL_PERIOD_LABELS[p]}
-              </button>
             </div>
-          ))}
-        </div>
-      </ReShoesCard>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {(['DAILY', 'WEEKLY', 'MONTHLY'] as OperationalReportPeriod[]).map((p) => (
+                <div
+                  key={p}
+                  className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3"
+                >
+                  <div>
+                    <div className="text-sm font-extrabold">{OPERATIONAL_PERIOD_LABELS[p]}</div>
+                    <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {p === 'DAILY'
+                        ? 'Ringkasan aktivitas masuk, selesai QC, kas hari ini, dan antrean kritis.'
+                        : p === 'WEEKLY'
+                          ? 'Performa 7 hari berjalan, SLA tim, dan bottleneck tahapan mingguan.'
+                          : 'Rekap bulanan lengkap Retail + Mitra B2B, profit kotor, & produktivitas.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPeriodicPreview(p)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)]"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    Cetak {OPERATIONAL_PERIOD_LABELS[p]}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </ReShoesCard>
 
-      {/* Monthly Per-Shoe & Per-Stage Technician Breakdown Export */}
-      <ReShoesCard className="space-y-3 border-[var(--primary)]/25">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-          <div className="flex items-start gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--primary-tint)]/35 text-[var(--primary)]">
-              <Layers className="h-4 w-4" />
+          {/* Monthly Per-Shoe & Per-Stage Technician Breakdown Export */}
+          <ReShoesCard className="space-y-2.5 border-[var(--primary)]/25">
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
+              <div className="flex items-start gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--primary-tint)]/35 text-[var(--primary)]">
+                  <Layers className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold">
+                    Ekspor PDF Pengerjaan Tiap Pasang Sepatu &amp; Tahapan ({formatPeriodMonthLabel(periodMonth)})
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    Menampilkan detail lengkap setiap pasang sepatu di bulan terpilih, teknisi yang terlibat, hingga rincian tahapan kerja &amp; QC.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap shrink-0 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = exportMonthlyShoeProductionPdf({
+                      monthKey: periodMonth,
+                      orders: state.orders,
+                      shoes: state.shoes,
+                      assignments: state.assignments,
+                      qcInspections: state.qcInspections,
+                      earnings: state.earnings,
+                      shopName: state.settings.shopName || 'ReShoes Banjarbaru',
+                      generatedBy: activeMember?.displayName || 'Owner / Admin',
+                    });
+                    showToast(
+                      `PDF Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap • Total Upah ${formatRupiah(res.totalWageRp)}).`,
+                      'success'
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Ekspor PDF Pengerjaan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = exportMonthlyShoeProductionExcel({
+                      monthKey: periodMonth,
+                      orders: state.orders,
+                      shoes: state.shoes,
+                      assignments: state.assignments,
+                      qcInspections: state.qcInspections,
+                      earnings: state.earnings,
+                    });
+                    showToast(
+                      `Excel Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap).`,
+                      'success'
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  Excel (.xls)
+                </button>
+              </div>
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold">
-                Ekspor PDF Pengerjaan Tiap Pasang Sepatu &amp; Tahapan ({formatPeriodMonthLabel(periodMonth)})
-              </h3>
-              <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                Menampilkan detail lengkap setiap pasang sepatu di bulan terpilih, siapa saja teknisi yang terlibat, hingga rincian tiap tahapan kerja &amp; QC per teknisi.
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap shrink-0 gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                const res = exportMonthlyShoeProductionPdf({
-                  monthKey: periodMonth,
-                  orders: state.orders,
-                  shoes: state.shoes,
-                  assignments: state.assignments,
-                  qcInspections: state.qcInspections,
-                  shopName: state.settings.shopName || 'ReShoes Banjarbaru',
-                  generatedBy: activeMember?.displayName || 'Owner / Admin',
-                });
-                showToast(
-                  `PDF Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap).`,
-                  'success'
-                );
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Ekspor PDF Pengerjaan
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const res = exportMonthlyShoeProductionExcel({
-                  monthKey: periodMonth,
-                  orders: state.orders,
-                  shoes: state.shoes,
-                  assignments: state.assignments,
-                  qcInspections: state.qcInspections,
-                });
-                showToast(
-                  `Excel Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap).`,
-                  'success'
-                );
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              Excel (.xls)
-            </button>
-          </div>
-        </div>
 
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Sepatu Bulan Ini</div>
-            <div className="font-mono-num text-sm font-extrabold">
-              {monthlyShoeReport.totalShoes} psg{' '}
-              <span className="text-[11px] font-semibold text-[var(--success)]">
-                ({monthlyShoeReport.completedShoes} selesai)
-              </span>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Sepatu Bulan Ini</div>
+                <div className="font-mono-num text-sm font-extrabold">
+                  {monthlyShoeReport.totalShoes} psg{' '}
+                  <span className="text-[11px] font-semibold text-[var(--success)]">
+                    ({monthlyShoeReport.completedShoes} selesai)
+                  </span>
+                </div>
+              </div>
+              <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Order Terkait</div>
+                <div className="font-mono-num text-sm font-extrabold">{monthlyShoeReport.totalOrders} order</div>
+              </div>
+              <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Total Tahapan</div>
+                <div className="font-mono-num text-sm font-extrabold">
+                  {monthlyShoeReport.completedStages} / {monthlyShoeReport.totalStages} lulus
+                </div>
+              </div>
+              <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Teknisi Terlibat</div>
+                <div className="font-mono-num text-sm font-extrabold">{monthlyShoeReport.technicianSummary.length} teknisi</div>
+              </div>
             </div>
-          </div>
-          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Order Terkait</div>
-            <div className="font-mono-num text-sm font-extrabold">{monthlyShoeReport.totalOrders} order</div>
-          </div>
-          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Total Tahapan</div>
-            <div className="font-mono-num text-sm font-extrabold">
-              {monthlyShoeReport.completedStages} / {monthlyShoeReport.totalStages} lulus
-            </div>
-          </div>
-          <div className="rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Teknisi Terlibat</div>
-            <div className="font-mono-num text-sm font-extrabold">{monthlyShoeReport.technicianSummary.length} teknisi</div>
-          </div>
-        </div>
 
-        {monthlyShoeReport.technicianSummary.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="font-bold text-[var(--text-secondary)]">Kontribusi Tim:</span>
-            {monthlyShoeReport.technicianSummary.map((t) => (
-              <span
-                key={t.technicianName}
-                className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-0.5 font-semibold"
-              >
-                {t.technicianName}: <strong className="font-mono-num">{t.stagesCount} tahap</strong> ({t.shoesCount} psg)
-              </span>
+            {monthlyShoeReport.technicianSummary.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="font-bold text-[var(--text-secondary)]">Kontribusi Tim:</span>
+                {monthlyShoeReport.technicianSummary.map((t) => (
+                  <span
+                    key={t.technicianName}
+                    className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-0.5 font-semibold"
+                  >
+                    {t.technicianName}: <strong className="font-mono-num">{t.stagesCount} tahap</strong> ({t.shoesCount} psg)
+                  </span>
+                ))}
+              </div>
+            )}
+          </ReShoesCard>
+        </div>
+      )}
+
+      {activeTab === 'DETAIL' && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {pagedReportTypes.map((rt) => (
+              <ReShoesCard key={rt} className="flex flex-col justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <FileText className="h-4 w-4 text-[var(--primary)]" />
+                    <h3 className="text-sm font-extrabold">{REPORT_TYPE_META[rt].title}</h3>
+                  </div>
+                  <p className="mt-1 text-xs text-[var(--text-secondary)]">{REPORT_TYPE_META[rt].subtitle}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewType(rt)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)]"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  Pratinjau & Cetak PDF
+                </button>
+              </ReShoesCard>
             ))}
           </div>
-        )}
-      </ReShoesCard>
-
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-        {(Object.keys(REPORT_TYPE_META) as ReportType[]).map((rt) => (
-          <ReShoesCard key={rt} className="flex flex-col justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <FileText className="h-4 w-4 text-[var(--primary)]" />
-                <h3 className="text-sm font-extrabold">{REPORT_TYPE_META[rt].title}</h3>
-              </div>
-              <p className="mt-1 text-xs text-[var(--text-secondary)]">{REPORT_TYPE_META[rt].subtitle}</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setPreviewType(rt)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)]"
-            >
-              <Printer className="h-3.5 w-3.5" />
-              Pratinjau & Cetak PDF
-            </button>
-          </ReShoesCard>
-        ))}
-      </div>
+          <PaginationBar
+            currentPage={safeDetailPage}
+            totalItems={reportTypes.length}
+            pageSize={detailPageSize}
+            onPageChange={setDetailPage}
+            itemLabel="laporan"
+          />
+        </div>
+      )}
 
       <PrintableDocumentModal
         open={Boolean(previewType)}

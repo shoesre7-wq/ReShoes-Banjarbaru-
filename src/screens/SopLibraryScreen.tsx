@@ -18,6 +18,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { PaginationBar } from '../components/SharedComponents';
 import { useReShoes } from '../store/ReShoesContext';
 import type {
   AppRole,
@@ -119,6 +120,7 @@ export const SopLibraryScreen: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<SopDocumentCategory | 'ALL'>('ALL');
   const [roleFilter, setRoleFilter] = useState<'ALL' | 'MY_ROLE' | AppRole>('ALL');
+  const [docPage, setDocPage] = useState(1);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -346,22 +348,30 @@ export const SopLibraryScreen: React.FC = () => {
     }
   };
 
+  const docPageSize = 5;
+  const docTotalPages = Math.max(1, Math.ceil(filteredDocuments.length / docPageSize));
+  const safeDocPage = Math.min(Math.max(1, docPage), docTotalPages);
+  const pagedDocuments = filteredDocuments.slice(
+    (safeDocPage - 1) * docPageSize,
+    safeDocPage * docPageSize
+  );
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {/* Header Bar */}
-      <div className="flex flex-col gap-3 rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-2.5 rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
             <BookOpen className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
             <span>Dokumen Standar Operasional · Semua Role</span>
           </div>
-          <h1 className="mt-1 text-xl font-bold tracking-tight text-[var(--text-primary)]">
+          <h1 className="mt-0.5 text-lg font-bold tracking-tight text-[var(--text-primary)] sm:text-xl">
             SOP Perusahaan (Google Drive)
           </h1>
           <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-            Pusat dokumen SOP berbasis Google Drive yang dapat ditambahkan, diperbarui, dihapus, dan dibaca langsung oleh seluruh tim (Owner, Admin, QC Inspector, dan Teknisi).
+            Pusat dokumen SOP berbasis Google Drive untuk seluruh tim (Owner, Admin, QC Inspector, dan Teknisi).
           </p>
-          <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-secondary)] tabular-nums">
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-secondary)] tabular-nums">
             <span>
               <strong className="font-semibold text-[var(--text-primary)]">{summaryStats.total}</strong> Dokumen SOP
             </span>
@@ -379,7 +389,7 @@ export const SopLibraryScreen: React.FC = () => {
         <button
           type="button"
           onClick={openCreateModal}
-          className="inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2.5 text-xs font-bold text-[var(--text-inverted)] transition hover:opacity-90"
+          className="inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)] transition hover:opacity-90"
         >
           <Plus className="h-4 w-4" />
           <span>Tambah SOP</span>
@@ -387,21 +397,27 @@ export const SopLibraryScreen: React.FC = () => {
       </div>
 
       {/* Filter & Search Toolbar */}
-      <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-tertiary)]" />
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setDocPage(1);
+              }}
               placeholder="Cari judul SOP, kode (mis. SOP-OPS-01), kategori, ringkasan, atau penyusun..."
               className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] py-2 pl-9 pr-9 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--primary)] focus:outline-none"
             />
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
+                onClick={() => {
+                  setSearchQuery('');
+                  setDocPage(1);
+                }}
                 aria-label="Hapus pencarian"
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
               >
@@ -417,7 +433,10 @@ export const SopLibraryScreen: React.FC = () => {
             <select
               id="sop-role-filter"
               value={roleFilter}
-              onChange={(e) => setRoleFilter(e.target.value as 'ALL' | 'MY_ROLE' | AppRole)}
+              onChange={(e) => {
+                setRoleFilter(e.target.value as 'ALL' | 'MY_ROLE' | AppRole);
+                setDocPage(1);
+              }}
               className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--primary)] focus:outline-none"
             >
               <option value="ALL">Semua Dokumen</option>
@@ -431,10 +450,13 @@ export const SopLibraryScreen: React.FC = () => {
         </div>
 
         {/* Category Filter Tabs */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-default)] pt-3">
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-default)] pt-2.5">
           <button
             type="button"
-            onClick={() => setCategoryFilter('ALL')}
+            onClick={() => {
+              setCategoryFilter('ALL');
+              setDocPage(1);
+            }}
             className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
               categoryFilter === 'ALL'
                 ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
@@ -450,7 +472,10 @@ export const SopLibraryScreen: React.FC = () => {
               <button
                 key={cat}
                 type="button"
-                onClick={() => setCategoryFilter(cat)}
+                onClick={() => {
+                  setCategoryFilter(cat);
+                  setDocPage(1);
+                }}
                 className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition tabular-nums ${
                   active
                     ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
@@ -495,6 +520,7 @@ export const SopLibraryScreen: React.FC = () => {
                   setSearchQuery('');
                   setCategoryFilter('ALL');
                   setRoleFilter('ALL');
+                  setDocPage(1);
                 }}
                 className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] hover:opacity-90"
               >
@@ -504,10 +530,10 @@ export const SopLibraryScreen: React.FC = () => {
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[380px_minmax(0,1fr)] lg:items-start">
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-[360px_minmax(0,1fr)] lg:items-start">
           {/* Left Panel: Document Directory */}
           <div className="overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
-            <div className="flex items-center justify-between border-b border-[var(--border-default)] px-4 py-3">
+            <div className="flex items-center justify-between border-b border-[var(--border-default)] px-4 py-2.5">
               <span className="text-xs font-bold text-[var(--text-primary)]">
                 Daftar Dokumen SOP
               </span>
@@ -516,8 +542,8 @@ export const SopLibraryScreen: React.FC = () => {
               </span>
             </div>
 
-            <div className="max-h-[720px] divide-y divide-[var(--border-default)] overflow-y-auto">
-              {filteredDocuments.map((doc) => {
+            <div className="divide-y divide-[var(--border-default)]">
+              {pagedDocuments.map((doc) => {
                 const isSelected = selectedDoc?.id === doc.id;
                 return (
                   <button
@@ -527,7 +553,7 @@ export const SopLibraryScreen: React.FC = () => {
                       setSelectedDocId(doc.id);
                       setPreviewNonce(0);
                     }}
-                    className={`block w-full px-4 py-3.5 text-left transition ${
+                    className={`block w-full px-4 py-3 text-left transition ${
                       isSelected
                         ? 'bg-[var(--surface-secondary)]'
                         : 'bg-transparent hover:bg-[var(--surface-secondary)]/60'
@@ -544,7 +570,7 @@ export const SopLibraryScreen: React.FC = () => {
                         </span>
                         <div className="min-w-0">
                           <div
-                            className={`line-clamp-2 text-sm leading-snug ${
+                            className={`line-clamp-2 text-xs leading-snug sm:text-sm ${
                               isSelected
                                 ? 'font-bold text-[var(--text-primary)]'
                                 : 'font-semibold text-[var(--text-primary)]'
@@ -560,11 +586,11 @@ export const SopLibraryScreen: React.FC = () => {
                             <span>{doc.version}</span>
                           </div>
                           {doc.summary && (
-                            <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                            <p className="mt-1 line-clamp-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
                               {doc.summary}
                             </p>
                           )}
-                          <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-tertiary)]">
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-[var(--text-tertiary)]">
                             <span>{formatTargetRolesLabel(doc.targetRoles)}</span>
                             <span>·</span>
                             <span>Diperbarui {doc.updatedByName}</span>
@@ -578,13 +604,21 @@ export const SopLibraryScreen: React.FC = () => {
                 );
               })}
             </div>
+            <PaginationBar
+              className="rounded-none border-x-0 border-b-0 border-t border-[var(--border-default)]"
+              currentPage={safeDocPage}
+              totalItems={filteredDocuments.length}
+              pageSize={docPageSize}
+              onPageChange={setDocPage}
+              itemLabel="dokumen"
+            />
           </div>
 
           {/* Right Panel: Inline Google Drive Reader & Details */}
           {selectedDoc && (
             <div className="overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
               {/* Document Header & Actions */}
-              <div className="border-b border-[var(--border-default)] p-5">
+              <div className="border-b border-[var(--border-default)] p-4">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text-secondary)] tabular-nums">
@@ -714,7 +748,7 @@ export const SopLibraryScreen: React.FC = () => {
                     title={`Pratinjau SOP: ${selectedDoc.title}`}
                     referrerPolicy="no-referrer"
                     allow="autoplay"
-                    className="h-[520px] w-full border-0 lg:h-[640px]"
+                    className="h-[440px] w-full border-0 lg:h-[500px]"
                   />
                 ) : (
                   <div className="flex h-[320px] flex-col items-center justify-center p-6 text-center">

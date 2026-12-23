@@ -15,11 +15,13 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   FilterChipRow,
   KpiMetricCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   ResponsiveDataView,
   ResponsiveSvgChart,
@@ -160,6 +162,12 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<FinancialSubTab>('CASHFLOW');
   const [opexCatFilter, setOpexCatFilter] = useState<string>('ALL');
+  const [cashTxPage, setCashTxPage] = useState(1);
+  const [budgetPage, setBudgetPage] = useState(1);
+  const [anomalyPage, setAnomalyPage] = useState(1);
+  const [opexPage, setOpexPage] = useState(1);
+  const [matrixPage, setMatrixPage] = useState(1);
+  const [otherEntryPage, setOtherEntryPage] = useState(1);
 
   // Cash modals
   const [accountModalOpen, setAccountModalOpen] = useState(false);
@@ -323,36 +331,45 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
     { id: 'MATRIX_SIMULATOR', label: 'Kuadran & Simulator' },
   ];
 
+  const paginateItems = <T,>(items: T[], page: number, size: number) => {
+    const safePage = Math.min(Math.max(1, page), Math.max(1, Math.ceil(items.length / size)));
+    return {
+      safePage,
+      rows: items.slice((safePage - 1) * size, safePage * size),
+    };
+  };
+
+  const pagedCashTx = paginateItems(cashTransactions, cashTxPage, 6);
+  const pagedBudgets = paginateItems(budgetVariances, budgetPage, 6);
+  const pagedAnomalies = paginateItems(anomalyAlerts, anomalyPage, 6);
+  const pagedOpex = paginateItems(periodOpexList, opexPage, 6);
+  const pagedMatrix = paginateItems(analytics.serviceProfitability, matrixPage, 6);
+  const pagedOther = paginateItems(periodOtherList, otherEntryPage, 5);
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap gap-1.5">
-        {subTabs.map((t) => {
-          const active = subTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setSubTab(t.id)}
-              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors ${
-                active
-                  ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
-                  : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
-              }`}
-            >
-              <span>{t.label}</span>
-              {t.badge !== undefined && t.badge > 0 && (
-                <span className="font-mono-num rounded bg-[var(--error-bg)] px-1.5 py-px text-[10px] font-extrabold text-[var(--error)]">
-                  {t.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+    <div className="space-y-3">
+      <CompactTabBar
+        tabs={subTabs.map((t) => ({
+          id: t.id,
+          label: t.label,
+          count: t.badge !== undefined && t.badge > 0 ? t.badge : undefined,
+        }))}
+        activeTab={subTab}
+        onChange={(next) => {
+          setSubTab(next);
+          setCashTxPage(1);
+          setBudgetPage(1);
+          setAnomalyPage(1);
+          setOpexPage(1);
+          setMatrixPage(1);
+          setOtherEntryPage(1);
+        }}
+        ariaLabel="Sub-menu keuangan owner"
+      />
 
       {/* SUBTAB 1: CASH FLOW */}
       {subTab === 'CASHFLOW' && (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="grid flex-1 grid-cols-2 gap-3 lg:grid-cols-4">
               <KpiMetricCard title="Saldo Awal Kas" value={formatRupiah(cashFlow.openingCashRp)} accent="neutral" />
@@ -476,8 +493,8 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
               {cashTransactions.length === 0 ? (
                 <p className="text-[var(--text-muted)]">Belum ada mutasi kas manual (setoran modal, prive, atau penyesuaian).</p>
               ) : (
-                <div className="max-h-56 space-y-2 overflow-y-auto">
-                  {cashTransactions.slice(0, 20).map((tx) => (
+                <div className="space-y-2">
+                  {pagedCashTx.rows.map((tx) => (
                     <div
                       key={tx.id}
                       className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
@@ -498,6 +515,15 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
                       </span>
                     </div>
                   ))}
+                  {cashTransactions.length > 6 && (
+                    <PaginationBar
+                      currentPage={pagedCashTx.safePage}
+                      totalItems={cashTransactions.length}
+                      pageSize={6}
+                      onPageChange={setCashTxPage}
+                      itemLabel="mutasi"
+                    />
+                  )}
                 </div>
               )}
             </ReShoesCard>
@@ -673,8 +699,9 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
               }
             />
           ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {budgetVariances.map((bv) => {
+            <>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {pagedBudgets.rows.map((bv) => {
                 const isLockedOrApproved = bv.budget.status === 'APPROVED' || bv.budget.status === 'LOCKED';
                 return (
                   <ReShoesCard key={bv.budget.id} className="space-y-2.5 text-xs">
@@ -759,7 +786,17 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
                   </ReShoesCard>
                 );
               })}
-            </div>
+              </div>
+              {budgetVariances.length > 6 && (
+                <PaginationBar
+                  currentPage={pagedBudgets.safePage}
+                  totalItems={budgetVariances.length}
+                  pageSize={6}
+                  onPageChange={setBudgetPage}
+                  itemLabel="anggaran"
+                />
+              )}
+            </>
           )}
         </div>
       )}
@@ -854,7 +891,7 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
             />
           ) : (
             <div className="space-y-2.5">
-              {anomalyAlerts.map((a) => (
+              {pagedAnomalies.rows.map((a) => (
                 <ReShoesCard key={a.id} className="space-y-2 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-0.5">
@@ -891,6 +928,15 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
                   </div>
                 </ReShoesCard>
               ))}
+              {anomalyAlerts.length > 6 && (
+                <PaginationBar
+                  currentPage={pagedAnomalies.safePage}
+                  totalItems={anomalyAlerts.length}
+                  pageSize={6}
+                  onPageChange={setAnomalyPage}
+                  itemLabel="temuan"
+                />
+              )}
             </div>
           )}
         </div>
@@ -1030,7 +1076,7 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
                 </p>
               ) : (
                 <div className="space-y-2">
-                  {periodOtherList.map((e) => (
+                  {pagedOther.rows.map((e) => (
                     <div
                       key={e.id}
                       className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-secondary)] p-2.5"
@@ -1053,6 +1099,15 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
                       </div>
                     </div>
                   ))}
+                  {periodOtherList.length > 5 && (
+                    <PaginationBar
+                      currentPage={pagedOther.safePage}
+                      totalItems={periodOtherList.length}
+                      pageSize={5}
+                      onPageChange={setOtherEntryPage}
+                      itemLabel="pos"
+                    />
+                  )}
                 </div>
               )}
             </ReShoesCard>
@@ -1085,7 +1140,10 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
               ...OPEX_CATEGORIES.map((c) => ({ value: c.code, label: c.label })),
             ]}
             selected={opexCatFilter}
-            onSelect={setOpexCatFilter}
+            onSelect={(val) => {
+              setOpexCatFilter(val);
+              setOpexPage(1);
+            }}
           />
 
           {periodOpexList.length === 0 ? (
@@ -1103,8 +1161,9 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
               }
             />
           ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {periodOpexList.map((op) => {
+            <>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {pagedOpex.rows.map((op) => {
                 const badge = getStatusToneAndLabel(op.status);
                 return (
                   <ReShoesCard key={op.id} className="space-y-2.5 text-xs">
@@ -1162,7 +1221,17 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
                   </ReShoesCard>
                 );
               })}
-            </div>
+              </div>
+              {periodOpexList.length > 6 && (
+                <PaginationBar
+                  currentPage={pagedOpex.safePage}
+                  totalItems={periodOpexList.length}
+                  pageSize={6}
+                  onPageChange={setOpexPage}
+                  itemLabel="OPEX"
+                />
+              )}
+            </>
           )}
         </div>
       )}
@@ -1212,7 +1281,7 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
 
       {/* SUBTAB 9: MATRIX & SIMULATOR */}
       {subTab === 'MATRIX_SIMULATOR' && (
-        <div className="space-y-5">
+        <div className="space-y-3">
           <ReShoesCard className="space-y-3 text-xs">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -1280,52 +1349,63 @@ export const CommandCenterFinancialPanel: React.FC<FinancialPanelProps> = ({
                 subtitle="Profitabilitas per layanan terhitung otomatis setelah order sepatu selesai tahap QC akhir."
               />
             ) : (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {analytics.serviceProfitability.map((svc) => (
-                  <ReShoesCard key={svc.serviceName} className="space-y-2 text-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-extrabold">{svc.serviceName}</div>
-                        <div className="text-[11px] text-[var(--text-muted)]">
-                          {svc.completedPairs} pasang • Rata-rata {formatRupiah(svc.avgPricePerPairRp ?? 0)}
+              <>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {pagedMatrix.rows.map((svc) => (
+                    <ReShoesCard key={svc.serviceName} className="space-y-2 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-extrabold">{svc.serviceName}</div>
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            {svc.completedPairs} pasang • Rata-rata {formatRupiah(svc.avgPricePerPairRp ?? 0)}
+                          </div>
+                        </div>
+                        <StatusBadge
+                          label={SERVICE_QUADRANT_META[svc.quadrant].label}
+                          tone={
+                            svc.quadrant === 'SCALE_UP'
+                              ? 'success'
+                              : svc.quadrant === 'OPTIMIZE_PRICE'
+                                ? 'warning'
+                                : svc.quadrant === 'PROMOTE_UPSELL'
+                                  ? 'info'
+                                  : 'error'
+                          }
+                        />
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--surface-secondary)] p-2.5 text-center">
+                        <div>
+                          <div className="text-[10px] text-[var(--text-muted)]">Revenue</div>
+                          <div className="font-mono-num font-bold">{formatRupiah(svc.revenueRp)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-[var(--text-muted)]">Biaya</div>
+                          <div className="font-mono-num font-bold">{formatRupiah(svc.materialCostRp + svc.laborCostRp)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-[var(--text-muted)]">Margin</div>
+                          <div className="font-mono-num font-extrabold text-[var(--success)]">
+                            {formatPercentOrNa(svc.contributionMarginPct)}
+                          </div>
                         </div>
                       </div>
-                      <StatusBadge
-                        label={SERVICE_QUADRANT_META[svc.quadrant].label}
-                        tone={
-                          svc.quadrant === 'SCALE_UP'
-                            ? 'success'
-                            : svc.quadrant === 'OPTIMIZE_PRICE'
-                              ? 'warning'
-                              : svc.quadrant === 'PROMOTE_UPSELL'
-                                ? 'info'
-                                : 'error'
-                        }
-                      />
-                    </div>
-                    <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--surface-secondary)] p-2.5 text-center">
-                      <div>
-                        <div className="text-[10px] text-[var(--text-muted)]">Revenue</div>
-                        <div className="font-mono-num font-bold">{formatRupiah(svc.revenueRp)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] text-[var(--text-muted)]">Biaya</div>
-                        <div className="font-mono-num font-bold">{formatRupiah(svc.materialCostRp + svc.laborCostRp)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] text-[var(--text-muted)]">Margin</div>
-                        <div className="font-mono-num font-extrabold text-[var(--success)]">
-                          {formatPercentOrNa(svc.contributionMarginPct)}
-                        </div>
-                      </div>
-                    </div>
-                    <p className="text-[var(--text-secondary)]">
-                      <span className="font-bold">{SERVICE_QUADRANT_META[svc.quadrant].strategy}: </span>
-                      {svc.recommendation}
-                    </p>
-                  </ReShoesCard>
-                ))}
-              </div>
+                      <p className="text-[var(--text-secondary)]">
+                        <span className="font-bold">{SERVICE_QUADRANT_META[svc.quadrant].strategy}: </span>
+                        {svc.recommendation}
+                      </p>
+                    </ReShoesCard>
+                  ))}
+                </div>
+                {analytics.serviceProfitability.length > 6 && (
+                  <PaginationBar
+                    currentPage={pagedMatrix.safePage}
+                    totalItems={analytics.serviceProfitability.length}
+                    pageSize={6}
+                    onPageChange={setMatrixPage}
+                    itemLabel="layanan"
+                  />
+                )}
+              </>
             )}
           </div>
         </div>

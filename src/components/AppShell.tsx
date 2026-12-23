@@ -27,8 +27,10 @@ import {
   Menu,
   Moon,
   Package,
+  Plus,
   Printer,
   RefreshCw,
+  Repeat,
   Search,
   ShieldCheck,
   ShoppingBag,
@@ -53,7 +55,21 @@ import { formatCompactNotificationTime } from '../utils/formatters';
 import { PWAInstallButton } from './PWAInstall';
 import { QuickAttendanceFab } from './QuickAttendanceFab';
 import { ModuleSystemInfoBanner } from './VisionMissionSystemShowcase';
-import { registerNativeBackHandler } from '../utils/nativeMotion';
+import { registerNativeBackHandler, triggerNativeHaptic } from '../utils/nativeMotion';
+import {
+  BluetoothPulseButton,
+  CheckMorph,
+  LocationPinPulse,
+  LongPressAccountTrigger,
+  MorphToggle,
+  NotificationBellButton,
+} from './InteractiveUiEffects';
+import {
+  connectThermalBluetooth,
+  disconnectThermalPrinter,
+  getThermalCapabilities,
+  useThermalPrinterStatus,
+} from '../services/thermalPrinter';
 
 interface NavEntry {
   id: AppScreenId;
@@ -124,19 +140,43 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     markNotificationsRead,
     setAppearanceMode,
     logout,
+    showToast,
     toasts,
     dismissToast,
   } = useReShoes();
 
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [centerMenuOpen, setCenterMenuOpen] = useState(false);
+  const [accountSwitchModalOpen, setAccountSwitchModalOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [notifAlertEnabled, setNotifAlertEnabled] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== 'undefined'
+        ? localStorage.getItem('reshoes_notif_alert_v1') !== '0'
+        : true;
+    } catch {
+      return true;
+    }
+  });
   const [ownerSwitchOpen, setOwnerSwitchOpen] = useState(false);
   const [switchingUser, setSwitchingUser] = useState(false);
+  const [btToggleBusy, setBtToggleBusy] = useState(false);
   const [navSearch, setNavSearch] = useState('');
 
+  const thermalStatus = useThermalPrinterStatus();
+  const thermalCaps = useMemo(() => getThermalCapabilities(), []);
+
   useEffect(() => {
-    if (!mobileDrawerOpen && !notifOpen && !ownerSwitchOpen) return;
+    if (!mobileDrawerOpen && !notifOpen && !ownerSwitchOpen && !centerMenuOpen && !accountSwitchModalOpen) return;
     return registerNativeBackHandler(() => {
+      if (accountSwitchModalOpen) {
+        setAccountSwitchModalOpen(false);
+        return true;
+      }
+      if (centerMenuOpen) {
+        setCenterMenuOpen(false);
+        return true;
+      }
       if (mobileDrawerOpen) {
         setMobileDrawerOpen(false);
         return true;
@@ -151,7 +191,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       }
       return false;
     });
-  }, [mobileDrawerOpen, notifOpen, ownerSwitchOpen]);
+  }, [mobileDrawerOpen, notifOpen, ownerSwitchOpen, centerMenuOpen, accountSwitchModalOpen]);
   const [navFocusMode, setNavFocusMode] = useState<boolean>(() => {
     try {
       const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(NAV_FOCUS_MODE_STORAGE_KEY) : null;
@@ -183,7 +223,54 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     await switchToMember(targetId);
     setSwitchingUser(false);
     setOwnerSwitchOpen(false);
+    setAccountSwitchModalOpen(false);
+    setCenterMenuOpen(false);
     setMobileDrawerOpen(false);
+  };
+
+  const toggleNotifAlert = () => {
+    setNotifAlertEnabled((prev) => {
+      const next = !prev;
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('reshoes_notif_alert_v1', next ? '1' : '0');
+        }
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  };
+
+  const handleBluetoothQuickToggle = async () => {
+    if (thermalStatus.connected) {
+      setBtToggleBusy(true);
+      try {
+        await disconnectThermalPrinter();
+        showToast('Koneksi printer Bluetooth diputus.', 'info');
+      } finally {
+        setBtToggleBusy(false);
+      }
+      return;
+    }
+    if (thermalCaps.androidBluetooth || !thermalCaps.bluetooth) {
+      setCenterMenuOpen(false);
+      navigate('pos_printer_wa');
+      showToast('Pilih printer Bluetooth ter-pair pada layar Printer Thermal.', 'info');
+      return;
+    }
+    setBtToggleBusy(true);
+    try {
+      const res = await connectThermalBluetooth();
+      showToast(
+        res.ok
+          ? `Terhubung ke ${res.deviceName ?? 'Printer Bluetooth Thermal'}`
+          : res.error || 'Gagal menghubungkan printer Bluetooth.',
+        res.ok ? 'success' : 'error'
+      );
+    } finally {
+      setBtToggleBusy(false);
+    }
   };
 
   const { readyQueueCount, pendingQcCount, activeTaskCount } = useMemo(() => {
@@ -236,20 +323,20 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     Boolean(state.kasDapurSettings?.technicianCanViewSummary) ||
     Boolean(state.kasDapurSettings?.technicianCanSubmitRequest);
 
-  const primaryBottomTabs: Array<NavEntry & { isMenuTrigger?: boolean }> = isManager
+  const primaryBottomTabs: Array<NavEntry & { isCenterMenu?: boolean }> = isManager
     ? [
         { id: 'dashboard', label: 'Beranda', icon: <Home className="h-[18px] w-[18px]" /> },
         { id: 'orders', label: 'Order', icon: <ShoppingBag className="h-[18px] w-[18px]" /> },
+        { id: 'dashboard', label: 'Aksi', icon: <Plus className="h-5 w-5" />, isCenterMenu: true },
         { id: 'production_queue', label: 'Antrean', icon: <Workflow className="h-[18px] w-[18px]" />, badge: readyQueueCount },
         { id: 'qc', label: 'QC', icon: <CheckCircle2 className="h-[18px] w-[18px]" />, badge: pendingQcCount },
-        { id: 'dashboard', label: 'Menu', icon: <Menu className="h-[18px] w-[18px]" />, isMenuTrigger: true },
       ]
     : [
         { id: 'dashboard', label: 'Beranda', icon: <Home className="h-[18px] w-[18px]" /> },
         { id: 'production_queue', label: 'Antrean', icon: <Workflow className="h-[18px] w-[18px]" />, badge: readyQueueCount },
+        { id: 'dashboard', label: 'Aksi', icon: <Plus className="h-5 w-5" />, isCenterMenu: true },
         { id: 'tasks', label: 'Tugas', icon: <ClipboardList className="h-[18px] w-[18px]" />, badge: activeTaskCount },
         { id: 'absensi_saya', label: 'Absen', icon: <MapPin className="h-[18px] w-[18px]" /> },
-        { id: 'dashboard', label: 'Menu', icon: <Menu className="h-[18px] w-[18px]" />, isMenuTrigger: true },
       ];
 
   const navGroups: NavGroup[] = useMemo(() => {
@@ -424,6 +511,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const navigate = (id: AppScreenId) => {
     setCurrentScreen(id);
     setMobileDrawerOpen(false);
+    setCenterMenuOpen(false);
     const parentGroup = navGroups.find((g) => g.items.some((i) => i.id === id));
     if (parentGroup && !openGroups[parentGroup.key]) {
       setOpenGroups((prev) => ({ ...prev, [parentGroup.key]: true }));
@@ -625,17 +713,61 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
           <div className="border-t border-[var(--border-default)] p-3">
             <PWAInstallButton variant="sidebar" />
-            <div className="mb-2.5 flex items-center justify-between rounded-xl bg-[var(--surface-secondary)] px-3 py-2">
-              <div className="min-w-0">
-                <div className="truncate text-xs font-bold">{activeMember?.displayName}</div>
-                <div className="text-[11px] text-[var(--text-muted)]">
-                  {activeMember ? `${APP_ROLE_LABELS[activeMember.role]} • ${activeMember.slotCode}` : ''}
-                </div>
-              </div>
+            <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-secondary)] px-2.5 py-2">
+              <LongPressAccountTrigger
+                onLongPress={() => setAccountSwitchModalOpen(true)}
+                onTap={() => setAccountSwitchModalOpen(true)}
+                title="Tekan & tahan atau klik untuk ganti akun cepat"
+                className="flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left transition-opacity hover:opacity-90"
+              >
+                {({ pressing, progress }) => {
+                  const r = 15;
+                  const c = 2 * Math.PI * r;
+                  const dashOffset = c * (1 - progress);
+                  return (
+                    <>
+                      <span className="relative flex h-9 w-9 shrink-0 items-center justify-center">
+                        <svg className="absolute inset-0 h-full w-full -rotate-90" viewBox="0 0 36 36">
+                          <circle
+                            cx="18"
+                            cy="18"
+                            r={r}
+                            fill="none"
+                            stroke="var(--border-default)"
+                            strokeWidth="2"
+                          />
+                          {pressing && (
+                            <circle
+                              cx="18"
+                              cy="18"
+                              r={r}
+                              fill="none"
+                              stroke="var(--brand-gold)"
+                              strokeWidth="2.5"
+                              strokeDasharray={c}
+                              strokeDashoffset={dashOffset}
+                              strokeLinecap="round"
+                            />
+                          )}
+                        </svg>
+                        <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--primary)] text-[11px] font-extrabold text-[var(--text-inverted)]">
+                          {(activeMember?.displayName || 'U').slice(0, 1).toUpperCase()}
+                        </span>
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-bold">{activeMember?.displayName}</div>
+                        <div className="truncate text-[10px] text-[var(--text-muted)]">
+                          {activeMember ? `${APP_ROLE_LABELS[activeMember.role]} • Tahan untuk switch` : ''}
+                        </div>
+                      </div>
+                    </>
+                  );
+                }}
+              </LongPressAccountTrigger>
               <button
                 type="button"
                 onClick={logout}
-                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--error)]"
+                className="shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--error)]"
                 title="Keluar sesi"
               >
                 <LogOut className="h-4 w-4" />
@@ -870,24 +1002,57 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 </button>
               )}
 
-              {/* In-App Notification Center Trigger */}
+              {/* Long-Press Account Switcher Trigger (All Users) */}
+              <LongPressAccountTrigger
+                onLongPress={() => setAccountSwitchModalOpen(true)}
+                onTap={() => setAccountSwitchModalOpen(true)}
+                title="Tekan & tahan untuk ganti akun ala long-press switch"
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px] font-bold text-[var(--text-primary)] hover:border-[var(--brand-gold)]/55"
+              >
+                {({ pressing, progress }) => {
+                  const r = 11;
+                  const c = 2 * Math.PI * r;
+                  return (
+                    <>
+                      <span className="relative flex h-6 w-6 shrink-0 items-center justify-center">
+                        <svg className="absolute inset-0 h-full w-full -rotate-90" viewBox="0 0 28 28">
+                          <circle cx="14" cy="14" r={r} fill="none" stroke="var(--border-default)" strokeWidth="1.8" />
+                          {pressing && (
+                            <circle
+                              cx="14"
+                              cy="14"
+                              r={r}
+                              fill="none"
+                              stroke="var(--brand-gold)"
+                              strokeWidth="2.4"
+                              strokeDasharray={c}
+                              strokeDashoffset={c * (1 - progress)}
+                              strokeLinecap="round"
+                            />
+                          )}
+                        </svg>
+                        <span className="flex h-4.5 w-4.5 items-center justify-center rounded-full bg-[var(--brand-gold)] text-[9px] font-extrabold text-[#031827]">
+                          {(activeMember?.displayName || 'U').slice(0, 1).toUpperCase()}
+                        </span>
+                      </span>
+                      <span className="hidden max-w-[78px] truncate sm:inline">{activeMember?.displayName}</span>
+                      <Repeat className="h-3 w-3 text-[var(--text-muted)]" />
+                    </>
+                  );
+                }}
+              </LongPressAccountTrigger>
+
+              {/* In-App Notification Center Trigger (Animated Swing Bell) */}
               <div className="relative">
-                <button
-                  type="button"
+                <NotificationBellButton
+                  unreadCount={unreadNotificationCount}
+                  open={notifOpen}
+                  muted={!notifAlertEnabled}
                   onClick={() => setNotifOpen((prev) => !prev)}
-                  className="relative rounded-xl border border-[var(--border-default)] p-2 text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]"
-                  aria-label="Notifikasi produksi"
-                >
-                  <Bell className="h-4 w-4" />
-                  {unreadNotificationCount > 0 && (
-                    <span className="font-mono-num absolute -right-1.5 -top-1.5 rounded-full bg-[var(--error)] px-1.5 text-[10px] font-extrabold text-white">
-                      {unreadNotificationCount}
-                    </span>
-                  )}
-                </button>
+                />
 
                 {notifOpen && (
-                  <div className="absolute right-0 top-11 z-50 w-80 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl sm:w-[360px]">
+                  <div className="rn-center-sheet-enter absolute right-0 top-11 z-50 w-80 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] shadow-2xl sm:w-[360px]">
                     <div className="flex items-center justify-between border-b border-[var(--border-default)] px-3 py-2">
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-extrabold">Notifikasi</span>
@@ -916,6 +1081,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                           <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
+                    </div>
+
+                    <div className="border-b border-[var(--divider-subtle)] px-3 py-2">
+                      <MorphToggle
+                        compact
+                        checked={notifAlertEnabled}
+                        onToggle={toggleNotifAlert}
+                        label="Lonceng & Lencana Notifikasi"
+                        sublabel={notifAlertEnabled ? 'Aktif berayun saat ada info baru' : 'Mode senyap sementara'}
+                        icon={<Bell className="h-3.5 w-3.5 text-[var(--brand-gold)]" />}
+                        accent="gold"
+                      />
                     </div>
 
                     <div className="max-h-80 divide-y divide-[var(--divider-subtle)] overflow-y-auto">
@@ -1015,8 +1192,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           )}
 
           <main
-            className={`mx-auto w-full max-w-7xl flex-1 px-2.5 pt-2.5 sm:px-4 sm:pt-4 lg:px-6 lg:pt-5 ${
-              currentScreen === 'dashboard' ? 'pb-36 lg:pb-24' : 'pb-20 lg:pb-8'
+            className={`mx-auto w-full max-w-7xl flex-1 px-2.5 pt-2.5 sm:px-4 sm:pt-3.5 lg:px-5 lg:pt-4 ${
+              currentScreen === 'dashboard' ? 'pb-24 lg:pb-10' : 'pb-20 lg:pb-6'
             }`}
           >
             {currentScreen !== 'company_vision_mission' && (
@@ -1030,14 +1207,301 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
           <QuickAttendanceFab />
 
-          <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 border-t border-[var(--border-default)] bg-[var(--surface-primary)]/95 pb-[max(0.25rem,env(safe-area-inset-bottom))] pt-1 shadow-[0_-4px_16px_rgba(0,0,0,0.06)] backdrop-blur-md lg:hidden">
-            {primaryBottomTabs.map((tab) => {
-              const active = tab.isMenuTrigger ? mobileDrawerOpen : currentScreen === tab.id;
+          {/* Centre Button Menu Overlay (Mobile Quick Launcher & Hardware Toggles) */}
+          {centerMenuOpen && (
+            <div className="no-print fixed inset-0 z-40 flex flex-col justify-end lg:hidden">
+              <div
+                className="rn-backdrop-enter fixed inset-0 bg-black/50 backdrop-blur-[2px]"
+                onClick={() => setCenterMenuOpen(false)}
+              />
+              <div className="rn-center-sheet-enter relative z-10 mx-2.5 mb-[calc(4.75rem+env(safe-area-inset-bottom))] rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3.5 shadow-2xl">
+                <div className="mb-3 flex items-center justify-between border-b border-[var(--divider-subtle)] pb-2.5">
+                  <div>
+                    <div className="text-xs font-extrabold text-[var(--text-primary)]">
+                      Menu Cepat &amp; Kontrol Perangkat
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)]">
+                      Akses kilat tombol tengah, Bluetooth, GPS, notifikasi &amp; ganti akun
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCenterMenuOpen(false)}
+                    className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--border-default)] text-[var(--text-muted)] hover:bg-[var(--surface-secondary)]"
+                    aria-label="Tutup menu tengah"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {/* Live Interactive Toggles Row */}
+                <div className="rn-center-item space-y-2">
+                  <BluetoothPulseButton
+                    compact
+                    connected={thermalStatus.connected}
+                    busy={btToggleBusy}
+                    label={
+                      thermalStatus.connected
+                        ? `BT Aktif: ${thermalStatus.deviceName ?? 'Thermal'}`
+                        : 'Bluetooth Thermal Pulse'
+                    }
+                    sublabel={
+                      thermalStatus.connected
+                        ? 'Ketuk untuk putuskan koneksi printer'
+                        : 'Ketuk untuk sambungkan / buka pengaturan BT'
+                    }
+                    onClick={() => void handleBluetoothQuickToggle()}
+                  />
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerNativeHaptic('light');
+                        navigate('absensi_saya');
+                      }}
+                      className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/70 px-2.5 py-2 text-left hover:border-emerald-500/50"
+                    >
+                      <LocationPinPulse ready size="sm" />
+                      <div className="min-w-0">
+                        <div className="truncate text-[11px] font-extrabold text-[var(--text-primary)]">
+                          Lokasi GPS
+                        </div>
+                        <div className="truncate text-[10px] text-[var(--text-muted)]">Absen &amp; Pin</div>
+                      </div>
+                    </button>
+
+                    <LongPressAccountTrigger
+                      onLongPress={() => {
+                        setCenterMenuOpen(false);
+                        setAccountSwitchModalOpen(true);
+                      }}
+                      onTap={() => {
+                        setCenterMenuOpen(false);
+                        setAccountSwitchModalOpen(true);
+                      }}
+                      className="flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/70 px-2.5 py-2 text-left hover:border-[var(--brand-gold)]/50"
+                    >
+                      {({ pressing, progress }) => (
+                        <>
+                          <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--brand-gold)]/20 text-[var(--brand-gold)]">
+                            {pressing && (
+                              <span
+                                className="absolute inset-0 rounded-xl border-2 border-[var(--brand-gold)]"
+                                style={{ opacity: 0.35 + progress * 0.65 }}
+                              />
+                            )}
+                            <Repeat className="h-4 w-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate text-[11px] font-extrabold text-[var(--text-primary)]">
+                              Ganti Akun
+                            </div>
+                            <div className="truncate text-[10px] text-[var(--text-muted)]">
+                              {activeMember?.displayName}
+                            </div>
+                          </div>
+                        </>
+                      )}
+                    </LongPressAccountTrigger>
+                  </div>
+
+                  <MorphToggle
+                    compact
+                    checked={notifAlertEnabled}
+                    onToggle={toggleNotifAlert}
+                    label="Notifikasi Lonceng Aktif"
+                    sublabel={
+                      unreadNotificationCount > 0
+                        ? `${unreadNotificationCount} info produksi belum dibaca`
+                        : 'Cek Morph aktif pada status siaga'
+                    }
+                    icon={<Bell className="h-3.5 w-3.5 text-[var(--brand-gold)]" />}
+                    accent="gold"
+                  />
+                </div>
+
+                {/* Quick Navigation Grid */}
+                <div className="mt-3 grid grid-cols-3 gap-2 border-t border-[var(--divider-subtle)] pt-3">
+                  {(
+                    [
+                      ...(isManager
+                        ? [
+                            { id: 'orders' as AppScreenId, label: 'Order POS', icon: <ShoppingBag className="h-4 w-4 text-[var(--brand-gold)]" /> },
+                            { id: 'pos_printer_wa' as AppScreenId, label: 'Printer BT', icon: <Printer className="h-4 w-4 text-sky-400" /> },
+                          ]
+                        : [
+                            { id: 'tasks' as AppScreenId, label: 'Tugas Saya', icon: <ClipboardList className="h-4 w-4 text-[var(--brand-gold)]" /> },
+                            { id: 'waiting_list' as AppScreenId, label: 'Waiting List', icon: <ListChecks className="h-4 w-4 text-sky-400" /> },
+                          ]),
+                      { id: 'system_architecture' as AppScreenId, label: 'Alur & ERD', icon: <GitBranch className="h-4 w-4 text-emerald-400" /> },
+                    ] as Array<{ id: AppScreenId; label: string; icon: React.ReactNode }>
+                  ).map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      style={{ animationDelay: `${idx * 45}ms` }}
+                      onClick={() => navigate(item.id)}
+                      className="rn-center-item flex flex-col items-center justify-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/70 px-2 py-2.5 text-center hover:border-[var(--primary)]"
+                    >
+                      {item.icon}
+                      <span className="text-[11px] font-bold text-[var(--text-primary)]">{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Long-Press Account Switcher Modal (Instagram-style Quick Switch Sheet) */}
+          {accountSwitchModalOpen && (
+            <div className="no-print fixed inset-0 z-50 flex items-end justify-center sm:items-center">
+              <div
+                className="rn-backdrop-enter fixed inset-0 bg-black/55 backdrop-blur-[2px]"
+                onClick={() => setAccountSwitchModalOpen(false)}
+              />
+              <div className="rn-sheet-enter relative z-10 w-full max-w-md rounded-t-3xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4 shadow-2xl sm:rounded-2xl">
+                <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-[var(--border-strong)] sm:hidden" />
+                <div className="flex items-center justify-between border-b border-[var(--divider-subtle)] pb-2.5">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-[var(--text-primary)]">
+                      Ganti Akun Cepat (Long-Press Switch)
+                    </h3>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      {isOwnerSession
+                        ? 'Akses Owner aktif: ketuk akun mana saja untuk langsung berpindah peran'
+                        : 'Pilih akun aktif atau ganti ke akun Gmail lain'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAccountSwitchModalOpen(false)}
+                    className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-secondary)]"
+                    aria-label="Tutup ganti akun"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {isOwnerSession && activeMember?.role !== 'OWNER' && (
+                  <button
+                    type="button"
+                    disabled={switchingUser}
+                    onClick={async () => {
+                      setSwitchingUser(true);
+                      await returnToOwner();
+                      setSwitchingUser(false);
+                      setAccountSwitchModalOpen(false);
+                    }}
+                    className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand-gold)] px-3.5 py-2.5 text-xs font-extrabold text-[#031827]"
+                  >
+                    <Crown className="h-4 w-4" />
+                    Kembali ke Akun Owner Utama
+                  </button>
+                )}
+
+                <div className="mt-3 max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+                  {state.members
+                    .filter((m) => m.active || m.id === activeMember?.id)
+                    .map((m) => {
+                      const isCurrent = m.id === activeMember?.id;
+                      const canInstantSwitch = isOwnerSession && !isCurrent;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          disabled={switchingUser || (!canInstantSwitch && !isCurrent)}
+                          onClick={() => {
+                            if (canInstantSwitch) {
+                              void handleOwnerSwitch(m.id);
+                            }
+                          }}
+                          className={`flex w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                            isCurrent
+                              ? 'border-[var(--brand-gold)]/55 bg-[var(--primary-tint)]/35'
+                              : canInstantSwitch
+                                ? 'border-[var(--border-default)] bg-[var(--surface-secondary)]/60 hover:border-[var(--primary)]'
+                                : 'border-[var(--border-default)] bg-[var(--surface-secondary)]/35 opacity-80'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--primary)] text-xs font-extrabold text-[var(--text-inverted)]">
+                              {m.displayName.slice(0, 1).toUpperCase()}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="truncate text-xs font-extrabold text-[var(--text-primary)]">
+                                {m.displayName}
+                              </div>
+                              <div className="truncate text-[10px] text-[var(--text-muted)]">
+                                {APP_ROLE_LABELS[m.role]} · {m.email}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {!isCurrent && canInstantSwitch && (
+                              <span className="rounded-lg bg-[var(--surface-primary)] px-2 py-1 text-[10px] font-bold text-[var(--primary)]">
+                                Masuk
+                              </span>
+                            )}
+                            <CheckMorph checked={isCurrent} size={18} accent="gold" />
+                          </div>
+                        </button>
+                      );
+                    })}
+                </div>
+
+                <div className="mt-3 border-t border-[var(--divider-subtle)] pt-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountSwitchModalOpen(false);
+                      logout();
+                    }}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2.5 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--error)]/40 hover:text-[var(--error)]"
+                  >
+                    <LogOut className="h-4 w-4" />
+                    Ganti ke Akun Gmail Lain / Keluar
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Mobile 5-Slot Bottom Navigation with Animated Centre Button Menu */}
+          <nav className="no-print fixed bottom-0 left-0 right-0 z-30 grid grid-cols-5 items-end border-t border-[var(--border-default)] bg-[var(--surface-primary)]/95 pb-[max(0.25rem,env(safe-area-inset-bottom))] pt-1 shadow-[0_-4px_16px_rgba(0,0,0,0.06)] backdrop-blur-md lg:hidden">
+            {primaryBottomTabs.map((tab, idx) => {
+              if (tab.isCenterMenu) {
+                return (
+                  <div key={`__center_${idx}`} className="flex flex-col items-center justify-end pb-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerNativeHaptic('medium');
+                        setCenterMenuOpen((prev) => !prev);
+                      }}
+                      aria-label={centerMenuOpen ? 'Tutup menu tengah' : 'Buka menu cepat tengah'}
+                      aria-expanded={centerMenuOpen}
+                      className={`-mt-4 flex h-12 w-12 items-center justify-center rounded-2xl border-2 shadow-lg transition-all duration-200 ${
+                        centerMenuOpen
+                          ? 'rotate-45 border-[var(--brand-gold)] bg-[#031827] text-[var(--brand-gold)] scale-105'
+                          : 'border-[var(--surface-primary)] bg-[var(--brand-gold)] text-[#031827] hover:brightness-105'
+                      }`}
+                    >
+                      <Plus className="h-5 w-5 transition-transform duration-200" />
+                    </button>
+                    <span className="mt-0.5 text-[10px] font-extrabold text-[var(--text-primary)]">
+                      {centerMenuOpen ? 'Tutup' : tab.label}
+                    </span>
+                  </div>
+                );
+              }
+
+              const active = !centerMenuOpen && currentScreen === tab.id;
               return (
                 <button
-                  key={tab.isMenuTrigger ? '__menu__' : tab.id}
+                  key={`${tab.id}_${idx}`}
                   type="button"
-                  onClick={() => (tab.isMenuTrigger ? setMobileDrawerOpen(true) : navigate(tab.id))}
+                  onClick={() => navigate(tab.id)}
                   className={`relative flex min-h-[46px] flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-semibold transition-colors ${
                     active ? 'font-bold text-[var(--primary)]' : 'text-[var(--text-muted)]'
                   }`}

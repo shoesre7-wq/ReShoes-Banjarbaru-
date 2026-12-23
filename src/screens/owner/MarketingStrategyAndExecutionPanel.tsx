@@ -9,7 +9,13 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
-import { EmptyStateCard, ReShoesCard, SectionHeader, StatusBadge } from '../../components/SharedComponents';
+import {
+  EmptyStateCard,
+  PaginationBar,
+  ReShoesCard,
+  SectionHeader,
+  StatusBadge,
+} from '../../components/SharedComponents';
 import type { MarketingOverviewPayload } from '../../store/ReShoesContext';
 import type {
   MarketingCampaignDraft,
@@ -96,6 +102,9 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
 
   const [recNotesMap, setRecNotesMap] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [recPage, setRecPage] = useState(1);
+  const [campPage, setCampPage] = useState(1);
+  const [expPage, setExpPage] = useState(1);
 
   // Campaign Editor Form
   const [campFormOpen, setCampFormOpen] = useState(false);
@@ -182,8 +191,13 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
 
   if (activeTab === 'RECOMMENDATIONS') {
     const sortedRecs: MarketingRecommendation[] = [...recommendations].sort((a, b) => b.iceScore - a.iceScore);
+    const recPageSize = 4;
+    const safeRecPage = Math.min(Math.max(1, recPage), Math.max(1, Math.ceil(sortedRecs.length / recPageSize)));
+    const recStartIdx = (safeRecPage - 1) * recPageSize;
+    const pagedRecs = sortedRecs.slice(recStartIdx, recStartIdx + recPageSize);
+
     return (
-      <div className="space-y-4">
+      <div className="space-y-3">
         <ReShoesCard>
           <SectionHeader
             title="Rekomendasi Strategis Prioritas (Skor ICE)"
@@ -199,8 +213,8 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
               />
             </div>
           ) : (
-            <div className="mt-4 space-y-3">
-              {sortedRecs.map((rec, index) => (
+            <div className="mt-3 space-y-2.5">
+              {pagedRecs.map((rec, index) => (
                 <div
                   key={rec.id}
                   className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 p-3.5"
@@ -209,7 +223,7 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono-num rounded bg-[var(--primary-tint)] px-1.5 py-0.5 text-[11px] font-extrabold text-[var(--brand-gold)]">
-                          #{index + 1} ICE {rec.iceScore}
+                          #{recStartIdx + index + 1} ICE {rec.iceScore}
                         </span>
                         <span className="text-xs font-extrabold text-[var(--text-primary)]">{rec.title}</span>
                       </div>
@@ -297,6 +311,13 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
                   </div>
                 </div>
               ))}
+              <PaginationBar
+                currentPage={safeRecPage}
+                totalItems={sortedRecs.length}
+                pageSize={recPageSize}
+                onPageChange={setRecPage}
+                itemLabel="rekomendasi"
+              />
             </div>
           )}
         </ReShoesCard>
@@ -305,8 +326,12 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
   }
 
   if (activeTab === 'CAMPAIGNS') {
+    const campPageSize = 4;
+    const safeCampPage = Math.min(Math.max(1, campPage), Math.max(1, Math.ceil(campaigns.length / campPageSize)));
+    const pagedCampaigns = campaigns.slice((safeCampPage - 1) * campPageSize, safeCampPage * campPageSize);
+
     return (
-      <div className="space-y-4">
+      <div className="space-y-3">
         <ReShoesCard>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <SectionHeader
@@ -458,8 +483,8 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
               />
             </div>
           ) : (
-            <div className="mt-4 space-y-3">
-              {campaigns.map((c) => (
+            <div className="mt-3 space-y-2.5">
+              {pagedCampaigns.map((c) => (
                 <div
                   key={c.id}
                   className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 p-3.5 text-xs"
@@ -532,6 +557,13 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
                   </div>
                 </div>
               ))}
+              <PaginationBar
+                currentPage={safeCampPage}
+                totalItems={campaigns.length}
+                pageSize={campPageSize}
+                onPageChange={setCampPage}
+                itemLabel="campaign"
+              />
             </div>
           )}
         </ReShoesCard>
@@ -540,8 +572,12 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
   }
 
   if (activeTab === 'EXPERIMENTS') {
+    const expPageSize = 4;
+    const safeExpPage = Math.min(Math.max(1, expPage), Math.max(1, Math.ceil(experiments.length / expPageSize)));
+    const pagedExperiments = experiments.slice((safeExpPage - 1) * expPageSize, safeExpPage * expPageSize);
+
     return (
-      <div className="space-y-4">
+      <div className="space-y-3">
         <ReShoesCard>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <SectionHeader
@@ -700,8 +736,8 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
               />
             </div>
           ) : (
-            <div className="mt-4 space-y-2.5">
-              {experiments.map((exp) => (
+            <div className="mt-3 space-y-2.5">
+              {pagedExperiments.map((exp) => (
                 <div
                   key={exp.id}
                   className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 p-3.5 text-xs"
@@ -732,6 +768,13 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
                   </div>
                 </div>
               ))}
+              <PaginationBar
+                currentPage={safeExpPage}
+                totalItems={experiments.length}
+                pageSize={expPageSize}
+                onPageChange={setExpPage}
+                itemLabel="eksperimen"
+              />
             </div>
           )}
         </ReShoesCard>
@@ -745,7 +788,7 @@ export const MarketingStrategyAndExecutionPanel: React.FC<StrategyPanelProps> = 
   const cust = internal.customerSegments;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <ReShoesCard>
         <SectionHeader
           title="KPI Marketing, Funnel AARRR & Kesehatan Margin"

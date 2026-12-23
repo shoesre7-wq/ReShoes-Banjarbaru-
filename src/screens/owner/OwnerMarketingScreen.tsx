@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Crown, Megaphone, RefreshCw, ShieldCheck } from 'lucide-react';
-import { EmptyStateCard, ReShoesCard } from '../../components/SharedComponents';
+import { CompactTabBar, EmptyStateCard, ReShoesCard } from '../../components/SharedComponents';
 import { type MarketingOverviewPayload, useReShoes } from '../../store/ReShoesContext';
 import { FINANCIAL_PERIOD_LABELS, type FinancialPeriodFilter, type MarketingJobType } from '../../types/models';
 import {
@@ -198,7 +198,7 @@ export const OwnerMarketingScreen: React.FC = () => {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <ReShoesCard>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start gap-3">
@@ -244,25 +244,14 @@ export const OwnerMarketingScreen: React.FC = () => {
           </div>
         </div>
 
-        {/* 12 Submenus Bar */}
-        <div className="mt-3 flex flex-wrap gap-1.5 border-t border-[var(--divider-subtle)] pt-3">
-          {SUBMENUS.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
-                  active
-                    ? 'bg-[var(--brand-gold)] text-[#101C28]'
-                    : 'bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
+        {/* 13 Submenus Bar */}
+        <div className="mt-3 border-t border-[var(--divider-subtle)] pt-3">
+          <CompactTabBar
+            ariaLabel="Submenu Marketing Intelligence"
+            tabs={SUBMENUS}
+            activeTab={activeTab}
+            onChange={setActiveTab}
+          />
         </div>
       </ReShoesCard>
 

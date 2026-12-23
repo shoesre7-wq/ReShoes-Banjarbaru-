@@ -136,6 +136,9 @@ import {
   KasDapurSettings,
   KasDapurCategory,
   KasDapurDirection,
+  MediaSourcePlatform,
+  MediaStorageProvider,
+  MediaUploadQueueItem,
 } from '../types/models';
 import {
   createDefaultAttendanceSettings,
@@ -177,6 +180,7 @@ import {
 } from '../services/googleWorkspace';
 import {
   deleteMemberDocFromFirestore,
+  deletePhotoFromFirestore,
   deleteSopDocFromFirestore,
   fetchPhotoDataUrlFromFirestore,
   fetchWorkshopCloudMeta,
@@ -191,7 +195,13 @@ import {
   syncWorkshopStateToFirestore,
   WorkshopCloudPreview,
 } from '../services/firestoreSync';
-import { resolveFirebaseStorageDownloadUrl } from '../services/firebaseStorageMedia';
+import {
+  DEFAULT_WORKSHOP_ID,
+  deletePhotoFromFirebaseStorage,
+  isFirebaseStorageDownloadUrl,
+  resolveFirebaseStorageDownloadUrl,
+  uploadDataUrlToFirebaseStorage,
+} from '../services/firebaseStorageMedia';
 import {
   buildEmptyDriveStagingRecord,
   type DriveStagingRecord,
@@ -1709,6 +1719,18 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const lastSnapshotReceivedAtRef = useRef<number>(0);
   const refreshFromServerRef = useRef<((manual?: boolean) => Promise<void>) | null>(null);
   const syncNowToFirestoreRef = useRef<((forceFull?: boolean, options?: { bypassCooldown?: boolean }) => Promise<ActionResult>) | null>(null);
+  const commitCloudPhotoRef = useRef<
+    | ((payload: {
+        item: MediaUploadQueueItem;
+        mediumDataUrl: string;
+        thumbnailDataUrl: string;
+        firebaseUrls?: { thumbnailUrl: string | null; mediumUrl: string | null; originalUrl: string | null };
+        storagePaths?: { thumbnailPath: string; mediumPath: string; originalPath: string };
+        storageBucket?: string | null;
+        storageProvider?: MediaStorageProvider;
+      }) => Promise<boolean>)
+    | null
+  >(null);
   const pendingGapResyncRef = useRef<boolean>(false);
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
   const cloudSyncInFlightRef = useRef<boolean>(false);
@@ -2397,6 +2419,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             processAsyncMediaUploadQueue({
               getAuthToken: () => authTokenRef.current,
               buildApiUrl,
+              onPhotoReadyForCloud: (payload) => commitCloudPhotoRef.current?.(payload),
               onAssetCompleted: ({ snapshot }) => {
                 if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
               },
@@ -2541,6 +2564,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
+          onPhotoReadyForCloud: (payload) => commitCloudPhotoRef.current?.(payload),
           onAssetCompleted: ({ snapshot }) => {
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
           },
@@ -2587,6 +2611,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       void processAsyncMediaUploadQueue({
         getAuthToken: () => authTokenRef.current,
         buildApiUrl,
+        onPhotoReadyForCloud: (payload) => commitCloudPhotoRef.current?.(payload),
         onAssetCompleted: ({ snapshot }) => {
           if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
         },
@@ -3995,26 +4020,184 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const addPhotosToOrder = useCallback<ReShoesContextValue['addPhotosToOrder']>(
     async (orderId, photos) => {
+      if (!photos || photos.length === 0) return;
+      const sourcePlatform: MediaSourcePlatform =
+        typeof navigator !== 'undefined' && /Android.*wv|ReShoesAPK/i.test(navigator.userAgent)
+          ? 'ANDROID_APK'
+          : 'WEB';
+      const uploadedPhotos: Array<{
+        photoId: string;
+        dataUrl: string;
+        sizeBytes: number;
+        docType: OrderPhotoDocType;
+        caption?: string;
+        shoeId?: string | null;
+        storageProvider: 'FIREBASE_STORAGE';
+        storageBucket: string | null;
+        thumbnailPath: string;
+        mediumPath: string;
+        originalPath: string;
+        thumbnailUrl: string;
+        mediumUrl: string;
+        originalUrl: string;
+        checksumSha256: string | null;
+        mimeType: string | null;
+        imageWidth: number | null;
+        imageHeight: number | null;
+        sourcePlatform: MediaSourcePlatform;
+        verifiedAt: number;
+      }> = [];
+
+      for (const p of photos) {
+        const photoId = generateId('oph');
+        const uploadRes = await uploadDataUrlToFirebaseStorage({
+          dataUrl: p.dataUrl,
+          workshopId: DEFAULT_WORKSHOP_ID,
+          photoId,
+          orderId,
+          sourcePlatform,
+        });
+        if (
+          !uploadRes.uploaded ||
+          !uploadRes.verified ||
+          !uploadRes.downloadUrls.thumbnailUrl ||
+          !uploadRes.downloadUrls.mediumUrl ||
+          !uploadRes.downloadUrls.originalUrl
+        ) {
+          showToast(
+            uploadRes.errorMessage ||
+              (uploadRes.skippedReason === 'FIREBASE_AUTH_REQUIRED'
+                ? 'Login Google terverifikasi diperlukan untuk mengunggah foto ke Cloud Storage for Firebase.'
+                : 'Gagal mengunggah foto order ke Cloud Storage for Firebase.'),
+            'error'
+          );
+          return;
+        }
+        uploadedPhotos.push({
+          photoId,
+          dataUrl: uploadRes.downloadUrls.mediumUrl,
+          sizeBytes: uploadRes.fileSizeBytes ?? p.sizeBytes,
+          docType: p.docType,
+          caption: p.caption,
+          shoeId: p.shoeId ?? null,
+          storageProvider: 'FIREBASE_STORAGE',
+          storageBucket: uploadRes.storageBucket,
+          thumbnailPath: uploadRes.storagePaths.thumbnailPath,
+          mediumPath: uploadRes.storagePaths.mediumPath,
+          originalPath: uploadRes.storagePaths.originalPath,
+          thumbnailUrl: uploadRes.downloadUrls.thumbnailUrl,
+          mediumUrl: uploadRes.downloadUrls.mediumUrl,
+          originalUrl: uploadRes.downloadUrls.originalUrl,
+          checksumSha256: uploadRes.checksumSha256,
+          mimeType: uploadRes.mimeType,
+          imageWidth: uploadRes.imageWidth,
+          imageHeight: uploadRes.imageHeight,
+          sourcePlatform,
+          verifiedAt: uploadRes.verifiedAt ?? Date.now(),
+        });
+      }
+
+      const actorNow = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
+      let firestoreOkCount = 0;
+      const now = Date.now();
+      for (let idx = 0; idx < uploadedPhotos.length; idx += 1) {
+        const up = uploadedPhotos[idx];
+        const saved = await pushPhotoToFirestoreImmediately({
+          kind: 'ORDER',
+          item: {
+            id: up.photoId,
+            photoId: up.photoId,
+            orderId,
+            shoeId: up.shoeId ?? null,
+            docType: up.docType,
+            imageDataUrl: up.mediumUrl,
+            thumbnailUrl: up.thumbnailUrl,
+            mediumUrl: up.mediumUrl,
+            originalUrl: up.originalUrl,
+            thumbnailPath: up.thumbnailPath,
+            mediumPath: up.mediumPath,
+            originalPath: up.originalPath,
+            storageProvider: 'FIREBASE_STORAGE',
+            storageBucket: up.storageBucket,
+            checksumSha256: up.checksumSha256,
+            mimeType: up.mimeType,
+            imageWidth: up.imageWidth,
+            imageHeight: up.imageHeight,
+            sourcePlatform: up.sourcePlatform,
+            verifiedAt: up.verifiedAt,
+            uploadStatus: 'COMPLETED',
+            isPrimary: idx === 0,
+            caption: up.caption ?? 'Dokumentasi Order',
+            uploadedById: actorNow?.id ?? 'system',
+            uploadedByName: actorNow?.displayName ?? 'Admin',
+            fileSizeBytes: up.sizeBytes,
+            version: 1,
+            updatedAt: now,
+            createdAt: now,
+          },
+        });
+        if (saved) firestoreOkCount += 1;
+      }
+
+      if (firestoreOkCount === 0) {
+        showToast(
+          'Foto masuk Cloud Storage for Firebase, tetapi gagal menyimpan URL & metadata ke Firestore.',
+          'error'
+        );
+        return;
+      }
+
+      // Mirror lightweight URL + metadata to central server ledger (non-blocking if offline)
       const res = await apiRequest<{ snapshot?: DeltaSnapshotPayload }>(
         '/api/orders/' + encodeURIComponent(orderId) + '/photos',
         {
           method: 'POST',
-          body: { photos },
+          body: { photos: uploadedPhotos },
         }
       );
       if (!res.ok) {
-        showToast(res.error || 'Gagal menyimpan foto dokumentasi order.', 'error');
-        return;
+        // Still reflect immediately in local state from verified Firebase Storage + Firestore metadata
+        setState((prev) => ({
+          ...prev,
+          orderPhotos: mergeById(
+            prev.orderPhotos,
+            uploadedPhotos.map((up, idx) => ({
+              id: up.photoId,
+              photoId: up.photoId,
+              orderId,
+              shoeId: up.shoeId ?? null,
+              docType: up.docType,
+              imageDataUrl: up.mediumUrl,
+              thumbnailUrl: up.thumbnailUrl,
+              mediumUrl: up.mediumUrl,
+              originalUrl: up.originalUrl,
+              thumbnailPath: up.thumbnailPath,
+              mediumPath: up.mediumPath,
+              originalPath: up.originalPath,
+              storageProvider: 'FIREBASE_STORAGE' as const,
+              storageBucket: up.storageBucket,
+              checksumSha256: up.checksumSha256,
+              mimeType: up.mimeType,
+              imageWidth: up.imageWidth,
+              imageHeight: up.imageHeight,
+              sourcePlatform: up.sourcePlatform,
+              verifiedAt: up.verifiedAt,
+              uploadStatus: 'COMPLETED' as const,
+              isPrimary: idx === 0,
+              caption: up.caption ?? 'Dokumentasi Order',
+              uploadedById: actorNow?.id ?? 'system',
+              uploadedByName: actorNow?.displayName ?? 'Admin',
+              fileSizeBytes: up.sizeBytes,
+              version: 1,
+              updatedAt: now,
+              createdAt: now,
+            })),
+            { prepend: true }
+          ),
+        }));
       }
-      const createdList = res.data?.snapshot?.addedOrderPhotos ?? [];
-      createdList.forEach((op, idx) => {
-        const srcDataUrl = photos[idx]?.dataUrl;
-        if (srcDataUrl && srcDataUrl.startsWith('data:image/')) {
-          void pushPhotoToFirestoreImmediately({ kind: 'ORDER', item: { ...op, imageDataUrl: srcDataUrl } });
-        }
-      });
       firestoreDirtyRef.current = true;
-      showToast(`${photos.length} foto dokumentasi order ditambahkan.`, 'success');
+      showToast(`${uploadedPhotos.length} foto diunggah ke Firebase Storage & metadata disimpan di Firestore.`, 'success');
     },
     [apiRequest, showToast]
   );
@@ -4023,11 +4206,21 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (orderId: string) => {
       const res = await apiRequest('/api/orders/' + encodeURIComponent(orderId), {
         method: 'DELETE',
+        allowEmptyWipe: true,
+        forceApplySnapshot: true,
       });
       if (!res.ok) {
         showToast(res.error || 'Gagal menghapus order.', 'error');
         return;
       }
+      setState((prev) => ({
+        ...prev,
+        orders: prev.orders.filter((o) => o.id !== orderId),
+        shoes: prev.shoes.filter((s) => s.orderId !== orderId),
+        assignments: prev.assignments.filter((a) => a.orderId !== orderId),
+        orderPhotos: prev.orderPhotos.filter((p) => p.orderId !== orderId),
+        paymentTransactions: prev.paymentTransactions.filter((t) => t.orderId !== orderId),
+      }));
       firestoreDirtyRef.current = true;
       showToast('Order berhasil dihapus & antrean FIFO diperbarui.', 'info');
     },
@@ -4174,27 +4367,119 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const uploadWorkPhoto = useCallback<ReShoesContextValue['uploadWorkPhoto']>(
     async (params): Promise<ActionResult> => {
       if (connectionStatus === 'offline') {
-        const msg = 'Koneksi terputus. Unggah foto bukti memerlukan koneksi server aktif.';
+        const msg = 'Koneksi terputus. Unggah foto bukti memerlukan koneksi aktif ke Cloud Storage for Firebase.';
         showToast(msg, 'error');
         return { ok: false, error: msg };
       }
+      const task = stateRef.current.assignments.find((a) => a.id === params.assignmentId);
+      const orderId = task?.orderId || params.assignmentId;
+      const photoId = generateId('wph');
+      const sourcePlatform: MediaSourcePlatform =
+        typeof navigator !== 'undefined' && /Android.*wv|ReShoesAPK/i.test(navigator.userAgent)
+          ? 'ANDROID_APK'
+          : 'WEB';
+
+      const uploadRes = await uploadDataUrlToFirebaseStorage({
+        dataUrl: params.imageDataUrl,
+        workshopId: DEFAULT_WORKSHOP_ID,
+        photoId,
+        orderId,
+        sourcePlatform,
+      });
+      if (
+        !uploadRes.uploaded ||
+        !uploadRes.verified ||
+        !uploadRes.downloadUrls.thumbnailUrl ||
+        !uploadRes.downloadUrls.mediumUrl ||
+        !uploadRes.downloadUrls.originalUrl
+      ) {
+        const msg =
+          uploadRes.errorMessage ||
+          (uploadRes.skippedReason === 'FIREBASE_AUTH_REQUIRED'
+            ? 'Login Google terverifikasi diperlukan untuk mengunggah foto ke Cloud Storage for Firebase.'
+            : 'Gagal mengunggah foto bukti kerja ke Cloud Storage for Firebase.');
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      const actorNow = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
+      const now = Date.now();
+      const verifiedAt = uploadRes.verifiedAt ?? now;
+      const metadataItem: WorkPhoto = {
+        id: photoId,
+        photoId,
+        assignmentId: params.assignmentId,
+        shoeId: task?.shoeId ?? null,
+        shoeCode: task?.shoeCode ?? null,
+        photoType: params.photoType,
+        imageDataUrl: uploadRes.downloadUrls.mediumUrl,
+        thumbnailUrl: uploadRes.downloadUrls.thumbnailUrl,
+        mediumUrl: uploadRes.downloadUrls.mediumUrl,
+        originalUrl: uploadRes.downloadUrls.originalUrl,
+        thumbnailPath: uploadRes.storagePaths.thumbnailPath,
+        mediumPath: uploadRes.storagePaths.mediumPath,
+        originalPath: uploadRes.storagePaths.originalPath,
+        storageProvider: 'FIREBASE_STORAGE',
+        storageBucket: uploadRes.storageBucket,
+        checksumSha256: uploadRes.checksumSha256,
+        mimeType: uploadRes.mimeType,
+        imageWidth: uploadRes.imageWidth,
+        imageHeight: uploadRes.imageHeight,
+        sourcePlatform,
+        verifiedAt,
+        uploadStatus: 'COMPLETED',
+        caption: params.caption ?? null,
+        uploadedById: actorNow?.id ?? 'system',
+        uploadedByName: actorNow?.displayName ?? 'Teknisi',
+        fileSizeBytes: uploadRes.fileSizeBytes ?? params.fileSizeBytes,
+        version: 1,
+        updatedAt: now,
+        createdAt: now,
+      };
+
+      const firestoreSaved = await pushPhotoToFirestoreImmediately({
+        kind: 'WORK',
+        item: metadataItem,
+      });
+      if (!firestoreSaved) {
+        const msg = 'Foto berhasil masuk Cloud Storage for Firebase, tetapi gagal menyimpan URL & metadata ke Firestore.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
       const res = await apiRequest<{ snapshot?: DeltaSnapshotPayload }>('/api/queue/photo', {
         method: 'POST',
-        body: params,
+        body: {
+          photoId,
+          assignmentId: params.assignmentId,
+          photoType: params.photoType,
+          imageDataUrl: uploadRes.downloadUrls.mediumUrl,
+          fileSizeBytes: metadataItem.fileSizeBytes,
+          caption: params.caption,
+          storageProvider: 'FIREBASE_STORAGE',
+          storageBucket: uploadRes.storageBucket,
+          thumbnailPath: uploadRes.storagePaths.thumbnailPath,
+          mediumPath: uploadRes.storagePaths.mediumPath,
+          originalPath: uploadRes.storagePaths.originalPath,
+          thumbnailUrl: uploadRes.downloadUrls.thumbnailUrl,
+          mediumUrl: uploadRes.downloadUrls.mediumUrl,
+          originalUrl: uploadRes.downloadUrls.originalUrl,
+          checksumSha256: uploadRes.checksumSha256,
+          mimeType: uploadRes.mimeType,
+          imageWidth: uploadRes.imageWidth,
+          imageHeight: uploadRes.imageHeight,
+          sourcePlatform,
+          verifiedAt,
+        },
       });
       if (!res.ok) {
-        showToast(res.error || 'Gagal mengunggah foto bukti kerja.', 'error');
-        return { ok: false, error: res.error };
-      }
-      const created = res.data?.snapshot?.addedWorkPhoto;
-      if (created && params.imageDataUrl.startsWith('data:image/')) {
-        void pushPhotoToFirestoreImmediately({
-          kind: 'WORK',
-          item: { ...created, imageDataUrl: params.imageDataUrl },
-        });
+        setState((prev) => ({
+          ...prev,
+          workPhotos: mergeById(prev.workPhotos, [metadataItem], { prepend: true }),
+        }));
       }
       firestoreDirtyRef.current = true;
-      showToast('Foto bukti kerja berhasil diunggah.', 'success');
+      showToast('Foto diunggah ke Firebase Storage & metadata disimpan di Firestore.', 'success');
       return { ok: true };
     },
     [apiRequest, connectionStatus, showToast]
@@ -8082,6 +8367,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
+          onPhotoReadyForCloud: (payload) => commitCloudPhotoRef.current?.(payload),
           onAssetCompleted: ({ snapshot }) => {
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
           },
@@ -8106,6 +8392,152 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     },
     [applyDeltaChangesToState, applyServerSnapshot, buildApiUrl, showToast]
   );
+
+  const commitCloudPhotoToFirestore = useCallback(
+    async (payload: {
+      item: MediaUploadQueueItem;
+      mediumDataUrl: string;
+      thumbnailDataUrl: string;
+      firebaseUrls?: { thumbnailUrl: string | null; mediumUrl: string | null; originalUrl: string | null };
+      storagePaths?: { thumbnailPath: string; mediumPath: string; originalPath: string };
+      storageBucket?: string | null;
+      storageProvider?: MediaStorageProvider;
+    }): Promise<boolean> => {
+      const { item, firebaseUrls, storagePaths, storageBucket } = payload;
+      const thumbUrl = firebaseUrls?.thumbnailUrl ?? item.thumbnailUrl ?? null;
+      const medUrl = firebaseUrls?.mediumUrl ?? item.mediumUrl ?? null;
+      const origUrl = firebaseUrls?.originalUrl ?? item.originalUrl ?? null;
+      if (
+        !isFirebaseStorageDownloadUrl(thumbUrl) ||
+        !isFirebaseStorageDownloadUrl(medUrl) ||
+        !isFirebaseStorageDownloadUrl(origUrl)
+      ) {
+        return false;
+      }
+      const actorNow = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
+      const now = Date.now();
+      const verifiedAt = item.verifiedAt ?? now;
+      const resolvedBucket = storageBucket ?? item.storageBucket ?? null;
+      const thumbPath = storagePaths?.thumbnailPath ?? item.thumbnailPath ?? null;
+      const medPath = storagePaths?.mediumPath ?? item.mediumPath ?? null;
+      const origPath = storagePaths?.originalPath ?? item.originalPath ?? null;
+
+      if (item.entityKind === 'WORK_PHOTO') {
+        const existing = stateRef.current.workPhotos.find(
+          (wp) => wp.id === item.photoId || wp.photoId === item.photoId
+        );
+        const assignment = stateRef.current.assignments.find(
+          (a) => a.id === (item.assignmentId || existing?.assignmentId)
+        );
+        const workItem: WorkPhoto = {
+          ...(existing ?? {
+            id: item.photoId,
+            photoId: item.photoId,
+            assignmentId: item.assignmentId || '',
+            shoeId: item.shoeId ?? null,
+            shoeCode: assignment?.shoeCode ?? null,
+            photoType: (item.stageType as PhotoType) || 'PROCESS',
+            caption: item.caption ?? null,
+            uploadedById: actorNow?.id ?? item.createdBy ?? 'system',
+            uploadedByName: actorNow?.displayName ?? 'Teknisi',
+            fileSizeBytes: item.fileSize,
+            version: 1,
+            createdAt: item.createdAt,
+          }),
+          id: item.photoId,
+          photoId: item.photoId,
+          assignmentId: item.assignmentId || existing?.assignmentId || '',
+          shoeId: item.shoeId ?? existing?.shoeId ?? null,
+          shoeCode: existing?.shoeCode ?? assignment?.shoeCode ?? null,
+          photoType: (item.stageType as PhotoType) || existing?.photoType || 'PROCESS',
+          imageDataUrl: medUrl!,
+          thumbnailUrl: thumbUrl!,
+          mediumUrl: medUrl!,
+          originalUrl: origUrl!,
+          thumbnailPath: thumbPath,
+          mediumPath: medPath,
+          originalPath: origPath,
+          storageProvider: 'FIREBASE_STORAGE',
+          storageBucket: resolvedBucket,
+          checksumSha256: item.checksumSha256,
+          mimeType: item.mimeType,
+          imageWidth: item.imageWidth,
+          imageHeight: item.imageHeight,
+          sourcePlatform: item.sourcePlatform ?? null,
+          verifiedAt,
+          uploadStatus: 'COMPLETED',
+          fileSizeBytes: item.fileSize,
+          updatedAt: now,
+        };
+        const ok = await pushPhotoToFirestoreImmediately({ kind: 'WORK', item: workItem });
+        if (ok) {
+          setState((prev) => ({
+            ...prev,
+            workPhotos: mergeById(prev.workPhotos, [workItem], { prepend: true }),
+          }));
+          firestoreDirtyRef.current = true;
+        }
+        return ok;
+      }
+
+      const existingOrder = stateRef.current.orderPhotos.find(
+        (op) => op.id === item.photoId || op.photoId === item.photoId
+      );
+      const orderItem: OrderPhoto = {
+        ...(existingOrder ?? {
+          id: item.photoId,
+          photoId: item.photoId,
+          orderId: item.orderId,
+          shoeId: item.shoeId ?? null,
+          docType: (item.stageType as OrderPhotoDocType) || 'INITIAL_CONDITION',
+          isPrimary: false,
+          caption: item.caption ?? 'Dokumentasi Order',
+          uploadedById: actorNow?.id ?? item.createdBy ?? 'system',
+          uploadedByName: actorNow?.displayName ?? 'Admin',
+          fileSizeBytes: item.fileSize,
+          version: 1,
+          createdAt: item.createdAt,
+        }),
+        id: item.photoId,
+        photoId: item.photoId,
+        orderId: item.orderId || existingOrder?.orderId || '',
+        shoeId: item.shoeId ?? existingOrder?.shoeId ?? null,
+        docType: (item.stageType as OrderPhotoDocType) || existingOrder?.docType || 'INITIAL_CONDITION',
+        imageDataUrl: medUrl!,
+        thumbnailUrl: thumbUrl!,
+        mediumUrl: medUrl!,
+        originalUrl: origUrl!,
+        thumbnailPath: thumbPath,
+        mediumPath: medPath,
+        originalPath: origPath,
+        storageProvider: 'FIREBASE_STORAGE',
+        storageBucket: resolvedBucket,
+        checksumSha256: item.checksumSha256,
+        mimeType: item.mimeType,
+        imageWidth: item.imageWidth,
+        imageHeight: item.imageHeight,
+        sourcePlatform: item.sourcePlatform ?? null,
+        verifiedAt,
+        uploadStatus: 'COMPLETED',
+        fileSizeBytes: item.fileSize,
+        updatedAt: now,
+      };
+      const ok = await pushPhotoToFirestoreImmediately({ kind: 'ORDER', item: orderItem });
+      if (ok) {
+        setState((prev) => ({
+          ...prev,
+          orderPhotos: mergeById(prev.orderPhotos, [orderItem], { prepend: true }),
+        }));
+        firestoreDirtyRef.current = true;
+      }
+      return ok;
+    },
+    []
+  );
+
+  useEffect(() => {
+    commitCloudPhotoRef.current = commitCloudPhotoToFirestore;
+  }, [commitCloudPhotoToFirestore]);
 
   const stageAndUploadWorkPhoto = useCallback<ReShoesContextValue['stageAndUploadWorkPhoto']>(
     async (params) => {
@@ -8134,8 +8566,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           thumbnailUrl: staged.localThumbnailUrl,
           mediumUrl: staged.localMediumUrl,
           originalUrl: staged.localMediumUrl,
+          storageProvider: 'FIREBASE_STORAGE',
           uploadStatus: staged.deduplicatedLocally ? staged.item.status : 'WAITING_UPLOAD',
           checksumSha256: staged.item.checksumSha256,
+          mimeType: staged.item.mimeType,
+          imageWidth: staged.item.imageWidth,
+          imageHeight: staged.item.imageHeight,
           caption: params.caption ?? null,
           uploadedById: activeMember?.id ?? 'system',
           uploadedByName: activeMember?.displayName ?? 'Teknisi',
@@ -8150,39 +8586,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           workPhotos: mergeById(prev.workPhotos, [optimisticPhoto], { prepend: true }),
         }));
 
-        // Single consolidated background upload + verification + cloud metadata commit (no duplicate Base64 Firestore write)
+        // Upload 3-tier strictly to Cloud Storage for Firebase, then commit download URLs + metadata to Firestore
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
-          onPhotoReadyForCloud: async ({ item, firebaseUrls, storageProvider }) => {
-            const driveMed = firebaseUrls?.mediumUrl ?? null;
-            const serverFallbackMed = `/api/media/${encodeURIComponent(item.photoId)}/medium`;
-            const serverFallbackThumb = `/api/media/${encodeURIComponent(item.photoId)}/thumbnail`;
-            const serverFallbackOrig = `/api/media/${encodeURIComponent(item.photoId)}/original`;
-            const metadataUrl =
-              driveMed && /^https:\/\//i.test(driveMed) ? driveMed : serverFallbackMed;
-            if (item.entityKind === 'WORK_PHOTO') {
-              await pushPhotoToFirestoreImmediately({
-                kind: 'WORK',
-                item: {
-                  ...optimisticPhoto,
-                  id: item.photoId,
-                  photoId: item.photoId,
-                  assignmentId: item.assignmentId || optimisticPhoto.assignmentId,
-                  shoeId: item.shoeId ?? optimisticPhoto.shoeId,
-                  photoType: (item.stageType as PhotoType) || optimisticPhoto.photoType,
-                  imageDataUrl: metadataUrl,
-                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? serverFallbackThumb,
-                  mediumUrl: firebaseUrls?.mediumUrl ?? serverFallbackMed,
-                  originalUrl: firebaseUrls?.originalUrl ?? serverFallbackOrig,
-                  thumbnailPath: null,
-                  mediumPath: null,
-                  originalPath: null,
-                  storageProvider: storageProvider ?? 'GOOGLE_DRIVE',
-                },
-              });
-            }
-          },
+          onPhotoReadyForCloud: commitCloudPhotoToFirestore,
           onAssetCompleted: ({ snapshot }) => {
             firestoreDirtyRef.current = true;
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
@@ -8192,7 +8600,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(
           staged.deduplicatedLocally
             ? 'Foto identik terdeteksi — menggunakan referensi cache yang sudah ada.'
-            : 'Foto disimpan & dijadwalkan upload otomatis di latar belakang.',
+            : 'Foto disimpan & dijadwalkan unggah otomatis ke Cloud Storage for Firebase.',
           'success'
         );
         return { ok: true };
@@ -8202,7 +8610,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: msg };
       }
     },
-    [activeMember, applyServerSnapshot, buildApiUrl, showToast]
+    [activeMember, applyServerSnapshot, buildApiUrl, commitCloudPhotoToFirestore, showToast]
   );
 
   const stageAndUploadOrderPhotos = useCallback<ReShoesContextValue['stageAndUploadOrderPhotos']>(
@@ -8234,8 +8642,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             thumbnailUrl: staged.localThumbnailUrl,
             mediumUrl: staged.localMediumUrl,
             originalUrl: staged.localMediumUrl,
+            storageProvider: 'FIREBASE_STORAGE',
             uploadStatus: staged.deduplicatedLocally ? staged.item.status : 'WAITING_UPLOAD',
             checksumSha256: staged.item.checksumSha256,
+            mimeType: staged.item.mimeType,
+            imageWidth: staged.item.imageWidth,
+            imageHeight: staged.item.imageHeight,
             isPrimary: idx === 0,
             caption: entry.caption ?? 'Dokumentasi Order',
             uploadedById: activeMember?.id ?? 'system',
@@ -8252,53 +8664,18 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           orderPhotos: mergeById(prev.orderPhotos, optimisticList, { prepend: true }),
         }));
 
-        // Single consolidated background upload + verification + cloud metadata commit (no duplicate Base64 Firestore write)
+        // Upload 3-tier strictly to Cloud Storage for Firebase, then commit download URLs + metadata to Firestore
         void processAsyncMediaUploadQueue({
           getAuthToken: () => authTokenRef.current,
           buildApiUrl,
-          onPhotoReadyForCloud: async ({ item, firebaseUrls, storageProvider }) => {
-            const driveMed = firebaseUrls?.mediumUrl ?? null;
-            const serverFallbackMed = `/api/media/${encodeURIComponent(item.photoId)}/medium`;
-            const serverFallbackThumb = `/api/media/${encodeURIComponent(item.photoId)}/thumbnail`;
-            const serverFallbackOrig = `/api/media/${encodeURIComponent(item.photoId)}/original`;
-            const metadataUrl =
-              driveMed && /^https:\/\//i.test(driveMed) ? driveMed : serverFallbackMed;
-            if (item.entityKind === 'ORDER_PHOTO') {
-              await pushPhotoToFirestoreImmediately({
-                kind: 'ORDER',
-                item: {
-                  id: item.photoId,
-                  photoId: item.photoId,
-                  orderId: item.orderId,
-                  shoeId: item.shoeId ?? null,
-                  docType: (item.stageType as OrderPhotoDocType) || 'INITIAL_CONDITION',
-                  imageDataUrl: metadataUrl,
-                  thumbnailUrl: firebaseUrls?.thumbnailUrl ?? serverFallbackThumb,
-                  mediumUrl: firebaseUrls?.mediumUrl ?? serverFallbackMed,
-                  originalUrl: firebaseUrls?.originalUrl ?? serverFallbackOrig,
-                  thumbnailPath: null,
-                  mediumPath: null,
-                  originalPath: null,
-                  storageProvider: storageProvider ?? 'GOOGLE_DRIVE',
-                  isPrimary: optimisticList.find((x) => x.id === item.photoId)?.isPrimary ?? false,
-                  caption: item.caption ?? 'Dokumentasi Order',
-                  uploadedById: activeMember?.id ?? 'system',
-                  uploadedByName: activeMember?.displayName ?? 'Admin',
-                  fileSizeBytes: item.fileSize,
-                  version: 1,
-                  updatedAt: Date.now(),
-                  createdAt: item.createdAt,
-                },
-              });
-            }
-          },
+          onPhotoReadyForCloud: commitCloudPhotoToFirestore,
           onAssetCompleted: ({ snapshot }) => {
             firestoreDirtyRef.current = true;
             if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
           },
         });
 
-        showToast(`${optimisticList.length} foto diantrekan upload background (3-tier).`, 'success');
+        showToast(`${optimisticList.length} foto diantrekan unggah ke Cloud Storage for Firebase.`, 'success');
         return { ok: true };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal menjadwalkan upload foto order.';
@@ -8306,7 +8683,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: msg };
       }
     },
-    [activeMember, applyServerSnapshot, buildApiUrl, showToast]
+    [activeMember, applyServerSnapshot, buildApiUrl, commitCloudPhotoToFirestore, showToast]
   );
 
   const deletePhoto = useCallback<ReShoesContextValue['deletePhoto']>(
@@ -8320,6 +8697,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const idsToMatch = new Set([cleanRecordId, cleanPhotoId].filter(Boolean));
       const matchesTarget = (p: { id: string; photoId?: string | null }) =>
         idsToMatch.has(p.id) || Boolean(p.photoId && idsToMatch.has(p.photoId));
+
+      // Capture canonical Firebase Storage paths before removing photo records from state
+      const matchedOrderPhotos =
+        params.entityKind === 'WORK_PHOTO' ? [] : stateRef.current.orderPhotos.filter(matchesTarget);
+      const matchedWorkPhotos =
+        params.entityKind === 'ORDER_PHOTO' ? [] : stateRef.current.workPhotos.filter(matchesTarget);
+      const capturedStoragePaths = Array.from(
+        new Set(
+          [...matchedOrderPhotos, ...matchedWorkPhotos]
+            .flatMap((p) => [p.thumbnailPath, p.mediumPath, p.originalPath])
+            .filter((p): p is string => Boolean(p && p.trim()))
+        )
+      );
 
       try {
         const res = await fetch(buildApiUrl('/api/photos/delete'), {
@@ -8357,15 +8747,28 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }));
         }
 
-        const purgeIds = new Set<string>([...idsToMatch, ...(data.deletedPhotoIds ?? [])]);
+        const purgeIds = new Set<string>([
+          ...idsToMatch,
+          ...(data.deletedPhotoIds ?? []),
+          ...matchedOrderPhotos.map((p) => p.photoId || p.id),
+          ...matchedWorkPhotos.map((p) => p.photoId || p.id),
+        ]);
         await Promise.all(
           Array.from(purgeIds).map(async (pid) => {
-            await removeCachedMediaBlob(pid);
-            await removeQueuedMediaUpload(pid);
+            await Promise.allSettled([
+              removeCachedMediaBlob(pid),
+              removeQueuedMediaUpload(pid),
+              deletePhotoFromFirebaseStorage({
+                workshopId: DEFAULT_WORKSHOP_ID,
+                photoId: pid,
+                storagePaths: capturedStoragePaths,
+              }),
+              deletePhotoFromFirestore(pid),
+            ]);
           })
         );
         firestoreDirtyRef.current = true;
-        showToast('Foto berhasil dihapus dari semua perangkat.', 'success');
+        showToast('Foto berhasil dihapus dari Firebase Storage, Firestore, dan semua perangkat.', 'success');
         return { ok: true };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal menghubungi server saat menghapus foto.';
@@ -8381,6 +8784,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     void processAsyncMediaUploadQueue({
       getAuthToken: () => authTokenRef.current,
       buildApiUrl,
+      onPhotoReadyForCloud: commitCloudPhotoToFirestore,
       onAssetCompleted: ({ snapshot }) => {
         if (snapshot) applyServerSnapshot(snapshot as DeltaSnapshotPayload);
       },
@@ -8390,7 +8794,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       count > 0 ? 'info' : 'success'
     );
     return count;
-  }, [applyServerSnapshot, buildApiUrl, showToast]);
+  }, [applyServerSnapshot, buildApiUrl, commitCloudPhotoToFirestore, showToast]);
 
   const cancelQueuedMediaUpload = useCallback(
     async (photoId: string) => {

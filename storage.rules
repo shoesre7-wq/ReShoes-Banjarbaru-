@@ -18,6 +18,7 @@ service firebase.storage {
       return isOwnerEmail() || (
         isSignedIn()
         && firestore.exists(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid))
+        && firestore.get(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.active == true
         && firestore.get(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.role in ['OWNER', 'ADMIN', 'QC_INSPECTOR', 'TECHNICIAN']
       );
     }
@@ -26,6 +27,7 @@ service firebase.storage {
       return isOwnerEmail() || (
         isSignedIn()
         && firestore.exists(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid))
+        && firestore.get(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.active == true
         && firestore.get(/databases/ai-studio-reshoesbanjarbar-bc3a4e09-c2b2-471b-b96a-e8603578cb25/documents/workshops/$(workshopId)/staffAccess/$(request.auth.uid)).data.role in ['OWNER', 'ADMIN']
       );
     }

@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
-import { Bluetooth, CheckCircle2, Edit3, MessageCircle, PlugZap, Printer, Save, Unplug, Usb } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Edit3, MessageCircle, PlugZap, Printer, RefreshCw, Save, Settings, Unplug, Usb } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
-  FilterChipRow,
   ModalDialog,
+  PaginationBar,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
@@ -11,16 +12,24 @@ import {
   getStatusToneAndLabel,
 } from '../components/SharedComponents';
 import { WhatsAppBusinessAgentPanel } from '../components/WhatsAppBusinessAgentPanel';
+import { BluetoothPulseButton, CheckMorph } from '../components/InteractiveUiEffects';
 import {
+  AndroidBluetoothBridgeStatus,
   AndroidPairedPrinterInfo,
   connectAndroidThermalPrinter,
   connectThermalBluetooth,
   connectThermalSerial,
   connectThermalUsb,
   disconnectThermalPrinter,
+  getAndroidBluetoothBridgeStatus,
   getThermalCapabilities,
   listAndroidPairedPrinters,
+  openAndroidBluetoothSettings,
   printDirectToThermal,
+  requestAndroidBluetoothPermissions,
+  requestEnableAndroidBluetooth,
+  subscribeAndroidBluetoothEvents,
+  syncAndroidThermalStatus,
   useThermalPrinterStatus,
 } from '../services/thermalPrinter';
 import { useReShoes } from '../store/ReShoesContext';
@@ -53,6 +62,9 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
   } = useReShoes();
 
   const [tab, setTab] = useState<'PRINTER' | 'WA_AGENT' | 'WA_TEMPLATES' | 'WA_LOGS'>('PRINTER');
+  const [printerSubTab, setPrinterSubTab] = useState<'SETTINGS_PREVIEW' | 'HARDWARE_CONNECT'>('SETTINGS_PREVIEW');
+  const [tplPage, setTplPage] = useState(1);
+  const [logPage, setLogPage] = useState(1);
   const [printerDraft, setPrinterDraft] = useState<PrinterReceiptSettings>(state.printerSettings);
   const [testPrintOpen, setTestPrintOpen] = useState(false);
   const [editingTpl, setEditingTpl] = useState<WhatsAppTemplate | null>(null);
@@ -61,19 +73,51 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
   const thermalCaps = useMemo(() => getThermalCapabilities(), []);
   const [androidPrinters, setAndroidPrinters] = useState<AndroidPairedPrinterInfo[]>([]);
   const [androidListNote, setAndroidListNote] = useState<string | null>(null);
+  const [androidBtStatus, setAndroidBtStatus] = useState<AndroidBluetoothBridgeStatus>(() =>
+    getAndroidBluetoothBridgeStatus()
+  );
 
-  const handleLoadAndroidPrinters = () => {
-    const res = listAndroidPairedPrinters();
-    setAndroidPrinters(res.printers);
-    if (!res.ok && res.error) {
-      setAndroidListNote(res.error);
-      showToast(res.error, 'warning');
-    } else if (res.printers.length === 0) {
-      setAndroidListNote('Belum ada perangkat Bluetooth ter-pair di Android. Pair printer thermal Anda terlebih dahulu di Pengaturan Bluetooth HP.');
-    } else {
-      setAndroidListNote(null);
+  const refreshAndroidBluetoothPrinters = useCallback(
+    (showWarningToast = false) => {
+      if (!thermalCaps.androidBluetooth) return;
+      const liveStatus = syncAndroidThermalStatus();
+      setAndroidBtStatus(liveStatus);
+      const res = listAndroidPairedPrinters();
+      setAndroidPrinters(res.printers);
+      if (!res.ok && res.error) {
+        setAndroidListNote(res.error);
+        if (showWarningToast) {
+          showToast(res.error, 'warning');
+        }
+      } else if (res.printers.length === 0) {
+        setAndroidListNote(
+          'Belum ada printer Bluetooth ter-pair di HP. Pair printer Anda di Pengaturan Bluetooth HP lalu kembali ke sini.'
+        );
+      } else {
+        setAndroidListNote(null);
+      }
+    },
+    [thermalCaps.androidBluetooth, showToast]
+  );
+
+  useEffect(() => {
+    if (!thermalCaps.androidBluetooth) return;
+    let timer: number | undefined;
+    if (tab === 'PRINTER' && printerSubTab === 'HARDWARE_CONNECT') {
+      timer = window.setTimeout(() => {
+        refreshAndroidBluetoothPrinters(false);
+      }, 0);
     }
-  };
+    const unsubscribe = subscribeAndroidBluetoothEvents(() => {
+      refreshAndroidBluetoothPrinters(false);
+    });
+    return () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+      unsubscribe();
+    };
+  }, [thermalCaps.androidBluetooth, tab, printerSubTab, refreshAndroidBluetoothPrinters]);
 
   const [renderNow] = useState(() => Date.now());
 
@@ -149,29 +193,56 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
     );
   }
 
+  const tplPageSize = 4;
+  const tplTotalPages = Math.max(1, Math.ceil(state.whatsappTemplates.length / tplPageSize));
+  const safeTplPage = Math.min(Math.max(1, tplPage), tplTotalPages);
+  const pagedTemplates = state.whatsappTemplates.slice(
+    (safeTplPage - 1) * tplPageSize,
+    safeTplPage * tplPageSize
+  );
+
+  const logPageSize = 3;
+  const logTotalPages = Math.max(1, Math.ceil(state.whatsappLogs.length / logPageSize));
+  const safeLogPage = Math.min(Math.max(1, logPage), logTotalPages);
+  const pagedLogs = state.whatsappLogs.slice(
+    (safeLogPage - 1) * logPageSize,
+    safeLogPage * logPageSize
+  );
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       <SectionHeader
         title="Printer Thermal & WhatsApp POS"
         subtitle="Pengaturan kwitansi 58mm/80mm, 10 template notifikasi WhatsApp, dan log pengiriman"
       />
 
-      <FilterChipRow
-        options={[
-          { value: 'PRINTER' as const, label: 'Printer & Layout Kwitansi' },
-          { value: 'WA_AGENT' as const, label: 'Agent WA Business' },
-          { value: 'WA_TEMPLATES' as const, label: 'Template WhatsApp', count: state.whatsappTemplates.length },
-          { value: 'WA_LOGS' as const, label: 'Riwayat Pesan WA', count: state.whatsappLogs.length },
+      <CompactTabBar
+        ariaLabel="Navigasi printer dan WhatsApp"
+        tabs={[
+          { id: 'PRINTER', label: 'Printer & Layout Kwitansi' },
+          { id: 'WA_AGENT', label: 'Agent WA Business' },
+          { id: 'WA_TEMPLATES', label: 'Template WhatsApp', count: state.whatsappTemplates.length },
+          { id: 'WA_LOGS', label: 'Riwayat Pesan WA', count: state.whatsappLogs.length },
         ]}
-        selected={tab}
-        onSelect={setTab}
+        activeTab={tab}
+        onChange={setTab}
       />
 
       {tab === 'WA_AGENT' && <WhatsAppBusinessAgentPanel />}
 
       {tab === 'PRINTER' && (
-        <div className="space-y-5">
-          {/* Direct Hardware Thermal Printer Connection Card */}
+        <div className="space-y-3">
+          <CompactTabBar
+            ariaLabel="Sub-menu printer thermal"
+            tabs={[
+              { id: 'SETTINGS_PREVIEW', label: 'Pengaturan & Preview Nota' },
+              { id: 'HARDWARE_CONNECT', label: thermalStatus.connected ? 'Koneksi Hardware (Aktif)' : 'Koneksi Hardware Thermal' },
+            ]}
+            activeTab={printerSubTab}
+            onChange={setPrinterSubTab}
+          />
+
+          {printerSubTab === 'HARDWARE_CONNECT' && (
           <ReShoesCard className="space-y-3 border-[var(--primary)]/40">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -183,14 +254,17 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                   </p>
                 </div>
               </div>
-              <StatusBadge
-                label={
-                  thermalStatus.connected
-                    ? `Terhubung: ${thermalStatus.deviceName ?? 'Thermal'} (${thermalStatus.transport})`
-                    : 'Belum Terhubung'
-                }
-                tone={thermalStatus.connected ? 'success' : 'warning'}
-              />
+              <div className="flex items-center gap-2">
+                <CheckMorph checked={thermalStatus.connected} size={18} accent="info" />
+                <StatusBadge
+                  label={
+                    thermalStatus.connected
+                      ? `Terhubung: ${thermalStatus.deviceName ?? 'Thermal'} (${thermalStatus.transport})`
+                      : 'Belum Terhubung'
+                  }
+                  tone={thermalStatus.connected ? 'success' : 'warning'}
+                />
+              </div>
             </div>
 
             {thermalStatus.lastError && (
@@ -200,10 +274,38 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
             )}
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={printerBusy || !thermalCaps.bluetooth}
+              <BluetoothPulseButton
+                compact
+                connected={thermalStatus.connected && (thermalStatus.transport === 'BLUETOOTH' || thermalStatus.transport === 'ANDROID_SPP' || thermalStatus.transport === 'ANDROID_BLE')}
+                busy={printerBusy}
+                disabled={!thermalCaps.bluetooth && !thermalCaps.androidBluetooth}
+                label={
+                  thermalStatus.connected
+                    ? `BT Terhubung: ${thermalStatus.deviceName ?? 'Thermal'}`
+                    : 'Konek Bluetooth Thermal'
+                }
+                sublabel={
+                  thermalStatus.connected
+                    ? `Jalur ${thermalStatus.transport} aktif`
+                    : thermalCaps.androidBluetooth
+                      ? 'Ketuk printer di daftar Android atau pindai BLE'
+                      : 'Web Bluetooth ESC/POS'
+                }
                 onClick={async () => {
+                  if (thermalStatus.connected) {
+                    setPrinterBusy(true);
+                    try {
+                      await disconnectThermalPrinter();
+                      showToast('Koneksi printer Bluetooth diputus.', 'info');
+                    } finally {
+                      setPrinterBusy(false);
+                    }
+                    return;
+                  }
+                  if (thermalCaps.androidBluetooth) {
+                    refreshAndroidBluetoothPrinters(true);
+                    return;
+                  }
                   setPrinterBusy(true);
                   try {
                     const res = await connectThermalBluetooth();
@@ -217,11 +319,7 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                     setPrinterBusy(false);
                   }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-2 text-xs font-bold text-[var(--text-inverted)] disabled:opacity-50"
-              >
-                <Bluetooth className="h-3.5 w-3.5" />
-                Konek Bluetooth Thermal
-              </button>
+              />
 
               <button
                 type="button"
@@ -318,21 +416,64 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
             </div>
 
             {thermalCaps.androidBluetooth && (
-              <div className="space-y-2 border-t border-[var(--divider-subtle)] pt-3 text-xs">
+              <div className="space-y-2.5 border-t border-[var(--divider-subtle)] pt-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-bold text-[var(--text-primary)]">
-                    Printer Bluetooth Ter-pair (Mode APK Android)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleLoadAndroidPrinters}
-                    className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1 text-[11px] font-semibold hover:border-[var(--primary)]"
-                  >
-                    Muat Daftar Bluetooth
-                  </button>
+                  <div>
+                    <span className="font-bold text-[var(--text-primary)]">
+                      Printer Bluetooth Ter-pair (Mode APK Android)
+                    </span>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                      <StatusBadge
+                        label={androidBtStatus.hasPermission ? 'Izin BT Aktif' : 'Izin BT Belum'}
+                        tone={androidBtStatus.hasPermission ? 'success' : 'warning'}
+                      />
+                      <StatusBadge
+                        label={androidBtStatus.bluetoothEnabled ? 'Bluetooth HP Menyala' : 'Bluetooth HP Mati'}
+                        tone={androidBtStatus.bluetoothEnabled ? 'success' : 'error'}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!androidBtStatus.hasPermission && (
+                      <button
+                        type="button"
+                        onClick={() => requestAndroidBluetoothPermissions()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--brand-gold)] px-2.5 py-1.5 text-[11px] font-bold text-[#1C1917]"
+                      >
+                        Izinkan Bluetooth
+                      </button>
+                    )}
+                    {androidBtStatus.hasPermission && !androidBtStatus.bluetoothEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => requestEnableAndroidBluetooth()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--text-inverted)]"
+                      >
+                        Nyalakan Bluetooth
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openAndroidBluetoothSettings()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-[11px] font-semibold hover:border-[var(--primary)]"
+                    >
+                      <Settings className="h-3 w-3" />
+                      Pengaturan BT HP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => refreshAndroidBluetoothPrinters(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2.5 py-1.5 text-[11px] font-semibold hover:border-[var(--primary)]"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Muat Ulang
+                    </button>
+                  </div>
                 </div>
                 {androidListNote && (
-                  <p className="text-[11px] text-[var(--text-muted)]">{androidListNote}</p>
+                  <p className="rounded-lg bg-[var(--surface-secondary)] px-2.5 py-2 text-[11px] text-[var(--text-secondary)]">
+                    {androidListNote}
+                  </p>
                 )}
                 {androidPrinters.length > 0 && (
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -349,9 +490,10 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                             setPrinterBusy(true);
                             try {
                               const res = await connectAndroidThermalPrinter(dev.address);
+                              setAndroidBtStatus(getAndroidBluetoothBridgeStatus());
                               showToast(
                                 res.ok
-                                  ? `Terhubung langsung ke ${res.deviceName}`
+                                  ? `Terhubung langsung ke ${res.deviceName} (${res.transport === 'ANDROID_BLE' ? 'BLE' : 'SPP'})`
                                   : res.error || 'Gagal menghubungkan printer.',
                                 res.ok ? 'success' : 'error'
                               );
@@ -368,7 +510,9 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
                           <div className="min-w-0">
                             <div className="truncate font-bold">{dev.name}</div>
                             <div className="font-mono-num text-[10px] text-[var(--text-muted)]">
-                              {dev.address} {dev.isPrinterLikely ? '· Thermal' : ''}
+                              {dev.address}
+                              {dev.isPrinterLikely ? ' · Thermal' : ''}
+                              {dev.deviceType ? ` · ${dev.deviceType}` : ''}
                             </div>
                           </div>
                           <StatusBadge
@@ -383,9 +527,11 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
               </div>
             )}
           </ReShoesCard>
+          )}
 
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <ReShoesCard className="space-y-4">
+          {printerSubTab === 'SETTINGS_PREVIEW' && (
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <ReShoesCard className="space-y-3">
             <h3 className="text-sm font-extrabold">Pengaturan Printer & Konten Nota</h3>
 
             <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
@@ -567,40 +713,50 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
             </div>
           </ReShoesCard>
         </div>
+          )}
         </div>
       )}
 
       {tab === 'WA_TEMPLATES' && (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {state.whatsappTemplates.map((tpl) => {
-            const meta = WA_TEMPLATE_META[tpl.templateKey];
-            return (
-              <ReShoesCard key={tpl.templateKey} className="flex flex-col justify-between gap-3">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold">{meta.label}</span>
-                    <StatusBadge label={meta.category} tone={meta.category === 'POS' ? 'gold' : 'info'} />
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {pagedTemplates.map((tpl) => {
+              const meta = WA_TEMPLATE_META[tpl.templateKey];
+              return (
+                <ReShoesCard key={tpl.templateKey} className="flex flex-col justify-between gap-2.5">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold">{meta.label}</span>
+                      <StatusBadge label={meta.category} tone={meta.category === 'POS' ? 'gold' : 'info'} />
+                    </div>
+                    <pre className="mt-2 line-clamp-5 whitespace-pre-wrap rounded-xl bg-[var(--surface-secondary)] p-2.5 font-sans text-[11px] text-[var(--text-secondary)]">
+                      {tpl.body}
+                    </pre>
                   </div>
-                  <pre className="mt-2 max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl bg-[var(--surface-secondary)] p-3 font-sans text-[11px] text-[var(--text-secondary)]">
-                    {tpl.body}
-                  </pre>
-                </div>
-                <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2.5 text-xs">
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    {tpl.active ? 'Template Aktif' : 'Nonaktif'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setEditingTpl({ ...tpl })}
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-3 py-1.5 font-semibold hover:bg-[var(--surface-secondary)]"
-                  >
-                    <Edit3 className="h-3.5 w-3.5" />
-                    Edit Template
-                  </button>
-                </div>
-              </ReShoesCard>
-            );
-          })}
+                  <div className="flex items-center justify-between border-t border-[var(--divider-subtle)] pt-2 text-xs">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {tpl.active ? 'Template Aktif' : 'Nonaktif'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingTpl({ ...tpl })}
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] px-3 py-1.5 font-semibold hover:bg-[var(--surface-secondary)]"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Edit Template
+                    </button>
+                  </div>
+                </ReShoesCard>
+              );
+            })}
+          </div>
+          <PaginationBar
+            currentPage={safeTplPage}
+            totalItems={state.whatsappTemplates.length}
+            pageSize={tplPageSize}
+            onPageChange={setTplPage}
+            itemLabel="template"
+          />
         </div>
       )}
 
@@ -613,51 +769,60 @@ export const PosPrinterWhatsAppScreen: React.FC = () => {
           />
         ) : (
           <div className="space-y-3">
-            {state.whatsappLogs.map((log) => {
-              const badge = getStatusToneAndLabel(log.status);
-              const norm = normalizePhoneNumber(log.recipientPhone);
-              return (
-                <ReShoesCard key={log.id} className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono-num text-xs font-extrabold">{log.orderNumber}</span>
-                      <StatusBadge label={WA_TEMPLATE_META[log.templateKey]?.label ?? log.templateKey} tone="info" />
-                      <StatusBadge label={badge.label} tone={badge.tone} />
+            <div className="space-y-2.5">
+              {pagedLogs.map((log) => {
+                const badge = getStatusToneAndLabel(log.status);
+                const norm = normalizePhoneNumber(log.recipientPhone);
+                return (
+                  <ReShoesCard key={log.id} className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono-num text-xs font-extrabold">{log.orderNumber}</span>
+                        <StatusBadge label={WA_TEMPLATE_META[log.templateKey]?.label ?? log.templateKey} tone="info" />
+                        <StatusBadge label={badge.label} tone={badge.tone} />
+                      </div>
+                      <span className="text-[11px] text-[var(--text-muted)]">{formatDateTime(log.createdAt)}</span>
                     </div>
-                    <span className="text-[11px] text-[var(--text-muted)]">{formatDateTime(log.createdAt)}</span>
-                  </div>
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Tujuan: <span className="font-mono-num font-semibold">{log.recipientPhone}</span> • Oleh {log.sentByName}
-                  </div>
-                  <pre className="whitespace-pre-wrap rounded-xl bg-[var(--surface-secondary)] p-2.5 font-sans text-[11px] text-[var(--text-secondary)]">
-                    {log.messageBody}
-                  </pre>
-                  <div className="flex justify-end gap-2">
-                    {log.status === 'PENDING_APPROVAL' && (
-                      <button
-                        type="button"
-                        onClick={() => approvePendingWhatsAppLog(log.id)}
-                        className="inline-flex items-center gap-1 rounded-xl bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)]"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Setujui
-                      </button>
-                    )}
-                    {norm && (
-                      <a
-                        href={buildWaMeUrl(norm, log.messageBody)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 rounded-xl bg-[#167942] px-3 py-1.5 text-xs font-bold text-white"
-                      >
-                        <MessageCircle className="h-3.5 w-3.5" />
-                        Kirim Ulang WA
-                      </a>
-                    )}
-                  </div>
-                </ReShoesCard>
-              );
-            })}
+                    <div className="text-xs text-[var(--text-secondary)]">
+                      Tujuan: <span className="font-mono-num font-semibold">{log.recipientPhone}</span> • Oleh {log.sentByName}
+                    </div>
+                    <pre className="line-clamp-4 whitespace-pre-wrap rounded-xl bg-[var(--surface-secondary)] p-2.5 font-sans text-[11px] text-[var(--text-secondary)]">
+                      {log.messageBody}
+                    </pre>
+                    <div className="flex justify-end gap-2">
+                      {log.status === 'PENDING_APPROVAL' && (
+                        <button
+                          type="button"
+                          onClick={() => approvePendingWhatsAppLog(log.id)}
+                          className="inline-flex items-center gap-1 rounded-xl bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-[var(--text-inverted)]"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Setujui
+                        </button>
+                      )}
+                      {norm && (
+                        <a
+                          href={buildWaMeUrl(norm, log.messageBody)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-xl bg-[#167942] px-3 py-1.5 text-xs font-bold text-white"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          Kirim Ulang WA
+                        </a>
+                      )}
+                    </div>
+                  </ReShoesCard>
+                );
+              })}
+            </div>
+            <PaginationBar
+              currentPage={safeLogPage}
+              totalItems={state.whatsappLogs.length}
+              pageSize={logPageSize}
+              onPageChange={setLogPage}
+              itemLabel="riwayat pesan"
+            />
           </div>
         )
       )}

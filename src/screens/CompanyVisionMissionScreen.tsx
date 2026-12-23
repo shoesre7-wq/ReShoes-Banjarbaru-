@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Award, Compass, HeartHandshake, ShieldCheck, Sparkles, Target } from 'lucide-react';
+import { CompactTabBar } from '../components/SharedComponents';
 import {
   BUSINESS_CORE_VALUES,
   BUSINESS_MISSION_PILLARS,
@@ -8,6 +9,7 @@ import {
 } from '../data/companyVisionMissionData';
 
 export const CompanyVisionMissionScreen: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
+  const [visionTab, setVisionTab] = useState<'VISI' | 'MISI' | 'PETA_ARAH' | 'NILAI'>('VISI');
   const [selectedNodeId, setSelectedNodeId] = useState<string>('biz_visi');
 
   const selectedNode = useMemo(
@@ -18,9 +20,22 @@ export const CompanyVisionMissionScreen: React.FC<{ embedded?: boolean }> = ({ e
   );
 
   return (
-    <div className={embedded ? 'space-y-5' : 'space-y-5 pb-10'}>
+    <div className={embedded ? 'space-y-3' : 'space-y-3 pb-3'}>
+      <CompactTabBar
+        ariaLabel="Tab visi dan misi perusahaan"
+        activeTab={visionTab}
+        onChange={setVisionTab}
+        tabs={[
+          { id: 'VISI', label: 'Visi Usaha', icon: <Compass className="h-3.5 w-3.5" /> },
+          { id: 'MISI', label: '4 Pilar Misi', count: BUSINESS_MISSION_PILLARS.length, icon: <Target className="h-3.5 w-3.5" /> },
+          { id: 'PETA_ARAH', label: 'Peta Arah Usaha', icon: <Sparkles className="h-3.5 w-3.5" /> },
+          { id: 'NILAI', label: 'Nilai Inti', count: BUSINESS_CORE_VALUES.length, icon: <HeartHandshake className="h-3.5 w-3.5" /> },
+        ]}
+      />
+
       {/* Header Visi Usaha */}
-      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5 sm:p-6">
+      {visionTab === 'VISI' && (
+      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-default)] pb-4">
           <div className="max-w-4xl space-y-1.5">
             <div className="inline-flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
@@ -49,9 +64,11 @@ export const CompanyVisionMissionScreen: React.FC<{ embedded?: boolean }> = ({ e
           </p>
         </div>
       </section>
+      )}
 
       {/* Empat Pilar Misi Usaha */}
-      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5">
+      {visionTab === 'MISI' && (
+      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-default)] pb-3.5">
           <div>
             <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
@@ -95,9 +112,11 @@ export const CompanyVisionMissionScreen: React.FC<{ embedded?: boolean }> = ({ e
           ))}
         </div>
       </section>
+      )}
 
       {/* Diagram Visual Modern Strategi Usaha (Murni Bisnis) */}
-      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5">
+      {visionTab === 'PETA_ARAH' && (
+      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-default)] pb-3.5">
           <div>
             <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[var(--info)]">
@@ -271,9 +290,11 @@ export const CompanyVisionMissionScreen: React.FC<{ embedded?: boolean }> = ({ e
           </div>
         </div>
       </section>
+      )}
 
       {/* Budaya & Nilai Inti Usaha */}
-      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-5">
+      {visionTab === 'NILAI' && (
+      <section className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
         <div className="flex items-center gap-2 border-b border-[var(--border-default)] pb-3 text-xs font-extrabold uppercase tracking-wider text-[var(--success)]">
           <HeartHandshake className="h-4 w-4" />
           <span>Nilai Inti &amp; Budaya Kerja Bengkel ReShoes Banjarbaru</span>
@@ -304,6 +325,7 @@ export const CompanyVisionMissionScreen: React.FC<{ embedded?: boolean }> = ({ e
           ))}
         </div>
       </section>
+      )}
     </div>
   );
 };

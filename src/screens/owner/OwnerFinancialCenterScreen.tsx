@@ -18,11 +18,13 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   FilterChipRow,
   FullScreenPhotoModal,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
@@ -253,6 +255,9 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
 
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
   const [printReportType, setPrintReportType] = useState<OwnerFinancialReportType | null>(null);
+  const [reportsPage, setReportsPage] = useState(1);
+  const [settingsSubTab, setSettingsSubTab] = useState<'TARGETS' | 'LOYALTY' | 'SNAPSHOTS'>('TARGETS');
+  const [snapshotPage, setSnapshotPage] = useState(1);
 
   // Safe optional arrays for BI fields
   const cashAccounts = useMemo(() => state.cashAccounts ?? [], [state.cashAccounts]);
@@ -753,7 +758,7 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Owner Command Center & Business Intelligence"
         subtitle={`Akrual bebas double-counting • Periode Aktif: ${win.label} (vs ${win.prevLabel})`}
@@ -804,32 +809,18 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
         )}
       </ReShoesCard>
 
-      {/* 7 Unified Command Center Workspace Tabs */}
-      <div className="flex flex-wrap gap-2">
-        {workspaceTabs.map((tab) => {
-          const active = activeSection === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveSection(tab.id)}
-              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-bold transition-colors ${
-                active
-                  ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
-                  : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
-              }`}
-            >
-              {tab.icon}
-              <span>{tab.label}</span>
-              {tab.badge !== undefined && tab.badge > 0 && (
-                <span className="font-mono-num rounded bg-[var(--error-bg)] px-1.5 py-px text-[10px] font-extrabold text-[var(--error)]">
-                  {tab.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      {/* 9 Unified Command Center Workspace Tabs */}
+      <CompactTabBar
+        ariaLabel="Tab Owner Command Center"
+        activeTab={activeSection}
+        onChange={setActiveSection}
+        tabs={workspaceTabs.map((t) => ({
+          id: t.id,
+          label: t.label,
+          icon: t.icon,
+          count: t.badge,
+        }))}
+      />
 
       {/* Contextual System Information for Active Technical/BI Sub-Module (intentionally excluded on pure-business Visi & Misi tab) */}
       {activeOwnerSubModuleInfoKey && (
@@ -1007,86 +998,132 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
       {activeSection === 'SYNC_HEALTH' && <SyncMonitoringDashboardPanel />}
 
       {/* SECTION 6: EXECUTIVE REPORTS & CSV EXPORTS */}
-      {activeSection === 'REPORTS' && (
-        <div className="space-y-5">
-          <ReShoesCard className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-extrabold">Ekspor Dataset Mentah (CSV UTF-8 / Excel)</h3>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  Unduh rekapitulasi terstruktur untuk audit akuntan, pelaporan pajak UMKM, atau arsip Owner.
-                </p>
-              </div>
-              <StatusBadge label={`Periode: ${win.label}`} tone="info" />
-            </div>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
-              <button
-                type="button"
-                onClick={handleExportCashFlowCsv}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
-              >
-                <Download className="h-3.5 w-3.5 text-[var(--success)]" />
-                Cash Flow CSV
-              </button>
-              <button
-                type="button"
-                onClick={handleExportBepCsv}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
-              >
-                <Download className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
-                Break-Even CSV
-              </button>
-              <button
-                type="button"
-                onClick={handleExportBudgetCsv}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
-              >
-                <Download className="h-3.5 w-3.5 text-[var(--info)]" />
-                Budget vs Actual CSV
-              </button>
-              <button
-                type="button"
-                onClick={handleExportDailyOpsCsv}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
-              >
-                <Download className="h-3.5 w-3.5 text-[var(--primary)]" />
-                Operasi Harian CSV
-              </button>
-              <button
-                type="button"
-                onClick={handleExportClvCsv}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
-              >
-                <Download className="h-3.5 w-3.5 text-[var(--accent-purple)]" />
-                Customer CLV CSV
-              </button>
-            </div>
-          </ReShoesCard>
-
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {(Object.keys(OWNER_REPORT_META) as OwnerFinancialReportType[]).map((type) => (
-              <ReShoesCard key={type} className="flex flex-col justify-between gap-4">
+      {activeSection === 'REPORTS' && (() => {
+        const allReportTypes = Object.keys(OWNER_REPORT_META) as OwnerFinancialReportType[];
+        const reportPageSize = 6;
+        const safeReportPage = Math.min(
+          Math.max(1, reportsPage),
+          Math.max(1, Math.ceil(allReportTypes.length / reportPageSize))
+        );
+        const pagedReportTypes = allReportTypes.slice(
+          (safeReportPage - 1) * reportPageSize,
+          safeReportPage * reportPageSize
+        );
+        return (
+          <div className="space-y-3">
+            <ReShoesCard className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-extrabold">{OWNER_REPORT_META[type].title}</h3>
-                  <p className="mt-1 text-xs text-[var(--text-secondary)]">{OWNER_REPORT_META[type].subtitle}</p>
+                  <h3 className="text-sm font-extrabold">Ekspor Dataset Mentah (CSV UTF-8 / Excel)</h3>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Unduh rekapitulasi terstruktur untuk audit akuntan, pelaporan pajak UMKM, atau arsip Owner.
+                  </p>
                 </div>
+                <StatusBadge label={`Periode: ${win.label}`} tone="info" />
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
                 <button
                   type="button"
-                  onClick={() => setPrintReportType(type)}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+                  onClick={handleExportCashFlowCsv}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
                 >
-                  <Printer className="h-4 w-4" />
-                  Pratinjau &amp; Cetak PDF / Thermal
+                  <Download className="h-3.5 w-3.5 text-[var(--success)]" />
+                  Cash Flow CSV
                 </button>
-              </ReShoesCard>
-            ))}
+                <button
+                  type="button"
+                  onClick={handleExportBepCsv}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--brand-gold)]" />
+                  Break-Even CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportBudgetCsv}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--info)]" />
+                  Budget vs Actual CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportDailyOpsCsv}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--primary)]" />
+                  Operasi Harian CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportClvCsv}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs font-bold hover:border-[var(--border-strong)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--accent-purple)]" />
+                  Customer CLV CSV
+                </button>
+              </div>
+            </ReShoesCard>
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+              {pagedReportTypes.map((type) => (
+                <ReShoesCard key={type} className="flex flex-col justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold">{OWNER_REPORT_META[type].title}</h3>
+                    <p className="mt-1 text-xs text-[var(--text-secondary)]">{OWNER_REPORT_META[type].subtitle}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPrintReportType(type)}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--primary)] px-4 py-2 text-xs font-bold text-[var(--text-inverted)]"
+                  >
+                    <Printer className="h-4 w-4" />
+                    Pratinjau &amp; Cetak PDF / Thermal
+                  </button>
+                </ReShoesCard>
+              ))}
+            </div>
+            <PaginationBar
+              currentPage={safeReportPage}
+              totalItems={allReportTypes.length}
+              pageSize={reportPageSize}
+              onPageChange={setReportsPage}
+              itemLabel="laporan"
+            />
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* SECTION 7: UNIFIED OWNER SETTINGS */}
-      {activeSection === 'SETTINGS' && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {activeSection === 'SETTINGS' && (() => {
+        const snapPageSize = 6;
+        const safeSnapPage = Math.min(
+          Math.max(1, snapshotPage),
+          Math.max(1, Math.ceil(state.financialSnapshots.length / snapPageSize))
+        );
+        const pagedSnapshots = state.financialSnapshots.slice(
+          (safeSnapPage - 1) * snapPageSize,
+          safeSnapPage * snapPageSize
+        );
+        return (
+        <div className="space-y-3">
+          <CompactTabBar
+            ariaLabel="Subtab Pengaturan Owner"
+            activeTab={settingsSubTab}
+            onChange={setSettingsSubTab}
+            tabs={[
+              { id: 'TARGETS', label: 'Target Keuangan & Kapasitas', icon: <Sliders className="h-3.5 w-3.5" /> },
+              { id: 'LOYALTY', label: 'Aturan Loyalty & Tier', icon: <Award className="h-3.5 w-3.5" /> },
+              {
+                id: 'SNAPSHOTS',
+                label: 'Snapshot P&L Terkunci',
+                count: state.financialSnapshots.length,
+                icon: <Lock className="h-3.5 w-3.5" />,
+              },
+            ]}
+          />
+          {settingsSubTab === 'TARGETS' && (
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
           {/* Owner Target Settings */}
           <ReShoesCard className="space-y-3 text-xs">
             <div className="flex items-center justify-between">
@@ -1169,9 +1206,12 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
               </div>
             </div>
           </ReShoesCard>
+        </div>
+          )}
 
           {/* Loyalty Rules Config */}
-          <ReShoesCard className="space-y-3 text-xs lg:col-span-2">
+          {settingsSubTab === 'LOYALTY' && (
+          <ReShoesCard className="space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Award className="h-4 w-4 text-[var(--accent-purple)]" />
@@ -1233,9 +1273,11 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
               </label>
             </div>
           </ReShoesCard>
+          )}
 
           {/* Locked Snapshots Archive */}
-          <ReShoesCard className="space-y-3 text-xs lg:col-span-2">
+          {settingsSubTab === 'SNAPSHOTS' && (
+          <ReShoesCard className="space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-extrabold">Riwayat Snapshot P&amp;L Terkunci ({state.financialSnapshots.length})</h3>
               <button
@@ -1250,29 +1292,40 @@ export const OwnerFinancialCenterScreen: React.FC<{ initialSection?: OwnerComman
             {state.financialSnapshots.length === 0 ? (
               <p className="text-[var(--text-muted)]">Belum ada snapshot dikunci.</p>
             ) : (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {state.financialSnapshots.map((snap) => (
-                  <div
-                    key={snap.id}
-                    className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
-                  >
-                    <div>
-                      <div className="font-bold">{snap.periodLabel}</div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
-                        Dikunci oleh {snap.lockedByName} • {formatDateTime(snap.lockedAtMillis)}
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {pagedSnapshots.map((snap) => (
+                    <div
+                      key={snap.id}
+                      className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                    >
+                      <div>
+                        <div className="font-bold">{snap.periodLabel}</div>
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          Dikunci oleh {snap.lockedByName} • {formatDateTime(snap.lockedAtMillis)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="font-mono-num font-extrabold">{formatRupiah(snap.netProfitRp)}</div>
+                        <div className="text-[10px] text-[var(--text-muted)]">Net Profit</div>
                       </div>
                     </div>
-                    <div className="text-right">
-                      <div className="font-mono-num font-extrabold">{formatRupiah(snap.netProfitRp)}</div>
-                      <div className="text-[10px] text-[var(--text-muted)]">Net Profit</div>
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
+                <PaginationBar
+                  currentPage={safeSnapPage}
+                  totalItems={state.financialSnapshots.length}
+                  pageSize={snapPageSize}
+                  onPageChange={setSnapshotPage}
+                  itemLabel="snapshot"
+                />
               </div>
             )}
           </ReShoesCard>
+          )}
         </div>
-      )}
+        );
+      })()}
 
       {/* Modal Add OPEX */}
       <ModalDialog open={opexModalOpen} onClose={() => setOpexModalOpen(false)} title="Catat Biaya Operasional (OPEX)">

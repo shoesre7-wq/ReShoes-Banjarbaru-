@@ -1,4 +1,5 @@
 import {
+  deleteObject,
   getDownloadURL,
   getMetadata,
   getStorage,
@@ -8,9 +9,20 @@ import {
 } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { firebaseApp, firebaseAuth } from './gmailAuth';
+import { optimizeImageIntoThreeTiers } from '../utils/imageOptimizer';
 import type { MediaSourcePlatform, MediaVariant } from '../types/models';
 
 export const DEFAULT_WORKSHOP_ID = 'reshoes-banjarbaru';
+
+export function getConfiguredStorageBucket(): string | null {
+  const bucket = (firebaseConfig.storageBucket || '').trim();
+  return bucket || null;
+}
+
+export function isFirebaseStorageDownloadUrl(url?: string | null): boolean {
+  const clean = (url || '').trim();
+  return /^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com)\//i.test(clean);
+}
 
 let storageInstance: FirebaseStorage | null = null;
 let storageBlockedReason: string | null = null;
@@ -103,6 +115,7 @@ function classifyStorageError(err: unknown): { code: string; message: string; bl
 export interface FirebaseStorageUploadResult {
   uploaded: boolean;
   verified: boolean;
+  storageBucket: string | null;
   storagePaths: {
     thumbnailPath: string;
     mediumPath: string;
@@ -134,6 +147,7 @@ export async function uploadThreeTierToFirebaseStorage(params: {
 }): Promise<FirebaseStorageUploadResult> {
   const workshopId = sanitizeToken(params.workshopId || DEFAULT_WORKSHOP_ID, DEFAULT_WORKSHOP_ID);
   const photoId = sanitizeToken(params.photoId, 'img');
+  const storageBucket = getConfiguredStorageBucket();
   const storagePaths = buildWorkshopPhotoStoragePaths({
     workshopId,
     photoId,
@@ -143,6 +157,7 @@ export async function uploadThreeTierToFirebaseStorage(params: {
   const baseEmpty: FirebaseStorageUploadResult = {
     uploaded: false,
     verified: false,
+    storageBucket,
     storagePaths,
     downloadUrls: { thumbnailUrl: null, mediumUrl: null, originalUrl: null },
     verifiedAt: null,
@@ -239,6 +254,7 @@ export async function uploadThreeTierToFirebaseStorage(params: {
     return {
       uploaded: true,
       verified: Boolean(urls.THUMBNAIL && urls.MEDIUM && urls.ORIGINAL),
+      storageBucket,
       storagePaths,
       downloadUrls: {
         thumbnailUrl: urls.THUMBNAIL,
@@ -322,4 +338,127 @@ export async function resolveFirebaseStorageDownloadUrl(storagePath?: string | n
 
   inFlightUrlResolutions.set(clean, task);
   return task;
+}
+
+export interface DataUrlFirebaseUploadResult extends FirebaseStorageUploadResult {
+  checksumSha256: string | null;
+  mimeType: string | null;
+  imageWidth: number | null;
+  imageHeight: number | null;
+  fileSizeBytes: number | null;
+}
+
+export async function uploadDataUrlToFirebaseStorage(params: {
+  dataUrl: string;
+  workshopId?: string;
+  photoId: string;
+  orderId: string;
+  sourcePlatform?: MediaSourcePlatform;
+}): Promise<DataUrlFirebaseUploadResult> {
+  const emptyFail = (errorMessage: string, skippedReason: string | null = null): DataUrlFirebaseUploadResult => ({
+    uploaded: false,
+    verified: false,
+    storageBucket: getConfiguredStorageBucket(),
+    storagePaths: buildWorkshopPhotoStoragePaths({
+      workshopId: params.workshopId,
+      photoId: params.photoId,
+      mimeType: 'image/webp',
+    }),
+    downloadUrls: { thumbnailUrl: null, mediumUrl: null, originalUrl: null },
+    verifiedAt: null,
+    errorCode: skippedReason ? `storage/${skippedReason.toLowerCase()}` : 'storage/invalid-data-url',
+    errorMessage,
+    skippedReason,
+    checksumSha256: null,
+    mimeType: null,
+    imageWidth: null,
+    imageHeight: null,
+    fileSizeBytes: null,
+  });
+
+  if (!params.dataUrl || !params.dataUrl.startsWith('data:image/')) {
+    return emptyFail('Data gambar tidak valid untuk diunggah ke Cloud Storage for Firebase.');
+  }
+
+  try {
+    const resp = await fetch(params.dataUrl);
+    const blob = await resp.blob();
+    if (!blob || blob.size <= 0) {
+      return emptyFail('Blob gambar kosong.');
+    }
+    const optimized = await optimizeImageIntoThreeTiers(blob);
+    const res = await uploadThreeTierToFirebaseStorage({
+      workshopId: params.workshopId,
+      photoId: params.photoId,
+      orderId: params.orderId,
+      mimeType: optimized.mimeType,
+      checksumSha256: optimized.checksumSha256,
+      checksumThumbSha256: optimized.checksumThumbSha256,
+      checksumMediumSha256: optimized.checksumMediumSha256,
+      sourcePlatform: params.sourcePlatform,
+      thumbnailBlob: optimized.thumbnailBlob,
+      mediumBlob: optimized.mediumBlob,
+      originalBlob: optimized.originalBlob,
+    });
+    return {
+      ...res,
+      checksumSha256: optimized.checksumSha256,
+      mimeType: optimized.mimeType,
+      imageWidth: optimized.imageWidth,
+      imageHeight: optimized.imageHeight,
+      fileSizeBytes: optimized.originalSizeBytes,
+    };
+  } catch (err) {
+    const classified = classifyStorageError(err);
+    return emptyFail(classified.message);
+  }
+}
+
+export async function deletePhotoFromFirebaseStorage(params: {
+  workshopId?: string;
+  photoId: string;
+  storagePaths?: Array<string | null | undefined>;
+}): Promise<{ deletedCount: number; failedCount: number }> {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified) {
+    return { deletedCount: 0, failedCount: 0 };
+  }
+  const storage = getFirebaseStorage();
+  if (!storage) {
+    return { deletedCount: 0, failedCount: 0 };
+  }
+
+  const workshopId = sanitizeToken(params.workshopId || DEFAULT_WORKSHOP_ID, DEFAULT_WORKSHOP_ID);
+  const photoId = sanitizeToken(params.photoId, '');
+  const explicitPaths = (params.storagePaths ?? [])
+    .map((p) => (p || '').trim())
+    .filter((p) => Boolean(p) && p.startsWith('workshops/'));
+
+  const candidatePaths = new Set<string>(explicitPaths);
+  if (candidatePaths.size === 0 && photoId) {
+    const base = `workshops/${workshopId}/photos/${photoId}`;
+    for (const ext of ['webp', 'jpg', 'png']) {
+      candidatePaths.add(`${base}/thumbnail.${ext}`);
+      candidatePaths.add(`${base}/medium.${ext}`);
+      candidatePaths.add(`${base}/original.${ext}`);
+    }
+  }
+
+  let deletedCount = 0;
+  let failedCount = 0;
+  for (const path of candidatePaths) {
+    try {
+      await deleteObject(ref(storage, path));
+      downloadUrlCache.delete(path);
+      deletedCount += 1;
+    } catch (err) {
+      const code = String((err as { code?: string } | null)?.code || '');
+      if (code === 'storage/object-not-found') {
+        downloadUrlCache.delete(path);
+        continue;
+      }
+      failedCount += 1;
+    }
+  }
+  return { deletedCount, failedCount };
 }

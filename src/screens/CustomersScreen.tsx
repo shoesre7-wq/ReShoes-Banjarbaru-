@@ -16,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   FilterChipRow,
   GoogleWriteConfirmModal,
@@ -63,6 +64,7 @@ export const CustomersScreen: React.FC = () => {
     showToast,
   } = useReShoes();
 
+  const [custTab, setCustTab] = useState<'LIST' | 'GOOGLE'>('LIST');
   const [search, setSearch] = useState('');
   const [segmentFilter, setSegmentFilter] = useState<CustomerListFilter>('ALL');
   const [editing, setEditing] = useState<Partial<Customer> | null>(null);
@@ -242,10 +244,10 @@ export const CustomersScreen: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Database Customer Retail"
-        subtitle="Entitas pelanggan terpisah (unik by ID, nomor HP boleh berubah/kosong) + sinkronisasi Google Docs & Google Sheets."
+        subtitle="Entitas pelanggan terpisah (unik by ID, nomor HP boleh berubah/kosong) + sinkronisasi Google Docs & Sheets."
         action={
           <button
             type="button"
@@ -258,7 +260,7 @@ export const CustomersScreen: React.FC = () => {
         }
       />
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <KpiMetricCard
           title="Total Customer"
           value={String(state.customers.length)}
@@ -272,7 +274,10 @@ export const CustomersScreen: React.FC = () => {
           subtitle={`${customerOpsStats.unpaidCustomersCount} pelanggan belum lunas`}
           icon={<AlertTriangle className="h-4 w-4" />}
           accent={customerOpsStats.totalReceivablesRp > 0 ? 'error' : 'success'}
-          onClick={() => setSegmentFilter('UNPAID')}
+          onClick={() => {
+            setCustTab('LIST');
+            setSegmentFilter('UNPAID');
+          }}
         />
         <KpiMetricCard
           title="Siap Diambil"
@@ -280,7 +285,10 @@ export const CustomersScreen: React.FC = () => {
           subtitle="Ketuk untuk filter & kirim WA"
           icon={<PackageCheck className="h-4 w-4" />}
           accent="success"
-          onClick={() => setSegmentFilter('READY_PICKUP')}
+          onClick={() => {
+            setCustTab('LIST');
+            setSegmentFilter('READY_PICKUP');
+          }}
         />
         <KpiMetricCard
           title="Akumulasi Belanja"
@@ -291,7 +299,18 @@ export const CustomersScreen: React.FC = () => {
         />
       </div>
 
+      <CompactTabBar
+        ariaLabel="Tab database customer"
+        activeTab={custTab}
+        onChange={setCustTab}
+        tabs={[
+          { id: 'LIST', label: 'Daftar Customer', icon: <Users className="h-3.5 w-3.5" />, count: filteredCustomers.length },
+          { id: 'GOOGLE', label: 'Sync Google Docs & Sheets', icon: <FileSpreadsheet className="h-3.5 w-3.5" />, count: state.googleSyncLogs.length },
+        ]}
+      />
+
       {/* Google Workspace OAuth & Sync Panel */}
+      {custTab === 'GOOGLE' && (
       <ReShoesCard className="bento-hero-glow space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -396,8 +415,11 @@ export const CustomersScreen: React.FC = () => {
           </div>
         )}
       </ReShoesCard>
+      )}
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {custTab === 'LIST' && (
+        <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="relative w-full max-w-sm">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--text-muted)]" />
           <input
@@ -424,6 +446,8 @@ export const CustomersScreen: React.FC = () => {
 
       <ResponsiveDataView
         data={filteredCustomers}
+        defaultPageSize={8}
+        itemLabel="customer"
         emptyState={
           <EmptyStateCard
             icon={<Users className="h-6 w-6" />}
@@ -637,6 +661,8 @@ export const CustomersScreen: React.FC = () => {
           );
         }}
       />
+        </div>
+      )}
 
       {/* Add/Edit Customer Modal */}
       <ModalDialog

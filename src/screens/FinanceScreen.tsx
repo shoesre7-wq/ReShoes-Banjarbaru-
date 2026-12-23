@@ -12,10 +12,12 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   KpiMetricCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
@@ -59,6 +61,10 @@ export const FinanceScreen: React.FC = () => {
   } = useReShoes();
 
   const [selectedMonth, setSelectedMonth] = useState(currentPeriodMonth());
+  const [financeTab, setFinanceTab] = useState<'PAYROLL' | 'EARNINGS'>('PAYROLL');
+  const [payrollPage, setPayrollPage] = useState(1);
+  const [earningPage, setEarningPage] = useState(1);
+  const [financePageSize, setFinancePageSize] = useState(6);
   const [adjModalPayroll, setAdjModalPayroll] = useState<Payroll | null>(null);
   const [adjAmount, setAdjAmount] = useState(0);
   const [adjReason, setAdjReason] = useState('');
@@ -115,8 +121,14 @@ export const FinanceScreen: React.FC = () => {
     ? scopedPayrolls.reduce((a, p) => a + p.outstandingRp, 0)
     : totalGross;
 
+  const safePayrollPage = Math.min(Math.max(1, payrollPage), Math.max(1, Math.ceil(scopedPayrolls.length / financePageSize)));
+  const pagedPayrolls = scopedPayrolls.slice((safePayrollPage - 1) * financePageSize, safePayrollPage * financePageSize);
+
+  const safeEarningPage = Math.min(Math.max(1, earningPage), Math.max(1, Math.ceil(scopedEarnings.length / financePageSize)));
+  const pagedEarnings = scopedEarnings.slice((safeEarningPage - 1) * financePageSize, safeEarningPage * financePageSize);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title={isManager ? 'Keuangan & Payroll Teknisi' : 'Upah & Slip Gaji Saya'}
         subtitle={`Periode ${formatPeriodMonthLabel(selectedMonth)} • Upah terbit otomatis saat QC disetujui (${WAGE_POLICY_METHOD_LABELS[state.settings.wagePolicyMethod ?? 'TECHNICIAN_BASED']})`}
@@ -201,13 +213,19 @@ export const FinanceScreen: React.FC = () => {
         />
       </div>
 
-      {/* Payroll Batches */}
-      <div className="space-y-3">
-        <SectionHeader
-          title="Daftar Payroll Bulanan"
-          subtitle="Alur: Draft -> Ditinjau -> Disetujui -> Dibayar Sebagian / Lunas"
-        />
+      <CompactTabBar
+        ariaLabel="Navigasi keuangan dan payroll"
+        activeTab={financeTab}
+        onChange={setFinanceTab}
+        tabs={[
+          { id: 'PAYROLL', label: 'Payroll Bulanan', icon: <Wallet className="h-3.5 w-3.5" />, count: scopedPayrolls.length },
+          { id: 'EARNINGS', label: 'Rincian Upah Tahap', icon: <DollarSign className="h-3.5 w-3.5" />, count: scopedEarnings.length },
+        ]}
+      />
 
+      {/* Payroll Batches */}
+      {financeTab === 'PAYROLL' && (
+      <div className="space-y-3">
         {scopedPayrolls.length === 0 ? (
           <EmptyStateCard
             icon={<Wallet className="h-6 w-6" />}
@@ -219,8 +237,8 @@ export const FinanceScreen: React.FC = () => {
             }
           />
         ) : (
-          <div className="space-y-3">
-            {scopedPayrolls.map((pay) => {
+          <div className="space-y-2.5">
+            {pagedPayrolls.map((pay) => {
               const badge = getStatusToneAndLabel(pay.status);
               const netPayable = Math.max(0, pay.grossEarningsRp + pay.adjustmentTotalRp);
               return (
@@ -347,13 +365,27 @@ export const FinanceScreen: React.FC = () => {
                 </ReShoesCard>
               );
             })}
+            <PaginationBar
+              currentPage={safePayrollPage}
+              totalItems={scopedPayrolls.length}
+              pageSize={financePageSize}
+              onPageChange={setPayrollPage}
+              onPageSizeChange={(s) => {
+                setFinancePageSize(s);
+                setPayrollPage(1);
+                setEarningPage(1);
+              }}
+              pageSizeOptions={[6, 10, 20]}
+              itemLabel="payroll"
+            />
           </div>
         )}
       </div>
+      )}
 
       {/* Detailed Earnings Breakdown */}
+      {financeTab === 'EARNINGS' && (
       <div className="space-y-3">
-        <SectionHeader title="Rincian Upah Per Tahap" subtitle={`${scopedEarnings.length} catatan upah QC approved`} />
         {scopedEarnings.length === 0 ? (
           <EmptyStateCard
             icon={<DollarSign className="h-6 w-6" />}
@@ -361,22 +393,23 @@ export const FinanceScreen: React.FC = () => {
             subtitle="Upah akan otomatis muncul setiap kali tahap pengerjaan disetujui Quality Control."
           />
         ) : (
+          <div className="space-y-2.5">
           <div className="overflow-x-auto rounded-2xl border border-[var(--border-default)] bg-[var(--surface-primary)]">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[var(--border-default)] bg-[var(--surface-secondary)] text-[11px] font-bold uppercase text-[var(--text-muted)]">
-                  <th className="px-4 py-3">Sepatu</th>
-                  <th className="px-4 py-3">Layanan & Tahap</th>
-                  <th className="px-4 py-3">Teknisi & Level</th>
-                  <th className="px-4 py-3">Metode & Snapshot</th>
-                  <th className="px-4 py-3">Tanggal</th>
-                  <th className="px-4 py-3 text-right">Nominal</th>
-                  <th className="px-4 py-3 text-center">Approval / Bayar</th>
-                  {isManager && <th className="px-4 py-3 text-center">Aksi</th>}
+                  <th className="px-3.5 py-2.5">Sepatu</th>
+                  <th className="px-3.5 py-2.5">Layanan & Tahap</th>
+                  <th className="px-3.5 py-2.5">Teknisi & Level</th>
+                  <th className="px-3.5 py-2.5">Metode & Snapshot</th>
+                  <th className="px-3.5 py-2.5">Tanggal</th>
+                  <th className="px-3.5 py-2.5 text-right">Nominal</th>
+                  <th className="px-3.5 py-2.5 text-center">Approval / Bayar</th>
+                  {isManager && <th className="px-3.5 py-2.5 text-center">Aksi</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--divider-subtle)]">
-                {scopedEarnings.map((e) => {
+                {pagedEarnings.map((e) => {
                   const badge = getStatusToneAndLabel(e.paidStatus);
                   return (
                     <tr key={e.id} className="hover:bg-[var(--surface-secondary)]/40">
@@ -432,8 +465,23 @@ export const FinanceScreen: React.FC = () => {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            currentPage={safeEarningPage}
+            totalItems={scopedEarnings.length}
+            pageSize={financePageSize}
+            onPageChange={setEarningPage}
+            onPageSizeChange={(s) => {
+              setFinancePageSize(s);
+              setPayrollPage(1);
+              setEarningPage(1);
+            }}
+            pageSizeOptions={[6, 10, 20]}
+            itemLabel="upah tahap"
+          />
+          </div>
         )}
       </div>
+      )}
 
       {/* Adjustment Modal */}
       <ModalDialog

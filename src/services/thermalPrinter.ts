@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { PrinterReceiptSettings } from '../types/models';
 
-export type ThermalTransportType = 'NONE' | 'ANDROID_SPP' | 'BLUETOOTH' | 'SERIAL' | 'USB';
+export type ThermalTransportType = 'NONE' | 'ANDROID_SPP' | 'ANDROID_BLE' | 'BLUETOOTH' | 'SERIAL' | 'USB';
 
 export interface ThermalPrinterConnectionState {
   connected: boolean;
@@ -14,7 +14,7 @@ export interface ThermalPrinterConnectionState {
 
 export interface ThermalPrintResult {
   ok: boolean;
-  mode: 'ANDROID_SPP' | 'BLUETOOTH' | 'SERIAL' | 'USB' | 'BROWSER_FALLBACK';
+  mode: 'ANDROID_SPP' | 'ANDROID_BLE' | 'BLUETOOTH' | 'SERIAL' | 'USB' | 'BROWSER_FALLBACK';
   message: string;
 }
 
@@ -22,12 +22,27 @@ export interface AndroidPairedPrinterInfo {
   name: string;
   address: string;
   isPrinterLikely: boolean;
+  deviceType?: string;
+}
+
+export interface AndroidBluetoothBridgeStatus {
+  supported: boolean;
+  bluetoothEnabled: boolean;
+  hasPermission: boolean;
+  connected: boolean;
+  transport: string;
+  deviceName: string;
+  deviceAddress: string;
+  lastError: string;
 }
 
 interface AndroidThermalBridge {
   isSupported: () => boolean;
+  isBluetoothEnabled?: () => boolean;
   hasBluetoothPermission: () => boolean;
   requestPermissions: () => void;
+  requestEnableBluetooth?: () => void;
+  openBluetoothSettings?: () => void;
   getStatus: () => string;
   listPairedPrinters: () => string;
   connectPrinter: (address: string) => string;
@@ -237,10 +252,145 @@ export function getThermalCapabilities(): {
   };
 }
 
+export function getAndroidBluetoothBridgeStatus(): AndroidBluetoothBridgeStatus {
+  const bridge = getAndroidBridge();
+  if (!bridge) {
+    return {
+      supported: false,
+      bluetoothEnabled: false,
+      hasPermission: false,
+      connected: false,
+      transport: 'NONE',
+      deviceName: '',
+      deviceAddress: '',
+      lastError: '',
+    };
+  }
+  try {
+    const raw = JSON.parse(bridge.getStatus()) as Partial<AndroidBluetoothBridgeStatus>;
+    const btEnabled =
+      typeof raw.bluetoothEnabled === 'boolean'
+        ? raw.bluetoothEnabled
+        : typeof bridge.isBluetoothEnabled === 'function'
+          ? Boolean(bridge.isBluetoothEnabled())
+          : true;
+    return {
+      supported: true,
+      bluetoothEnabled: btEnabled,
+      hasPermission: Boolean(raw.hasPermission ?? bridge.hasBluetoothPermission()),
+      connected: Boolean(raw.connected),
+      transport: raw.transport || (raw.connected ? 'ANDROID_SPP' : 'NONE'),
+      deviceName: raw.deviceName || '',
+      deviceAddress: raw.deviceAddress || '',
+      lastError: raw.lastError || '',
+    };
+  } catch {
+    return {
+      supported: true,
+      bluetoothEnabled: typeof bridge.isBluetoothEnabled === 'function' ? Boolean(bridge.isBluetoothEnabled()) : true,
+      hasPermission: Boolean(bridge.hasBluetoothPermission()),
+      connected: false,
+      transport: 'NONE',
+      deviceName: '',
+      deviceAddress: '',
+      lastError: '',
+    };
+  }
+}
+
+export function requestAndroidBluetoothPermissions(): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge) return false;
+  try {
+    bridge.requestPermissions();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function requestEnableAndroidBluetooth(): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge) return false;
+  try {
+    if (typeof bridge.requestEnableBluetooth === 'function') {
+      bridge.requestEnableBluetooth();
+      return true;
+    }
+    if (typeof bridge.openBluetoothSettings === 'function') {
+      bridge.openBluetoothSettings();
+      return true;
+    }
+  } catch {
+    // Ignore errors
+  }
+  return false;
+}
+
+export function openAndroidBluetoothSettings(): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge) return false;
+  try {
+    if (typeof bridge.openBluetoothSettings === 'function') {
+      bridge.openBluetoothSettings();
+      return true;
+    }
+  } catch {
+    // Ignore errors
+  }
+  return false;
+}
+
+export function syncAndroidThermalStatus(): AndroidBluetoothBridgeStatus {
+  const status = getAndroidBluetoothBridgeStatus();
+  if (status.supported) {
+    if (status.connected) {
+      const transport: ThermalTransportType =
+        status.transport === 'ANDROID_BLE' ? 'ANDROID_BLE' : 'ANDROID_SPP';
+      if (status.deviceAddress) {
+        activeAndroidPrinterAddress = status.deviceAddress;
+      }
+      emitState({
+        connected: true,
+        transport,
+        deviceName: status.deviceName || 'Printer Bluetooth',
+        deviceAddress: status.deviceAddress,
+        lastError: null,
+        busy: false,
+      });
+    } else if (currentState.transport === 'ANDROID_SPP' || currentState.transport === 'ANDROID_BLE') {
+      emitState({
+        connected: false,
+        transport: 'NONE',
+        deviceName: '',
+        deviceAddress: '',
+      });
+    }
+  }
+  return status;
+}
+
+export function subscribeAndroidBluetoothEvents(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  const handler = () => listener();
+  window.addEventListener('reshoes:android-bluetooth-permission', handler);
+  window.addEventListener('reshoes:android-bluetooth-enabled', handler);
+  window.addEventListener('reshoes:app-resume', handler);
+  return () => {
+    window.removeEventListener('reshoes:android-bluetooth-permission', handler);
+    window.removeEventListener('reshoes:android-bluetooth-enabled', handler);
+    window.removeEventListener('reshoes:app-resume', handler);
+  };
+}
+
 export function listAndroidPairedPrinters(): {
   ok: boolean;
   printers: AndroidPairedPrinterInfo[];
   error?: string;
+  needsPermission?: boolean;
+  needsBluetoothEnable?: boolean;
+  bluetoothEnabled?: boolean;
+  hasPermission?: boolean;
 } {
   const bridge = getAndroidBridge();
   if (!bridge) {
@@ -251,11 +401,19 @@ export function listAndroidPairedPrinters(): {
       ok?: boolean;
       printers?: AndroidPairedPrinterInfo[];
       error?: string;
+      needsPermission?: boolean;
+      needsBluetoothEnable?: boolean;
+      bluetoothEnabled?: boolean;
+      hasPermission?: boolean;
     };
     return {
       ok: Boolean(parsed.ok),
       printers: Array.isArray(parsed.printers) ? parsed.printers : [],
       error: parsed.error,
+      needsPermission: Boolean(parsed.needsPermission),
+      needsBluetoothEnable: Boolean(parsed.needsBluetoothEnable),
+      bluetoothEnabled: parsed.bluetoothEnabled,
+      hasPermission: parsed.hasPermission,
     };
   } catch {
     return { ok: false, printers: [], error: 'Gagal membaca daftar printer Bluetooth Android.' };
@@ -264,7 +422,15 @@ export function listAndroidPairedPrinters(): {
 
 export async function connectAndroidThermalPrinter(
   targetAddress?: string
-): Promise<{ ok: boolean; deviceName?: string; deviceAddress?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  deviceName?: string;
+  deviceAddress?: string;
+  transport?: 'ANDROID_SPP' | 'ANDROID_BLE';
+  needsPermission?: boolean;
+  needsBluetoothEnable?: boolean;
+  error?: string;
+}> {
   const bridge = getAndroidBridge();
   if (!bridge) {
     return { ok: false, error: 'Bridge Bluetooth Android tidak tersedia di browser web.' };
@@ -277,26 +443,39 @@ export async function connectAndroidThermalPrinter(
       ok?: boolean;
       deviceName?: string;
       deviceAddress?: string;
+      transport?: string;
+      needsPermission?: boolean;
+      needsBluetoothEnable?: boolean;
       error?: string;
     };
     if (!res.ok) {
+      if (res.needsBluetoothEnable) {
+        requestEnableAndroidBluetooth();
+      }
       const err = res.error || 'Gagal terhubung ke printer Bluetooth Android.';
       emitState({ busy: false, lastError: err });
-      return { ok: false, error: err };
+      return {
+        ok: false,
+        needsPermission: Boolean(res.needsPermission),
+        needsBluetoothEnable: Boolean(res.needsBluetoothEnable),
+        error: err,
+      };
     }
     const deviceName = res.deviceName || 'Printer Bluetooth';
     const deviceAddress = res.deviceAddress || addr;
+    const transport: 'ANDROID_SPP' | 'ANDROID_BLE' =
+      res.transport === 'ANDROID_BLE' ? 'ANDROID_BLE' : 'ANDROID_SPP';
     activeAndroidPrinterAddress = deviceAddress;
     saveAndroidAddress(deviceAddress);
     emitState({
       connected: true,
-      transport: 'ANDROID_SPP',
+      transport,
       deviceName,
       deviceAddress,
       lastError: null,
       busy: false,
     });
-    return { ok: true, deviceName, deviceAddress };
+    return { ok: true, deviceName, deviceAddress, transport };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal terhubung ke printer Bluetooth Android.';
     emitState({ busy: false, lastError: msg });
@@ -700,11 +879,11 @@ export async function connectThermalUsb(): Promise<{ ok: boolean; deviceName?: s
 
 async function sendBytesOverActiveTransport(payload: Uint8Array): Promise<ThermalTransportType> {
   const androidBridge = getAndroidBridge();
-  if (currentState.transport === 'ANDROID_SPP' && androidBridge) {
+  if ((currentState.transport === 'ANDROID_SPP' || currentState.transport === 'ANDROID_BLE') && androidBridge) {
     const b64 = uint8ToBase64(payload);
     const res = JSON.parse(
       androidBridge.printEscPosBase64(activeAndroidPrinterAddress || readSavedAndroidAddress(), b64)
-    ) as { ok?: boolean; deviceName?: string; deviceAddress?: string; error?: string };
+    ) as { ok?: boolean; transport?: string; deviceName?: string; deviceAddress?: string; error?: string };
     if (!res.ok) {
       emitState({ connected: false, transport: 'NONE', deviceName: '', deviceAddress: '' });
       throw new Error(res.error || 'Gagal mencetak via Bluetooth Android.');
@@ -713,7 +892,7 @@ async function sendBytesOverActiveTransport(payload: Uint8Array): Promise<Therma
       activeAndroidPrinterAddress = res.deviceAddress;
       saveAndroidAddress(res.deviceAddress);
     }
-    return 'ANDROID_SPP';
+    return res.transport === 'ANDROID_BLE' ? 'ANDROID_BLE' : 'ANDROID_SPP';
   }
 
   if (activeBleChar && activeBleDevice?.gatt) {

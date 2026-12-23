@@ -18,9 +18,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   KpiMetricCard,
   ModalDialog,
+  PaginationBar,
   ReShoesCard,
   ResponsiveSvgChart,
   StatusBadge,
@@ -95,6 +97,13 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [confirmShareOpen, setConfirmShareOpen] = useState(false);
   const [sharingDrive, setSharingDrive] = useState(false);
+  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'MEDIA' | 'DEVICES_LOGS' | 'CONTROL_CENTER'>('OVERVIEW');
+  const [localQueuePage, setLocalQueuePage] = useState(1);
+  const [devicesPage, setDevicesPage] = useState(1);
+  const [conflictsPage, setConflictsPage] = useState(1);
+  const [mediaAssetsPage, setMediaAssetsPage] = useState(1);
+  const [syncLogsPage, setSyncLogsPage] = useState(1);
+  const [pageSize, setPageSize] = useState(8);
 
   const loadDashboard = useCallback(
     async (silent = false) => {
@@ -247,10 +256,23 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
   const localQueueItems = offlineSyncStatus?.queueItems ?? [];
   const localOutboxItems = offlineSyncStatus?.outboxItems ?? [];
 
+  const paginate = <T,>(items: T[], page: number, size: number) => {
+    const safeTotalPages = Math.max(1, Math.ceil(items.length / Math.max(1, size)));
+    const safePage = Math.min(Math.max(1, page), safeTotalPages);
+    const start = (safePage - 1) * size;
+    return { safePage, slice: items.slice(start, start + size) };
+  };
+
+  const localQueuePaged = paginate(localQueueItems, localQueuePage, Math.min(pageSize, 6));
+  const devicesPaged = paginate(summary.devices, devicesPage, pageSize);
+  const conflictsPaged = paginate(summary.recentConflicts, conflictsPage, Math.min(pageSize, 6));
+  const mediaAssetsPaged = paginate(summary.recentMediaAssets, mediaAssetsPage, pageSize);
+  const syncLogsPaged = paginate(summary.recentSyncLogs, syncLogsPage, pageSize);
+
   return (
-    <div className="space-y-4">
-      {/* 1. Health Banner + Action Controls */}
-      <ReShoesCard className="space-y-3">
+    <div className="space-y-3">
+      {/* Compact Health Banner + Action Controls */}
+      <ReShoesCard className="space-y-2.5 p-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -315,6 +337,31 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
         </div>
       </ReShoesCard>
 
+      <CompactTabBar
+        ariaLabel="Tab monitoring sinkronisasi"
+        activeTab={activeTab}
+        onChange={setActiveTab}
+        tabs={[
+          { id: 'OVERVIEW', label: 'Ringkasan', icon: <Activity className="h-3.5 w-3.5" /> },
+          {
+            id: 'MEDIA',
+            label: 'Media & Storage',
+            count: summary.recentMediaAssets.length + localQueueItems.length,
+            icon: <Cloud className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'DEVICES_LOGS',
+            label: 'Perangkat & Log',
+            count: summary.devices.length,
+            icon: <Layers className="h-3.5 w-3.5" />,
+          },
+          { id: 'CONTROL_CENTER', label: 'Kontrol Media', icon: <Database className="h-3.5 w-3.5" /> },
+        ]}
+      />
+
+      {/* TAB 1: RINGKASAN */}
+      {activeTab === 'OVERVIEW' && (
+        <div className="space-y-3">
       {/* 2. 4 KPI Summary Cards */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <KpiMetricCard
@@ -339,9 +386,9 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
           icon={<Wifi className="h-4 w-4" />}
         />
         <KpiMetricCard
-          title="Antrean Upload & Drive"
+          title="Antrean Upload Foto"
           value={`${summary.mediaStats.completedCount} / ${summary.mediaStats.totalAssets}`}
-          subtitle={`Drive: ${summary.mediaStats.driveSyncedCount} · Aktif: ${activeQueueCount} · Gagal: ${summary.mediaStats.failedCount}`}
+          subtitle={`Firebase Storage aktif · Aktif: ${activeQueueCount} · Gagal: ${summary.mediaStats.failedCount}`}
           accent={summary.mediaStats.failedCount > 0 ? 'error' : 'success'}
           icon={<UploadCloud className="h-4 w-4" />}
         />
@@ -400,8 +447,8 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
               detail: `Cursor #${summary.latestCursor} + optimistic version lock`,
             },
             {
-              step: '4. SQLite WAL + Storage',
-              detail: `${summary.databaseStats.ordersCount} order · ${summary.mediaStats.totalAssets} media (${summary.mediaStats.driveSyncedCount} di Drive)`,
+              step: '4. Cloud Storage + Firestore',
+              detail: `${summary.databaseStats.ordersCount} order · ${summary.mediaStats.totalAssets} metadata foto (URL unduhan Firebase Storage)`,
             },
             {
               step: '5. Broadcast 6 Perangkat',
@@ -418,9 +465,14 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
           ))}
         </div>
       </ReShoesCard>
+        </div>
+      )}
 
-      {/* 5. Google Drive Status & Local IndexedDB Queue */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {/* TAB 2: MEDIA & STORAGE */}
+      {activeTab === 'MEDIA' && (
+        <div className="space-y-3">
+      {/* 5. Firebase Storage Status, Optional Drive Archive & Local IndexedDB Queue */}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         <ReShoesCard className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -465,7 +517,7 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
           {!driveStagingStatus.driveConnected ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] p-2.5 text-xs">
               <span className="text-[var(--text-secondary)]">
-                <strong>Pemisahan aktif:</strong> Firebase Firestore khusus database &amp; tautan foto, sedangkan file foto disimpan di <strong>Google Drive</strong> (server menahan salinan aman sementara sampai Drive terhubung).
+                <strong>Arsitektur aktif:</strong> File foto diunggah <strong>hanya ke Cloud Storage for Firebase</strong>, lalu URL unduhan &amp; metadatanya disimpan bersama data operasional di <strong>Cloud Firestore</strong>. Google Drive hanya digunakan sebagai <em>backup arsip manual opsional</em>.
               </span>
               <button
                 type="button"
@@ -580,46 +632,112 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
               Tidak ada antrean upload foto lokal saat ini.
             </div>
           ) : (
-            <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
-              {localQueueItems.slice(0, 12).map((item) => {
-                const canCancel =
-                  item.status !== 'COMPLETED' && item.status !== 'CANCELLED';
-                return (
-                  <div
-                    key={item.photoId}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <StatusBadge label={item.status} tone={getUploadStatusTone(item.status)} />
-                        <span className="truncate font-semibold text-[var(--text-primary)]">{item.fileName}</span>
+            <div className="space-y-2">
+              <div className="space-y-1.5">
+                {localQueuePaged.slice.map((item) => {
+                  const canCancel =
+                    item.status !== 'COMPLETED' && item.status !== 'CANCELLED';
+                  return (
+                    <div
+                      key={item.photoId}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <StatusBadge label={item.status} tone={getUploadStatusTone(item.status)} />
+                          <span className="truncate font-semibold text-[var(--text-primary)]">{item.fileName}</span>
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          {item.stageType} · {formatBytes(item.fileSize)} · retry {item.retryCount}
+                          {item.lastError ? ` · ${item.lastError}` : ''}
+                        </div>
                       </div>
-                      <div className="font-mono-num mt-0.5 text-[11px] text-[var(--text-muted)]">
-                        {item.stageType} · {formatBytes(item.fileSize)} · retry {item.retryCount}
-                        {item.lastError ? ` · ${item.lastError}` : ''}
-                      </div>
+                      {canCancel && (
+                        <button
+                          type="button"
+                          disabled={cancellingId === item.photoId}
+                          onClick={() => void handleCancelQueueItem(item.photoId)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 py-1 text-[11px] font-bold text-[var(--error)] hover:bg-[var(--error-bg)] disabled:opacity-50"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          Batal
+                        </button>
+                      )}
                     </div>
-                    {canCancel && (
-                      <button
-                        type="button"
-                        disabled={cancellingId === item.photoId}
-                        onClick={() => void handleCancelQueueItem(item.photoId)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 py-1 text-[11px] font-bold text-[var(--error)] hover:bg-[var(--error-bg)] disabled:opacity-50"
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                        Batal
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+              <PaginationBar
+                currentPage={localQueuePaged.safePage}
+                totalItems={localQueueItems.length}
+                pageSize={Math.min(pageSize, 6)}
+                onPageChange={setLocalQueuePage}
+                itemLabel="antrean"
+              />
             </div>
           )}
         </ReShoesCard>
       </div>
 
+      {/* Recent Media Assets (paginated) */}
+      <ReShoesCard className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+            Aset Media Terbaru ({summary.recentMediaAssets.length})
+          </h4>
+        </div>
+        {summary.recentMediaAssets.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-default)] py-5 text-center text-xs text-[var(--text-muted)]">
+            Belum ada aset media terpisah yang tersimpan di tabel media_assets.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
+              {mediaAssetsPaged.slice.map((m) => (
+                <div
+                  key={m.photoId}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusBadge label={m.uploadStatus} tone={getUploadStatusTone(m.uploadStatus)} />
+                      <span className="truncate font-semibold text-[var(--text-primary)]">{m.fileName}</span>
+                    </div>
+                    <div className="font-mono-num mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      {m.stageType} · Thumb {formatBytes(m.thumbnailSize)} · Med {formatBytes(m.mediumSize)} · Orig{' '}
+                      {formatBytes(m.fileSize)}
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-[10px] font-semibold text-[var(--text-secondary)]">
+                    {m.storageProvider === 'FIREBASE_STORAGE'
+                      ? 'Firebase Storage'
+                      : m.driveWebViewLink
+                        ? 'Drive Arsip (Lama)'
+                        : 'Server Store'}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <PaginationBar
+              currentPage={mediaAssetsPaged.safePage}
+              totalItems={summary.recentMediaAssets.length}
+              pageSize={pageSize}
+              onPageChange={setMediaAssetsPage}
+              onPageSizeChange={setPageSize}
+              pageSizeOptions={[6, 8, 12, 20]}
+              itemLabel="aset"
+            />
+          </div>
+        )}
+      </ReShoesCard>
+        </div>
+      )}
+
+      {/* TAB 3: PERANGKAT & LOG */}
+      {activeTab === 'DEVICES_LOGS' && (
+        <div className="space-y-3">
       {/* 6. Device Cursors Table */}
-      <ReShoesCard className="space-y-3">
+      <ReShoesCard className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
             Status Cursor Perangkat &amp; Pengguna ({summary.devices.length} perangkat tercatat)
@@ -647,7 +765,7 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--divider-subtle)]">
-                {summary.devices.map((dev) => {
+                {devicesPaged.slice.map((dev) => {
                   const lag = Math.max(0, summary.latestCursor - dev.lastCursor);
                   const connTone: BadgeTone =
                     dev.connectionStatus === 'ONLINE'
@@ -691,13 +809,23 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
                 })}
               </tbody>
             </table>
+            <PaginationBar
+              className="mt-2.5"
+              currentPage={devicesPaged.safePage}
+              totalItems={summary.devices.length}
+              pageSize={pageSize}
+              onPageChange={setDevicesPage}
+              onPageSizeChange={setPageSize}
+              pageSizeOptions={[6, 8, 12, 20]}
+              itemLabel="perangkat"
+            />
           </div>
         )}
       </ReShoesCard>
 
-      {/* 7. Recent Conflicts + Recent Sync Logs + Recent Media Assets */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ReShoesCard className="space-y-3">
+      {/* Conflicts + Sync Logs (Paginated side-by-side) */}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        <ReShoesCard className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
               Log Konflik OCC ({summary.recentConflicts.length})
@@ -714,109 +842,95 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
               Belum ada konflik versi antar-perangkat yang terdeteksi.
             </div>
           ) : (
-            <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
-              {summary.recentConflicts.map((c) => (
-                <div
-                  key={c.id}
-                  className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <span className="font-bold text-[var(--text-primary)]">
-                      {c.entityType} · {c.recordId}
-                    </span>
-                    <StatusBadge label={c.resolution} tone="warning" />
+            <div className="space-y-2">
+              <div className="space-y-1.5">
+                {conflictsPaged.slice.map((c) => (
+                  <div
+                    key={c.id}
+                    className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="font-bold text-[var(--text-primary)]">
+                        {c.entityType} · {c.recordId}
+                      </span>
+                      <StatusBadge label={c.resolution} tone="warning" />
+                    </div>
+                    <div className="font-mono-num mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                      Oleh {c.actorName} · v{c.expectedVersion} vs server v{c.serverVersion} · Field:{' '}
+                      {c.conflictFields.join(', ') || '-'}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{formatDateTime(c.createdAt)}</div>
                   </div>
-                  <div className="font-mono-num mt-1 text-[11px] text-[var(--text-secondary)]">
-                    Oleh {c.actorName} · v{c.expectedVersion} vs server v{c.serverVersion} · Field:{' '}
-                    {c.conflictFields.join(', ') || '-'}
-                  </div>
-                  <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{formatDateTime(c.createdAt)}</div>
-                </div>
-              ))}
+                ))}
+              </div>
+              <PaginationBar
+                currentPage={conflictsPaged.safePage}
+                totalItems={summary.recentConflicts.length}
+                pageSize={Math.min(pageSize, 6)}
+                onPageChange={setConflictsPage}
+                itemLabel="konflik"
+              />
             </div>
           )}
         </ReShoesCard>
 
-        <ReShoesCard className="space-y-3">
+        <ReShoesCard className="space-y-2.5">
           <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-            Aset Media Terbaru ({summary.recentMediaAssets.length})
+            Riwayat Eksekusi Sinkronisasi ({summary.recentSyncLogs.length})
           </h4>
-          {summary.recentMediaAssets.length === 0 ? (
+          {summary.recentSyncLogs.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--border-default)] py-5 text-center text-xs text-[var(--text-muted)]">
-              Belum ada aset media terpisah yang tersimpan di tabel media_assets.
+              Belum ada log sinkronisasi tercatat.
             </div>
           ) : (
-            <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
-              {summary.recentMediaAssets.slice(0, 12).map((m) => (
-                <div
-                  key={m.photoId}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-                >
-                  <div className="min-w-0 flex-1">
+            <div className="space-y-2">
+              <div className="space-y-1 text-xs">
+                {syncLogsPaged.slice.map((log) => (
+                  <div
+                    key={log.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--divider-subtle)] px-2.5 py-1.5"
+                  >
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <StatusBadge label={m.uploadStatus} tone={getUploadStatusTone(m.uploadStatus)} />
-                      <span className="truncate font-semibold text-[var(--text-primary)]">{m.fileName}</span>
+                      <StatusBadge
+                        label={log.status}
+                        tone={log.status === 'SUCCESS' ? 'success' : log.status === 'FAILED' ? 'error' : 'warning'}
+                      />
+                      <span className="font-bold text-[var(--text-primary)]">{log.syncType}</span>
+                      <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                        {log.deviceId} · #{log.cursorFrom}→#{log.cursorTo} ({log.changesCount})
+                      </span>
                     </div>
-                    <div className="font-mono-num mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      {m.stageType} · Thumb {formatBytes(m.thumbnailSize)} · Med {formatBytes(m.mediumSize)} · Orig{' '}
-                      {formatBytes(m.fileSize)}
+                    <div className="font-mono-num flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                      <span>{Math.round(log.durationMs)} ms</span>
+                      <span>{formatBytes(log.bytesTransferred)}</span>
                     </div>
+                    {log.errorMessage && (
+                      <div className="flex w-full items-center gap-1 text-[11px] text-[var(--error)]">
+                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                        {log.errorMessage}
+                      </div>
+                    )}
                   </div>
-                  <span className="shrink-0 text-[10px] font-semibold text-[var(--text-secondary)]">
-                    {m.driveWebViewLink ? 'Drive + Server' : 'Server Store'}
-                  </span>
-                </div>
-              ))}
+                ))}
+              </div>
+              <PaginationBar
+                currentPage={syncLogsPaged.safePage}
+                totalItems={summary.recentSyncLogs.length}
+                pageSize={pageSize}
+                onPageChange={setSyncLogsPage}
+                onPageSizeChange={setPageSize}
+                pageSizeOptions={[6, 8, 12, 20]}
+                itemLabel="log"
+              />
             </div>
           )}
         </ReShoesCard>
       </div>
+        </div>
+      )}
 
-      {/* 8. Recent Sync Execution Logs */}
-      <ReShoesCard className="space-y-3">
-        <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-          Riwayat Eksekusi Sinkronisasi Terbaru ({summary.recentSyncLogs.length})
-        </h4>
-        {summary.recentSyncLogs.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[var(--border-default)] py-5 text-center text-xs text-[var(--text-muted)]">
-            Belum ada log sinkronisasi tercatat.
-          </div>
-        ) : (
-          <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1 text-xs">
-            {summary.recentSyncLogs.slice(0, 15).map((log) => (
-              <div
-                key={log.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--divider-subtle)] px-3 py-1.5"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusBadge
-                    label={log.status}
-                    tone={log.status === 'SUCCESS' ? 'success' : log.status === 'FAILED' ? 'error' : 'warning'}
-                  />
-                  <span className="font-bold text-[var(--text-primary)]">{log.syncType}</span>
-                  <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                    {log.deviceId} · #{log.cursorFrom} → #{log.cursorTo} ({log.changesCount} perubahan)
-                  </span>
-                </div>
-                <div className="font-mono-num flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
-                  <span>{Math.round(log.durationMs)} ms</span>
-                  <span>{formatBytes(log.bytesTransferred)}</span>
-                  <span>{formatDateTime(log.createdAt)}</span>
-                </div>
-                {log.errorMessage && (
-                  <div className="flex w-full items-center gap-1 text-[11px] text-[var(--error)]">
-                    <AlertTriangle className="h-3 w-3 shrink-0" />
-                    {log.errorMessage}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </ReShoesCard>
-
-      {/* 9. Enterprise Media Synchronization Control Center */}
-      <MediaControlCenterPanel />
+      {/* TAB 4: KONTROL MEDIA */}
+      {activeTab === 'CONTROL_CENTER' && <MediaControlCenterPanel />}
     </div>
   );
 };

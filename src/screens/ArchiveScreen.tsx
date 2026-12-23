@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Archive, CheckCircle2, Trash2 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   KpiMetricCard,
   ModalDialog,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -27,6 +29,9 @@ export const ArchiveScreen: React.FC = () => {
     showToast,
   } = useReShoes();
 
+  const [archiveTab, setArchiveTab] = useState<'BATCH' | 'MONTHLY'>('BATCH');
+  const [batchPage, setBatchPage] = useState(1);
+  const [monthPage, setMonthPage] = useState(1);
   const [startMonth, setStartMonth] = useState(currentPeriodMonth());
   const [endMonth, setEndMonth] = useState(currentPeriodMonth());
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
@@ -67,15 +72,22 @@ export const ArchiveScreen: React.FC = () => {
     setSelectedMonths((prev) => (prev.includes(pm) ? prev.filter((m) => m !== pm) : [...prev, pm]));
   };
 
+  const pageSize = 6;
+  const safeBatchPage = Math.min(Math.max(1, batchPage), Math.max(1, Math.ceil(state.archiveBatches.length / pageSize)));
+  const pagedBatches = state.archiveBatches.slice((safeBatchPage - 1) * pageSize, safeBatchPage * pageSize);
+
+  const safeMonthPage = Math.min(Math.max(1, monthPage), Math.max(1, Math.ceil(monthlyBuckets.length / pageSize)));
+  const pagedMonths = monthlyBuckets.slice((safeMonthPage - 1) * pageSize, safeMonthPage * pageSize);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Arsip Dua Bulanan & Reset Order"
         subtitle="Arsipkan order selesai dengan hash integritas. Data keuangan akrual Owner tetap tersimpan utuh."
       />
 
       {/* Dry-run summary */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <KpiMetricCard title="Order Siap Arsip" value={String(dryRun.eligibleOrders)} accent="info" />
         <KpiMetricCard title="Pasang Sepatu" value={String(dryRun.eligibleShoes)} accent="info" />
         <KpiMetricCard
@@ -90,8 +102,19 @@ export const ArchiveScreen: React.FC = () => {
         />
       </div>
 
+      <CompactTabBar
+        ariaLabel="Tab arsip dan reset"
+        activeTab={archiveTab}
+        onChange={setArchiveTab}
+        tabs={[
+          { id: 'BATCH', label: 'Arsip Dua Bulanan', icon: <Archive className="h-3.5 w-3.5" />, count: state.archiveBatches.length },
+          { id: 'MONTHLY', label: 'Reset Selektif Per Bulan', icon: <Trash2 className="h-3.5 w-3.5" />, count: monthlyBuckets.length },
+        ]}
+      />
+
       {/* Bi-Monthly Archive Generator */}
-      <ReShoesCard className="space-y-4">
+      {archiveTab === 'BATCH' && (
+      <ReShoesCard className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-extrabold">Buat Batch Arsip Periode</h3>
@@ -126,7 +149,7 @@ export const ArchiveScreen: React.FC = () => {
 
         {state.archiveBatches.length > 0 && (
           <div className="space-y-2.5 pt-2">
-            {state.archiveBatches.map((b) => {
+            {pagedBatches.map((b) => {
               const badge = getStatusToneAndLabel(b.status);
               return (
                 <div
@@ -176,12 +199,21 @@ export const ArchiveScreen: React.FC = () => {
                 </div>
               );
             })}
+            <PaginationBar
+              currentPage={safeBatchPage}
+              totalItems={state.archiveBatches.length}
+              pageSize={pageSize}
+              onPageChange={setBatchPage}
+              itemLabel="batch arsip"
+            />
           </div>
         )}
       </ReShoesCard>
+      )}
 
       {/* Monthly Order Batch Reset Section */}
-      <ReShoesCard className="space-y-4">
+      {archiveTab === 'MONTHLY' && (
+      <ReShoesCard className="space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h3 className="text-sm font-extrabold">Reset Batch Order Per Bulan (Pembersihan Selektif)</h3>
@@ -202,8 +234,9 @@ export const ArchiveScreen: React.FC = () => {
         {monthlyBuckets.length === 0 ? (
           <p className="text-xs text-[var(--text-muted)]">Belum ada data order yang dikelompokkan per bulan.</p>
         ) : (
+          <div className="space-y-2.5">
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-            {monthlyBuckets.map((mb) => {
+            {pagedMonths.map((mb) => {
               const checked = selectedMonths.includes(mb.periodMonth);
               return (
                 <div
@@ -228,6 +261,14 @@ export const ArchiveScreen: React.FC = () => {
                 </div>
               );
             })}
+          </div>
+          <PaginationBar
+            currentPage={safeMonthPage}
+            totalItems={monthlyBuckets.length}
+            pageSize={pageSize}
+            onPageChange={setMonthPage}
+            itemLabel="bulan"
+          />
           </div>
         )}
 
@@ -259,6 +300,7 @@ export const ArchiveScreen: React.FC = () => {
           </div>
         )}
       </ReShoesCard>
+      )}
 
       <ModalDialog
         open={confirmResetOpen}

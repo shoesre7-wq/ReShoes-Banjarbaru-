@@ -1803,7 +1803,28 @@ app.post('/api/orders/:id/payment/reverse', (req, res) => {
 app.post('/api/orders/:id/photos', (req, res) => {
   try {
     const { photos } = req.body as {
-      photos: Array<{ dataUrl: string; sizeBytes: number; docType: OrderPhotoDocType; caption?: string; shoeId?: string | null }>;
+      photos: Array<{
+        photoId?: string;
+        dataUrl: string;
+        sizeBytes: number;
+        docType: OrderPhotoDocType;
+        caption?: string;
+        shoeId?: string | null;
+        storageProvider?: 'FIREBASE_STORAGE' | 'SERVER_DURABLE' | 'GOOGLE_DRIVE' | 'LEGACY_INLINE' | 'MISSING';
+        storageBucket?: string | null;
+        thumbnailPath?: string | null;
+        mediumPath?: string | null;
+        originalPath?: string | null;
+        thumbnailUrl?: string | null;
+        mediumUrl?: string | null;
+        originalUrl?: string | null;
+        checksumSha256?: string | null;
+        mimeType?: string | null;
+        imageWidth?: number | null;
+        imageHeight?: number | null;
+        sourcePlatform?: 'ANDROID_APK' | 'WEB' | 'SERVER';
+        verifiedAt?: number | null;
+      }>;
     };
     const snapshot = queueEngine.addOrderPhotos(actorIdFromReq(req), req.params.id, photos ?? [], 'QUEUE_DELTA');
     broadcastSnapshot('order:photos', snapshot);
@@ -2079,20 +2100,50 @@ app.post('/api/queue/unclaim', (req, res) => {
 app.post('/api/queue/photo', (req, res) => {
   try {
     const actorId = actorIdFromReq(req) ?? '';
-    const { assignmentId, photoType, imageDataUrl, fileSizeBytes, caption } = req.body as {
+    const body = req.body as {
       assignmentId: string;
+      photoId?: string;
       photoType: PhotoType;
       imageDataUrl: string;
       fileSizeBytes: number;
       caption?: string;
+      storageProvider?: 'FIREBASE_STORAGE' | 'SERVER_DURABLE' | 'GOOGLE_DRIVE' | 'LEGACY_INLINE' | 'MISSING';
+      storageBucket?: string | null;
+      thumbnailPath?: string | null;
+      mediumPath?: string | null;
+      originalPath?: string | null;
+      thumbnailUrl?: string | null;
+      mediumUrl?: string | null;
+      originalUrl?: string | null;
+      checksumSha256?: string | null;
+      mimeType?: string | null;
+      imageWidth?: number | null;
+      imageHeight?: number | null;
+      sourcePlatform?: 'ANDROID_APK' | 'WEB' | 'SERVER';
+      verifiedAt?: number | null;
     };
     const snapshot = queueEngine.uploadWorkPhoto({
       actorId,
-      assignmentId,
-      photoType,
-      imageDataUrl,
-      fileSizeBytes: Number(fileSizeBytes),
-      caption,
+      assignmentId: body.assignmentId,
+      photoId: body.photoId,
+      photoType: body.photoType,
+      imageDataUrl: body.imageDataUrl,
+      fileSizeBytes: Number(body.fileSizeBytes),
+      caption: body.caption,
+      storageProvider: body.storageProvider,
+      storageBucket: body.storageBucket,
+      thumbnailPath: body.thumbnailPath,
+      mediumPath: body.mediumPath,
+      originalPath: body.originalPath,
+      thumbnailUrl: body.thumbnailUrl,
+      mediumUrl: body.mediumUrl,
+      originalUrl: body.originalUrl,
+      checksumSha256: body.checksumSha256,
+      mimeType: body.mimeType,
+      imageWidth: body.imageWidth,
+      imageHeight: body.imageHeight,
+      sourcePlatform: body.sourcePlatform,
+      verifiedAt: body.verifiedAt,
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('queue:photo', snapshot);
@@ -4420,6 +4471,9 @@ app.post('/api/media/upload', (req, res) => {
       originalDataUrl?: string;
       thumbnailDataUrl?: string;
       mediumDataUrl?: string;
+      fileSize?: number;
+      thumbnailSize?: number;
+      mediumSize?: number;
       checksumSha256?: string;
       checksumThumbSha256?: string | null;
       checksumMediumSha256?: string | null;
@@ -4428,16 +4482,28 @@ app.post('/api/media/upload', (req, res) => {
       thumbnailFileId?: string | null;
       mediumFileId?: string | null;
       driveWebViewLink?: string | null;
+      storageBucket?: string | null;
       thumbnailPath?: string | null;
       mediumPath?: string | null;
       originalPath?: string | null;
+      thumbnailUrl?: string | null;
+      mediumUrl?: string | null;
+      originalUrl?: string | null;
       storageProvider?: 'FIREBASE_STORAGE' | 'SERVER_DURABLE' | 'GOOGLE_DRIVE' | 'LEGACY_INLINE' | 'MISSING';
       sourcePlatform?: 'ANDROID_APK' | 'WEB' | 'SERVER';
       deviceId?: string | null;
       uploadDurationMs?: number | null;
+      verifiedAt?: number | null;
     };
-    if (!body.originalDataUrl || !body.orderId) {
-      res.status(400).json({ error: 'orderId dan originalDataUrl wajib diisi.', code: 'INVALID_MEDIA_PAYLOAD' });
+    const hasCloudUrls = Boolean(
+      (body.originalUrl && /^https:\/\//i.test(body.originalUrl)) ||
+        (body.mediumUrl && /^https:\/\//i.test(body.mediumUrl))
+    );
+    if (!body.orderId || (!body.originalDataUrl && !hasCloudUrls)) {
+      res.status(400).json({
+        error: 'orderId serta originalDataUrl atau URL Cloud Storage for Firebase wajib diisi.',
+        code: 'INVALID_MEDIA_PAYLOAD',
+      });
       return;
     }
     const result = queueEngine.uploadAsyncMediaAndAttach({
@@ -4458,6 +4524,9 @@ app.post('/api/media/upload', (req, res) => {
       originalDataUrl: body.originalDataUrl,
       thumbnailDataUrl: body.thumbnailDataUrl,
       mediumDataUrl: body.mediumDataUrl,
+      fileSize: body.fileSize,
+      thumbnailSize: body.thumbnailSize,
+      mediumSize: body.mediumSize,
       checksumSha256: body.checksumSha256,
       checksumThumbSha256: body.checksumThumbSha256 ?? null,
       checksumMediumSha256: body.checksumMediumSha256 ?? null,
@@ -4466,13 +4535,18 @@ app.post('/api/media/upload', (req, res) => {
       thumbnailFileId: body.thumbnailFileId ?? null,
       mediumFileId: body.mediumFileId ?? null,
       driveWebViewLink: body.driveWebViewLink ?? null,
+      storageBucket: body.storageBucket ?? null,
       thumbnailPath: body.thumbnailPath ?? null,
       mediumPath: body.mediumPath ?? null,
       originalPath: body.originalPath ?? null,
+      thumbnailUrl: body.thumbnailUrl ?? null,
+      mediumUrl: body.mediumUrl ?? null,
+      originalUrl: body.originalUrl ?? null,
       storageProvider: body.storageProvider,
       sourcePlatform: body.sourcePlatform,
       deviceId: body.deviceId ?? null,
       uploadDurationMs: body.uploadDurationMs ?? null,
+      verifiedAt: body.verifiedAt ?? null,
       snapshotMode: 'QUEUE_DELTA',
     });
     broadcastSnapshot('media:uploaded', result.snapshot);

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -10,6 +10,8 @@ import {
   KeyRound,
   Lock,
   Package,
+  Pause,
+  Play,
   ShieldCheck,
   Sparkles,
   UserCheck,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useReShoes } from '../store/ReShoesContext';
 import { AppScreenId } from '../types/models';
+import { CheckMorph } from './InteractiveUiEffects';
 
 export interface KidErdEntity {
   id: string;
@@ -597,7 +600,22 @@ const renderEntityIcon = (iconKey: KidErdEntity['iconKey'], className: string) =
 export const BusinessLogicErdKidFriendly: React.FC = () => {
   const { state, setCurrentScreen } = useReShoes();
   const [selectedEntityId, setSelectedEntityId] = useState<string>('kotak_tugas');
-  const [activeJourneyId, setActiveJourneyId] = useState<string>('ALL_MAP');
+  const [activeJourneyId, setActiveJourneyId] = useState<string>('STEP_1');
+  const [isAutoPlaying, setIsAutoPlaying] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (!isAutoPlaying) return;
+    const stepOrder = JOURNEY_STEPS.filter((j) => j.id !== 'ALL_MAP');
+    const timer = window.setInterval(() => {
+      setActiveJourneyId((prev) => {
+        const idx = stepOrder.findIndex((s) => s.id === prev);
+        const nextStep = stepOrder[(idx + 1) % stepOrder.length];
+        setSelectedEntityId(nextStep.focusEntityId);
+        return nextStep.id;
+      });
+    }, 3200);
+    return () => window.clearInterval(timer);
+  }, [isAutoPlaying]);
 
   const activeJourney = useMemo(
     () => JOURNEY_STEPS.find((j) => j.id === activeJourneyId) ?? JOURNEY_STEPS[0],
@@ -693,10 +711,25 @@ export const BusinessLogicErdKidFriendly: React.FC = () => {
         </div>
       </div>
 
-      {/* Step-by-Step Kid Story Switcher */}
+      {/* Step-by-Step Kid Story Switcher + Auto-Play Controls */}
       <div className="mt-4">
-        <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-          Ikuti Perjalanan 1 Pasang Sepatu (Klik Untuk Sorot Bagian Peta)
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+            Ikuti Perjalanan 1 Pasang Sepatu (Animasi Alur Otomatis)
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsAutoPlaying((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-extrabold transition ${
+              isAutoPlaying
+                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300'
+                : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)]'
+            }`}
+          >
+            {isAutoPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+            <span>{isAutoPlaying ? 'Jeda Animasi' : 'Putar Animasi Alur'}</span>
+            <CheckMorph checked={isAutoPlaying} size={14} accent="emerald" />
+          </button>
         </div>
         <div className="flex flex-wrap gap-1.5">
           {JOURNEY_STEPS.map((step) => {
@@ -705,10 +738,13 @@ export const BusinessLogicErdKidFriendly: React.FC = () => {
               <button
                 key={step.id}
                 type="button"
-                onClick={() => handleSelectJourney(step)}
+                onClick={() => {
+                  setIsAutoPlaying(false);
+                  handleSelectJourney(step);
+                }}
                 className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
                   active
-                    ? 'border-[var(--brand-gold)] bg-[var(--brand-gold)] text-[#0B1C2D]'
+                    ? 'border-[var(--brand-gold)] bg-[var(--brand-gold)] text-[#0B1C2D] shadow-sm'
                     : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
@@ -824,7 +860,7 @@ export const BusinessLogicErdKidFriendly: React.FC = () => {
               BARIS 3 · CEK RAPI (QC), CELENGAN UPAH TEKNISI &amp; UNTUNG BENGKEL
             </text>
 
-            {/* Relationship Lines */}
+            {/* Relationship Lines with Animated Data Flow */}
             {KID_ERD_RELATIONS.map((rel) => {
               const highlighted = isRelationHighlighted(rel);
               const markerId =
@@ -837,15 +873,21 @@ export const BusinessLogicErdKidFriendly: React.FC = () => {
                       : 'url(#erdArrowCyan)';
 
               return (
-                <g key={rel.id} opacity={highlighted ? 1 : 0.38}>
+                <g key={rel.id} opacity={highlighted ? 1 : 0.34}>
                   <path
                     d={rel.pathD}
                     fill="none"
                     stroke={rel.accentHex}
-                    strokeWidth={highlighted ? 2.6 : 1.5}
+                    strokeWidth={highlighted ? 2.8 : 1.5}
+                    className={highlighted ? 'rn-erd-flow-line' : undefined}
                     strokeDasharray={highlighted ? undefined : '5 4'}
                     markerEnd={markerId}
                   />
+                  {highlighted && (
+                    <circle r="4.5" fill={rel.accentHex} stroke="#FFFFFF" strokeWidth="1.2">
+                      <animateMotion dur="1.7s" repeatCount="indefinite" path={rel.pathD} />
+                    </circle>
+                  )}
                   <rect
                     x={rel.labelX - 72}
                     y={rel.labelY - 10}
@@ -854,7 +896,7 @@ export const BusinessLogicErdKidFriendly: React.FC = () => {
                     rx={6}
                     fill="#041220"
                     stroke={rel.accentHex}
-                    strokeOpacity={highlighted ? 0.85 : 0.35}
+                    strokeOpacity={highlighted ? 0.9 : 0.35}
                     strokeWidth={1}
                   />
                   <text

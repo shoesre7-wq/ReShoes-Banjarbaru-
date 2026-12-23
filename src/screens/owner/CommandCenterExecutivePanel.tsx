@@ -14,7 +14,9 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   KpiMetricCard,
+  PaginationBar,
   ReShoesCard,
   ResponsiveSvgChart,
   StatusBadge,
@@ -64,6 +66,10 @@ export const CommandCenterExecutivePanel: React.FC<ExecutivePanelProps> = ({
   onJumpSection,
 }) => {
   const [showKpiDictionary, setShowKpiDictionary] = useState(false);
+  const [execTab, setExecTab] = useState<'KPI' | 'CHARTS' | 'HRIS_KAS'>('KPI');
+  const [chartPage, setChartPage] = useState(1);
+  const [chartPageSize, setChartPageSize] = useState(4);
+  const [snapshotPage, setSnapshotPage] = useState(1);
   const cur = analytics.current;
   const win = analytics.window;
   const openAnomalies = anomalyAlerts.filter((a) => a.status === 'OPEN' || a.status === 'INVESTIGATING');
@@ -71,6 +77,151 @@ export const CommandCenterExecutivePanel: React.FC<ExecutivePanelProps> = ({
     analytics.target.targetMonthlyRevenueRp > 0
       ? Math.min(100, Math.round((cur.recognizedRevenueRp / analytics.target.targetMonthlyRevenueRp) * 100))
       : 0;
+
+  const execTabs = [
+    { id: 'KPI' as const, label: 'Ringkasan 15 KPI & Target' },
+    { id: 'CHARTS' as const, label: '10 Grafik & Jembatan Kas' },
+    ...(hrisSummary && kasDapurSummary ? [{ id: 'HRIS_KAS' as const, label: 'HRIS GPS & Kas Dapur' }] : []),
+  ];
+
+  const svgCharts = [
+    {
+      key: 'rev',
+      node: (
+        <ResponsiveSvgChart
+          title="1. Trend Revenue Diakui"
+          subtitle="Pendapatan akrual harian dari sepatu selesai QC"
+          type="line"
+          data={chartsBundle.revenueTrend}
+          primaryLabel="Revenue"
+          primaryColor="#FACC15"
+        />
+      ),
+    },
+    {
+      key: 'svc',
+      node: (
+        <ResponsiveSvgChart
+          title="2. Revenue per Layanan"
+          subtitle="Kontribusi layanan selesai QC pada periode aktif"
+          type="horizontal_bar"
+          data={chartsBundle.revenueByService}
+          primaryColor="#38BDF8"
+        />
+      ),
+    },
+    {
+      key: 'seg',
+      node: (
+        <ResponsiveSvgChart
+          title="3. Revenue Customer Retail vs Mitra B2B"
+          subtitle="Proporsi segmen pelanggan ritel & reseller/mitra"
+          type="donut"
+          data={chartsBundle.retailVsPartner}
+        />
+      ),
+    },
+    {
+      key: 'hpp',
+      node: (
+        <ResponsiveSvgChart
+          title="4. Komposisi HPP / Direct Costs"
+          subtitle="Material dikonsumsi, upah teknisi QC, dan direct cost lainnya"
+          type="donut"
+          data={chartsBundle.hppComposition}
+        />
+      ),
+    },
+    {
+      key: 'mat_lab',
+      node: (
+        <ResponsiveSvgChart
+          title="5. Material vs Upah Teknisi Harian"
+          subtitle="Perbandingan biaya bahan langsung dan upah teknisi QC"
+          type="bar"
+          data={chartsBundle.materialVsLabor}
+          primaryLabel="Material"
+          secondaryLabel="Upah Teknisi"
+          primaryColor="#38BDF8"
+          secondaryColor="#FACC15"
+        />
+      ),
+    },
+    {
+      key: 'gross',
+      node: (
+        <ResponsiveSvgChart
+          title="6. Trend Gross / Contribution Profit"
+          subtitle="Margin kontribusi harian setelah dikurangi HPP"
+          type="line"
+          data={chartsBundle.grossProfitTrend}
+          primaryLabel="Gross Profit"
+          primaryColor="#22C55E"
+        />
+      ),
+    },
+    {
+      key: 'net',
+      node: (
+        <ResponsiveSvgChart
+          title="7. Trend Laba Bersih (Net Profit)"
+          subtitle="Estimasi laba bersih harian setelah OPEX & pajak"
+          type="line"
+          data={chartsBundle.netProfitTrend}
+          primaryLabel="Net Profit"
+          primaryColor="#A78BFA"
+        />
+      ),
+    },
+    {
+      key: 'opex',
+      node: (
+        <ResponsiveSvgChart
+          title="8. Breakdown OPEX Approved"
+          subtitle="Distribusi biaya operasional per kategori"
+          type="horizontal_bar"
+          data={chartsBundle.opexBreakdown}
+          primaryColor="#F59E0B"
+        />
+      ),
+    },
+    {
+      key: 'cash',
+      node: (
+        <ResponsiveSvgChart
+          title="9. Cash In vs Cash Out Harian"
+          subtitle="Arus kas pembayaran order masuk vs OPEX & payroll keluar"
+          type="bar"
+          data={chartsBundle.cashInVsOut}
+          primaryLabel="Kas Masuk"
+          secondaryLabel="Kas Keluar"
+          primaryColor="#22C55E"
+          secondaryColor="#EF4444"
+        />
+      ),
+    },
+    {
+      key: 'ar',
+      node: (
+        <ResponsiveSvgChart
+          title="10. AR Aging (Umur Piutang Order)"
+          subtitle="Distribusi piutang Customer & Mitra belum lunas"
+          type="bar"
+          data={chartsBundle.arAging}
+          primaryLabel="Nominal Piutang"
+          primaryColor="#EF4444"
+        />
+      ),
+    },
+  ];
+
+  const totalChartPages = Math.max(1, Math.ceil(svgCharts.length / chartPageSize));
+  const safeChartPage = Math.min(Math.max(1, chartPage), totalChartPages);
+  const visibleCharts = svgCharts.slice((safeChartPage - 1) * chartPageSize, safeChartPage * chartPageSize);
+
+  const snapshotPageSize = 4;
+  const safeSnapshotPage = Math.min(Math.max(1, snapshotPage), Math.max(1, Math.ceil(snapshots.length / snapshotPageSize)));
+  const visibleSnapshots = snapshots.slice((safeSnapshotPage - 1) * snapshotPageSize, safeSnapshotPage * snapshotPageSize);
 
   const kpiDefinitions: Array<{ kpi: string; formula: string; source: string }> = [
     { kpi: '1. Pendapatan Diakui', formula: 'Akrual subtotal layanan sepatu selesai QC − diskon proporsional', source: 'shoes.recognizedRevenueAtMillis + orders.discountRp' },
@@ -91,9 +242,22 @@ export const CommandCenterExecutivePanel: React.FC<ExecutivePanelProps> = ({
   ];
 
   return (
-    <div className="space-y-5">
-      {/* 15 Core Executive KPIs */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+    <div className="space-y-3">
+      <CompactTabBar
+        tabs={execTabs}
+        activeTab={execTab}
+        onChange={(tabId) => {
+          setExecTab(tabId);
+          setChartPage(1);
+          setSnapshotPage(1);
+        }}
+        ariaLabel="Sub-menu ringkasan eksekutif"
+      />
+
+      {execTab === 'KPI' && (
+        <div className="space-y-3">
+          {/* 15 Core Executive KPIs */}
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-5">
         <KpiMetricCard
           title="1. Pendapatan Diakui"
           value={formatRupiah(cur.recognizedRevenueRp)}
@@ -213,39 +377,127 @@ export const CommandCenterExecutivePanel: React.FC<ExecutivePanelProps> = ({
           icon={openAnomalies.length > 0 ? <ShieldAlert className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
           onClick={() => onJumpSection('FINANCIAL')}
         />
-      </div>
-
-      {/* Expandable 15 KPI Definitions, Formulas & Authoritative Sources */}
-      <ReShoesCard className="space-y-3">
-        <button
-          type="button"
-          onClick={() => setShowKpiDictionary((v) => !v)}
-          className="flex w-full items-center justify-between gap-2 text-left text-xs font-extrabold"
-        >
-          <span className="inline-flex items-center gap-2">
-            <BookOpen className="h-4 w-4 text-[var(--brand-gold)]" />
-            Kamus Definisi, Rumus &amp; Sumber Data 15 KPI Eksekutif ({win.label})
-          </span>
-          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--info)]">
-            {showKpiDictionary ? 'Tutup' : 'Lihat Referensi'}
-            {showKpiDictionary ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-          </span>
-        </button>
-        {showKpiDictionary && (
-          <div className="grid grid-cols-1 gap-2 border-t border-[var(--divider-subtle)] pt-3 text-[11px] md:grid-cols-2 lg:grid-cols-3">
-            {kpiDefinitions.map((item) => (
-              <div key={item.kpi} className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5">
-                <div className="font-bold text-[var(--text-primary)]">{item.kpi}</div>
-                <div className="mt-0.5 text-[var(--text-secondary)]">Rumus: {item.formula}</div>
-                <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">Sumber: {item.source}</div>
-              </div>
-            ))}
           </div>
-        )}
-      </ReShoesCard>
 
-      {/* Cash vs Accrual + Segment + Asset Bridge */}
-      <ReShoesCard className="space-y-3">
+          {/* Expandable 15 KPI Definitions, Formulas & Authoritative Sources */}
+          <ReShoesCard className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setShowKpiDictionary((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 text-left text-xs font-extrabold"
+            >
+              <span className="inline-flex items-center gap-2">
+                <BookOpen className="h-4 w-4 text-[var(--brand-gold)]" />
+                Kamus Definisi, Rumus &amp; Sumber Data 15 KPI Eksekutif ({win.label})
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--info)]">
+                {showKpiDictionary ? 'Tutup' : 'Lihat Referensi'}
+                {showKpiDictionary ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </span>
+            </button>
+            {showKpiDictionary && (
+              <div className="grid grid-cols-1 gap-2 border-t border-[var(--divider-subtle)] pt-2.5 text-[11px] md:grid-cols-2 lg:grid-cols-3">
+                {kpiDefinitions.map((item) => (
+                  <div key={item.kpi} className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5">
+                    <div className="font-bold text-[var(--text-primary)]">{item.kpi}</div>
+                    <div className="mt-0.5 text-[var(--text-secondary)]">Rumus: {item.formula}</div>
+                    <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">Sumber: {item.source}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </ReShoesCard>
+
+          {/* Target progress + Snapshots */}
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <ReShoesCard className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold">Pencapaian Target Owner</h3>
+                <button
+                  type="button"
+                  onClick={onEditTarget}
+                  className="text-xs font-bold text-[var(--info)] hover:underline"
+                >
+                  Ubah Target
+                </button>
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-xs">
+                  <span>Target Pendapatan Bulanan</span>
+                  <span className="font-mono-num font-bold">
+                    {revProgressPct}% ({formatRupiah(cur.recognizedRevenueRp)} /{' '}
+                    {formatRupiah(analytics.target.targetMonthlyRevenueRp)})
+                  </span>
+                </div>
+                <div className="h-2.5 overflow-hidden rounded-full bg-[var(--surface-secondary)]">
+                  <div className="h-full rounded-full bg-[#E5B339]" style={{ width: `${revProgressPct}%` }} />
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-1 text-center text-xs">
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">Contrib Margin</div>
+                  <div className="font-mono-num font-extrabold">{formatPercentOrNa(cur.contributionMarginPct)}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">OPEX Ratio</div>
+                  <div className="font-mono-num font-extrabold">{formatPercentOrNa(cur.opexRatioPct)}</div>
+                </div>
+                <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
+                  <div className="text-[10px] text-[var(--text-muted)]">QC Pass Rate</div>
+                  <div className="font-mono-num font-extrabold">{formatPercentOrNa(cur.qcPassRatePct)}</div>
+                </div>
+              </div>
+            </ReShoesCard>
+
+            <ReShoesCard className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-extrabold">Snapshot Periode Terkunci ({snapshots.length})</h3>
+                <StatusBadge label="Audit Snapshot" tone="neutral" />
+              </div>
+              {snapshots.length === 0 ? (
+                <p className="text-xs text-[var(--text-muted)]">
+                  Belum ada snapshot dikunci. Klik tombol &ldquo;Kunci Snapshot Periode&rdquo; di kanan atas untuk
+                  membekukan angka P&amp;L periode aktif.
+                </p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {visibleSnapshots.map((snap) => (
+                    <div
+                      key={snap.id}
+                      className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
+                    >
+                      <div>
+                        <div className="font-bold">{snap.periodLabel}</div>
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          Dikunci oleh {snap.lockedByName} • {formatDateTime(snap.lockedAtMillis)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="font-mono-num font-extrabold">{formatRupiah(snap.netProfitRp)}</div>
+                        <div className="text-[10px] text-[var(--text-muted)]">Net Profit</div>
+                      </div>
+                    </div>
+                  ))}
+                  {snapshots.length > snapshotPageSize && (
+                    <PaginationBar
+                      currentPage={safeSnapshotPage}
+                      totalItems={snapshots.length}
+                      pageSize={snapshotPageSize}
+                      onPageChange={setSnapshotPage}
+                      itemLabel="snapshot"
+                    />
+                  )}
+                </div>
+              )}
+            </ReShoesCard>
+          </div>
+        </div>
+      )}
+
+      {execTab === 'CHARTS' && (
+        <div className="space-y-3">
+          {/* Cash vs Accrual + Segment + Asset Bridge */}
+          <ReShoesCard className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-extrabold">Jembatan Kas, Piutang AR, Segmen Customer/Mitra &amp; Aset Persediaan</h3>
           <span className="text-[11px] text-[var(--text-muted)]">
@@ -287,168 +539,34 @@ export const CommandCenterExecutivePanel: React.FC<ExecutivePanelProps> = ({
         </div>
       </ReShoesCard>
 
-      {/* 10 Data-Driven SVG Charts */}
-      <div className="space-y-3">
-        <h3 className="text-sm font-extrabold">Visualisasi Keuangan &amp; Arus Kas (10 Grafik SVG Aktual)</h3>
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <ResponsiveSvgChart
-            title="1. Trend Revenue Diakui"
-            subtitle="Pendapatan akrual harian dari sepatu selesai QC"
-            type="line"
-            data={chartsBundle.revenueTrend}
-            primaryLabel="Revenue"
-            primaryColor="#FACC15"
-          />
-          <ResponsiveSvgChart
-            title="2. Revenue per Layanan"
-            subtitle="Kontribusi layanan selesai QC pada periode aktif"
-            type="horizontal_bar"
-            data={chartsBundle.revenueByService}
-            primaryColor="#38BDF8"
-          />
-          <ResponsiveSvgChart
-            title="3. Revenue Customer Retail vs Mitra B2B"
-            subtitle="Proporsi segmen pelanggan ritel & reseller/mitra"
-            type="donut"
-            data={chartsBundle.retailVsPartner}
-          />
-          <ResponsiveSvgChart
-            title="4. Komposisi HPP / Direct Costs"
-            subtitle="Material dikonsumsi, upah teknisi QC, dan direct cost lainnya"
-            type="donut"
-            data={chartsBundle.hppComposition}
-          />
-          <ResponsiveSvgChart
-            title="5. Material vs Upah Teknisi Harian"
-            subtitle="Perbandingan biaya bahan langsung dan upah teknisi QC"
-            type="bar"
-            data={chartsBundle.materialVsLabor}
-            primaryLabel="Material"
-            secondaryLabel="Upah Teknisi"
-            primaryColor="#38BDF8"
-            secondaryColor="#FACC15"
-          />
-          <ResponsiveSvgChart
-            title="6. Trend Gross / Contribution Profit"
-            subtitle="Margin kontribusi harian setelah dikurangi HPP"
-            type="line"
-            data={chartsBundle.grossProfitTrend}
-            primaryLabel="Gross Profit"
-            primaryColor="#22C55E"
-          />
-          <ResponsiveSvgChart
-            title="7. Trend Laba Bersih (Net Profit)"
-            subtitle="Estimasi laba bersih harian setelah OPEX & pajak"
-            type="line"
-            data={chartsBundle.netProfitTrend}
-            primaryLabel="Net Profit"
-            primaryColor="#A78BFA"
-          />
-          <ResponsiveSvgChart
-            title="8. Breakdown OPEX Approved"
-            subtitle="Distribusi biaya operasional per kategori"
-            type="horizontal_bar"
-            data={chartsBundle.opexBreakdown}
-            primaryColor="#F59E0B"
-          />
-          <ResponsiveSvgChart
-            title="9. Cash In vs Cash Out Harian"
-            subtitle="Arus kas pembayaran order masuk vs OPEX & payroll keluar"
-            type="bar"
-            data={chartsBundle.cashInVsOut}
-            primaryLabel="Kas Masuk"
-            secondaryLabel="Kas Keluar"
-            primaryColor="#22C55E"
-            secondaryColor="#EF4444"
-          />
-          <ResponsiveSvgChart
-            title="10. AR Aging (Umur Piutang Order)"
-            subtitle="Distribusi piutang Customer & Mitra belum lunas"
-            type="bar"
-            data={chartsBundle.arAging}
-            primaryLabel="Nominal Piutang"
-            primaryColor="#EF4444"
-          />
+      {/* 10 Data-Driven SVG Charts (Paginated) */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-extrabold">Visualisasi Keuangan &amp; Arus Kas (10 Grafik SVG Aktual)</h3>
         </div>
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          {visibleCharts.map((chart) => (
+            <React.Fragment key={chart.key}>{chart.node}</React.Fragment>
+          ))}
+        </div>
+        <PaginationBar
+          currentPage={safeChartPage}
+          totalItems={svgCharts.length}
+          pageSize={chartPageSize}
+          onPageChange={setChartPage}
+          onPageSizeChange={(size) => {
+            setChartPageSize(size);
+            setChartPage(1);
+          }}
+          pageSizeOptions={[2, 4, 6, 10]}
+          itemLabel="grafik"
+        />
       </div>
-
-      {/* Target progress + Snapshots */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ReShoesCard className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-extrabold">Pencapaian Target Owner</h3>
-            <button
-              type="button"
-              onClick={onEditTarget}
-              className="text-xs font-bold text-[var(--info)] hover:underline"
-            >
-              Ubah Target
-            </button>
-          </div>
-          <div>
-            <div className="mb-1 flex justify-between text-xs">
-              <span>Target Pendapatan Bulanan</span>
-              <span className="font-mono-num font-bold">
-                {revProgressPct}% ({formatRupiah(cur.recognizedRevenueRp)} /{' '}
-                {formatRupiah(analytics.target.targetMonthlyRevenueRp)})
-              </span>
-            </div>
-            <div className="h-2.5 overflow-hidden rounded-full bg-[var(--surface-secondary)]">
-              <div className="h-full rounded-full bg-[#E5B339]" style={{ width: `${revProgressPct}%` }} />
-            </div>
-          </div>
-          <div className="grid grid-cols-3 gap-2 pt-1 text-center text-xs">
-            <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
-              <div className="text-[10px] text-[var(--text-muted)]">Contrib Margin</div>
-              <div className="font-mono-num font-extrabold">{formatPercentOrNa(cur.contributionMarginPct)}</div>
-            </div>
-            <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
-              <div className="text-[10px] text-[var(--text-muted)]">OPEX Ratio</div>
-              <div className="font-mono-num font-extrabold">{formatPercentOrNa(cur.opexRatioPct)}</div>
-            </div>
-            <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
-              <div className="text-[10px] text-[var(--text-muted)]">QC Pass Rate</div>
-              <div className="font-mono-num font-extrabold">{formatPercentOrNa(cur.qcPassRatePct)}</div>
-            </div>
-          </div>
-        </ReShoesCard>
-
-        <ReShoesCard className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-extrabold">Snapshot Periode Terkunci ({snapshots.length})</h3>
-            <StatusBadge label="Audit Snapshot" tone="neutral" />
-          </div>
-          {snapshots.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)]">
-              Belum ada snapshot dikunci. Klik tombol &ldquo;Kunci Snapshot Periode&rdquo; di kanan atas untuk
-              membekukan angka P&amp;L periode aktif.
-            </p>
-          ) : (
-            <div className="max-h-48 space-y-2 overflow-y-auto text-xs">
-              {snapshots.map((snap) => (
-                <div
-                  key={snap.id}
-                  className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
-                >
-                  <div>
-                    <div className="font-bold">{snap.periodLabel}</div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      Dikunci oleh {snap.lockedByName} • {formatDateTime(snap.lockedAtMillis)}
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <div className="font-mono-num font-extrabold">{formatRupiah(snap.netProfitRp)}</div>
-                    <div className="text-[10px] text-[var(--text-muted)]">Net Profit</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </ReShoesCard>
-      </div>
+        </div>
+      )}
 
       {/* Module 3 & 9: HRIS Discipline, GPS Compliance & Kas Dapur Prescriptive Intelligence */}
-      {hrisSummary && kasDapurSummary && (
+      {execTab === 'HRIS_KAS' && hrisSummary && kasDapurSummary && (
         <ReShoesCard className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>

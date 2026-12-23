@@ -33,6 +33,7 @@ import {
 import { buildHrisAnalytics, createDefaultAttendanceSettings, formatDateYmd, formatMonthKey } from '../domain/hrisAttendanceEngine';
 import { computeKasDapurLedgerState, createDefaultKasDapurSettings } from '../domain/kasDapurEngine';
 import {
+  CompactTabBar,
   KpiMetricCard,
   ReShoesCard,
   ResponsiveSvgChart,
@@ -68,6 +69,7 @@ export const DashboardScreen: React.FC = () => {
     ownerAnalytics,
   } = useReShoes();
 
+  const [dashTab, setDashTab] = useState<'RINGKASAN' | 'MODUL' | 'ANALITIK' | 'KAPASITAS' | 'AKTIVITAS'>('RINGKASAN');
   const [chartMetricMode, setChartMetricMode] = useState<'REVENUE' | 'VOLUME'>('REVENUE');
   const [chartVisualType, setChartVisualType] = useState<'bar' | 'line'>('bar');
 
@@ -823,9 +825,9 @@ export const DashboardScreen: React.FC = () => {
   }, [nowMs, state.attendanceRecords, activeMember?.id]);
 
   return (
-    <div className="space-y-4 sm:space-y-5">
+    <div className="space-y-3">
       {/* Compact Brand Header Banner */}
-      <div className="bento-hero-glow relative overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[#031827] p-4 text-white sm:p-5">
+      <div className="bento-hero-glow relative overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[#031827] p-3.5 text-white sm:p-4">
         <img
           src="/images/hero-workshop.jpg"
           alt="Workshop ReShoes Banjarbaru"
@@ -887,6 +889,21 @@ export const DashboardScreen: React.FC = () => {
         </div>
       </div>
 
+      <CompactTabBar
+        ariaLabel="Navigasi bagian dashboard"
+        activeTab={dashTab}
+        onChange={setDashTab}
+        tabs={[
+          { id: 'RINGKASAN', label: 'Ringkasan', icon: <HomeIconPlaceholder />, count: dueTodayStats.total },
+          { id: 'MODUL', label: 'Modul Workshop', icon: <Layers className="h-3.5 w-3.5" />, count: quickActions.length },
+          { id: 'ANALITIK', label: 'Analitik Tren', icon: <TrendingUp className="h-3.5 w-3.5" /> },
+          { id: 'KAPASITAS', label: '5 Jalur FIFO', icon: <Workflow className="h-3.5 w-3.5" />, count: activeShoes.length },
+          { id: 'AKTIVITAS', label: 'Aktivitas', icon: <Activity className="h-3.5 w-3.5" />, count: activeOrders.length },
+        ]}
+      />
+
+      {dashTab === 'RINGKASAN' && (
+        <div className="space-y-3">
       {/* Prioritas Hari Ini (Top Actionable Summary Strip) */}
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         {isManager ? (
@@ -1154,11 +1171,37 @@ export const DashboardScreen: React.FC = () => {
           />
         </ReShoesCard>
       </div>
+        </div>
+      )}
 
-      {/* Modern Professional Visual Analytics Section */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        {/* Left 7 Columns: Interactive 10-Day Revenue & Pair Volume Chart + Executive Flowing Prose */}
-        <div className="space-y-4 xl:col-span-7">
+      {dashTab === 'MODUL' && (
+        <div className="space-y-2.5">
+          <SectionHeader
+            title="Modul Workshop"
+            subtitle="Navigasi cepat seluruh fitur operasional & keuangan"
+          />
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+            {quickActions.map((act) => (
+              <ReShoesCard
+                key={act.id}
+                onClick={() => setCurrentScreen(act.id)}
+                className="flex items-center gap-2.5 p-2.5 hover:bg-[var(--surface-secondary)]/50"
+              >
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-secondary)] text-[var(--primary)]">
+                  {act.icon}
+                </div>
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-bold text-[var(--text-primary)]">{act.title}</div>
+                  <div className="truncate text-[10px] text-[var(--text-secondary)]">{act.subtitle}</div>
+                </div>
+              </ReShoesCard>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {dashTab === 'ANALITIK' && (
+        <div className="space-y-3">
           <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1305,10 +1348,11 @@ export const DashboardScreen: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
 
-        {/* Right 5 Columns: 5-Line FIFO Capacity Monitor & Operational Health Gauges */}
-        <div className="space-y-4 xl:col-span-5">
-          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4">
+      {dashTab === 'KAPASITAS' && (
+        <div className="grid grid-cols-1 gap-3 xl:grid-cols-12">
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-4 xl:col-span-6">
             <div className="mb-3 flex items-center justify-between gap-2">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--brand-gold)]">
@@ -1371,6 +1415,7 @@ export const DashboardScreen: React.FC = () => {
             </div>
           </div>
 
+          <div className="space-y-3 xl:col-span-6">
           {/* 4 Visual Operational Health Gauges + Service Mix Donut */}
           <div className="grid grid-cols-2 gap-2.5">
             <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3">
@@ -1453,11 +1498,14 @@ export const DashboardScreen: React.FC = () => {
             isCurrency={false}
             data={serviceMixDonutData}
           />
+          </div>
         </div>
-      </div>
+      )}
 
+      {dashTab === 'AKTIVITAS' && (
+        <div className="space-y-3">
       {/* Priority Content: Order Terbaru + Aktivitas Terbaru */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         {/* Recent Active Orders */}
         <ReShoesCard className="space-y-3">
           <SectionHeader
@@ -1612,34 +1660,15 @@ export const DashboardScreen: React.FC = () => {
           </div>
         )}
       </ReShoesCard>
-
-      {/* Compact Quick Modules */}
-      <div className="space-y-2.5">
-        <SectionHeader
-          title="Modul Workshop"
-          subtitle="Navigasi cepat seluruh fitur operasional & keuangan"
-        />
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
-          {quickActions.map((act) => (
-            <ReShoesCard
-              key={act.id}
-              onClick={() => setCurrentScreen(act.id)}
-              className="flex items-center gap-2.5 p-2.5 hover:bg-[var(--surface-secondary)]/50 sm:p-3"
-            >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-secondary)] text-[var(--primary)]">
-                {act.icon}
-              </div>
-              <div className="min-w-0">
-                <div className="truncate text-xs font-bold text-[var(--text-primary)]">{act.title}</div>
-                <div className="truncate text-[10px] text-[var(--text-secondary)]">{act.subtitle}</div>
-              </div>
-            </ReShoesCard>
-          ))}
         </div>
-      </div>
+      )}
     </div>
   );
 };
+
+function HomeIconPlaceholder() {
+  return <BarChart3 className="h-3.5 w-3.5" />;
+}
 
 function isTechnicianRole(role?: string): boolean {
   return role === 'TECHNICIAN';

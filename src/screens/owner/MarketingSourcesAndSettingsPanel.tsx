@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Globe, ShieldAlert } from 'lucide-react';
-import { EmptyStateCard, ReShoesCard, SectionHeader, StatusBadge } from '../../components/SharedComponents';
+import {
+  CompactTabBar,
+  EmptyStateCard,
+  PaginationBar,
+  ReShoesCard,
+  SectionHeader,
+  StatusBadge,
+} from '../../components/SharedComponents';
 import type { MarketingOverviewPayload } from '../../store/ReShoesContext';
 import type { MarketingAgentSettings, MarketingSourceVerificationStatus } from '../../types/models';
 import { formatDateTime } from '../../utils/formatters';
@@ -30,6 +37,9 @@ export const MarketingSourcesAndSettingsPanel: React.FC<SourcesSettingsPanelProp
 
   const [manualUrl, setManualUrl] = useState('');
   const [verifyingUrl, setVerifyingUrl] = useState<string | null>(null);
+  const [sourcesPage, setSourcesPage] = useState(1);
+  const [logsPage, setLogsPage] = useState(1);
+  const [settingsSubTab, setSettingsSubTab] = useState<'CONFIG' | 'LOGS'>('CONFIG');
 
   // Settings local form synced to settings.updatedAt
   const [syncedUpdatedAt, setSyncedUpdatedAt] = useState(settings.updatedAt);
@@ -62,8 +72,12 @@ export const MarketingSourcesAndSettingsPanel: React.FC<SourcesSettingsPanelProp
   }
 
   if (activeTab === 'SOURCES') {
+    const srcPageSize = 5;
+    const safeSrcPage = Math.min(Math.max(1, sourcesPage), Math.max(1, Math.ceil(sources.length / srcPageSize)));
+    const pagedSources = sources.slice((safeSrcPage - 1) * srcPageSize, safeSrcPage * srcPageSize);
+
     return (
-      <div className="space-y-4">
+      <div className="space-y-3">
         <ReShoesCard>
           <SectionHeader
             title="Verifikasi URL Publik Aman (SSRF-Hardened)"
@@ -114,8 +128,8 @@ export const MarketingSourcesAndSettingsPanel: React.FC<SourcesSettingsPanelProp
               />
             </div>
           ) : (
-            <div className="mt-4 space-y-2.5">
-              {sources.map((src) => (
+            <div className="mt-3 space-y-2.5">
+              {pagedSources.map((src) => (
                 <div
                   key={src.id}
                   className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 p-3 text-xs"
@@ -154,6 +168,13 @@ export const MarketingSourcesAndSettingsPanel: React.FC<SourcesSettingsPanelProp
                   )}
                 </div>
               ))}
+              <PaginationBar
+                currentPage={safeSrcPage}
+                totalItems={sources.length}
+                pageSize={srcPageSize}
+                onPageChange={setSourcesPage}
+                itemLabel="sumber"
+              />
             </div>
           )}
         </ReShoesCard>
@@ -162,8 +183,23 @@ export const MarketingSourcesAndSettingsPanel: React.FC<SourcesSettingsPanelProp
   }
 
   // activeTab === 'SETTINGS'
+  const logsPageSize = 6;
+  const safeLogsPage = Math.min(Math.max(1, logsPage), Math.max(1, Math.ceil(logs.length / logsPageSize)));
+  const pagedLogs = logs.slice((safeLogsPage - 1) * logsPageSize, safeLogsPage * logsPageSize);
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
+      <CompactTabBar
+        ariaLabel="Subtab Pengaturan dan Log Agent"
+        activeTab={settingsSubTab}
+        onChange={setSettingsSubTab}
+        tabs={[
+          { id: 'CONFIG', label: 'Pengaturan Agent & Guardrail' },
+          { id: 'LOGS', label: 'Log Eksekusi & Audit Agent', count: logs.length },
+        ]}
+      />
+
+      {settingsSubTab === 'CONFIG' && (
       <ReShoesCard>
         <SectionHeader
           title="Pengaturan & Tata Kelola AI Marketing Agent (Owner-Only)"
@@ -308,7 +344,9 @@ export const MarketingSourcesAndSettingsPanel: React.FC<SourcesSettingsPanelProp
           </button>
         </div>
       </ReShoesCard>
+      )}
 
+      {settingsSubTab === 'LOGS' && (
       <ReShoesCard>
         <SectionHeader
           title="Log Eksekusi & Audit Agent"
@@ -317,39 +355,49 @@ export const MarketingSourcesAndSettingsPanel: React.FC<SourcesSettingsPanelProp
         {logs.length === 0 ? (
           <div className="mt-3 text-xs text-[var(--text-muted)]">Belum ada log eksekusi Marketing Agent.</div>
         ) : (
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[var(--border-default)] text-[10px] uppercase text-[var(--text-muted)]">
-                <tr>
-                  <th className="py-2 pr-3">Waktu</th>
-                  <th className="py-2 pr-3">Aktor</th>
-                  <th className="py-2 pr-3">Aksi</th>
-                  <th className="py-2 pr-3">Status</th>
-                  <th className="py-2">Keterangan</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--divider-subtle)]">
-                {logs.slice(0, 25).map((l) => (
-                  <tr key={l.id}>
-                    <td className="font-mono-num py-2 pr-3 text-[11px] text-[var(--text-muted)]">
-                      {formatDateTime(l.createdAt)}
-                    </td>
-                    <td className="py-2 pr-3 font-semibold">{l.actorName}</td>
-                    <td className="py-2 pr-3 font-mono text-[11px]">{l.action}</td>
-                    <td className="py-2 pr-3">
-                      <StatusBadge
-                        label={l.status}
-                        tone={l.status === 'SUCCESS' ? 'success' : l.status === 'PARTIAL' ? 'warning' : 'error'}
-                      />
-                    </td>
-                    <td className="py-2 text-[11px] text-[var(--text-secondary)]">{l.message}</td>
+          <div className="mt-3 space-y-2.5">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[var(--border-default)] text-[10px] uppercase text-[var(--text-muted)]">
+                  <tr>
+                    <th className="py-2 pr-3">Waktu</th>
+                    <th className="py-2 pr-3">Aktor</th>
+                    <th className="py-2 pr-3">Aksi</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2">Keterangan</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-[var(--divider-subtle)]">
+                  {pagedLogs.map((l) => (
+                    <tr key={l.id}>
+                      <td className="font-mono-num py-2 pr-3 text-[11px] text-[var(--text-muted)]">
+                        {formatDateTime(l.createdAt)}
+                      </td>
+                      <td className="py-2 pr-3 font-semibold">{l.actorName}</td>
+                      <td className="py-2 pr-3 font-mono text-[11px]">{l.action}</td>
+                      <td className="py-2 pr-3">
+                        <StatusBadge
+                          label={l.status}
+                          tone={l.status === 'SUCCESS' ? 'success' : l.status === 'PARTIAL' ? 'warning' : 'error'}
+                        />
+                      </td>
+                      <td className="py-2 text-[11px] text-[var(--text-secondary)]">{l.message}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <PaginationBar
+              currentPage={safeLogsPage}
+              totalItems={logs.length}
+              pageSize={logsPageSize}
+              onPageChange={setLogsPage}
+              itemLabel="log"
+            />
           </div>
         )}
       </ReShoesCard>
+      )}
     </div>
   );
 };

@@ -8,9 +8,11 @@ import {
   Truck,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   KpiMetricCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   StatusBadge,
 } from '../../components/SharedComponents';
@@ -163,6 +165,13 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<OpsSubTab>('CAPACITY');
   const [whatIfPairs, setWhatIfPairs] = useState(0);
+  const [stagePage, setStagePage] = useState(1);
+  const [techScorePage, setTechScorePage] = useState(1);
+  const [bomRecipePage, setBomRecipePage] = useState(1);
+  const [consumptionPage, setConsumptionPage] = useState(1);
+  const [sopTplPage, setSopTplPage] = useState(1);
+  const [sopExecPage, setSopExecPage] = useState(1);
+  const [deliveryPage, setDeliveryPage] = useState(1);
 
   // Tech Weights Form
   const [wProd, setWProd] = useState(techWeights.productivityWeight);
@@ -239,28 +248,43 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
 
   const weightSum = wProd + wQual + wTime + wRework;
 
+  const paginateRows = <T,>(items: T[], page: number, size: number) => {
+    const safePage = Math.min(Math.max(1, page), Math.max(1, Math.ceil(items.length / size)));
+    return {
+      safePage,
+      rows: items.slice((safePage - 1) * size, safePage * size),
+    };
+  };
+
+  const pagedStages = paginateRows(simulatedCapacity.stageLoads, stagePage, 6);
+  const pagedTechScores = paginateRows(techScores, techScorePage, 6);
+  const pagedBomRecipes = paginateRows(bomRecipes, bomRecipePage, 6);
+  const pagedConsumptions = paginateRows(consumptionRecords, consumptionPage, 6);
+  const pagedSopTemplates = paginateRows(sopTemplates, sopTplPage, 5);
+  const pagedSopExecs = paginateRows(sopExecutions, sopExecPage, 5);
+  const pagedDeliveries = paginateRows(deliveryJobs, deliveryPage, 5);
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap gap-1.5">
-        {subTabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setSubTab(t.id)}
-            className={`whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors ${
-              subTab === t.id
-                ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
-                : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+    <div className="space-y-3">
+      <CompactTabBar
+        tabs={subTabs}
+        activeTab={subTab}
+        onChange={(next) => {
+          setSubTab(next);
+          setStagePage(1);
+          setTechScorePage(1);
+          setBomRecipePage(1);
+          setConsumptionPage(1);
+          setSopTplPage(1);
+          setSopExecPage(1);
+          setDeliveryPage(1);
+        }}
+        ariaLabel="Sub-menu operasional owner"
+      />
 
       {/* SUBTAB 1: CAPACITY PLANNING */}
       {subTab === 'CAPACITY' && (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <KpiMetricCard title="Teknisi Aktif" value={`${simulatedCapacity.activeTechsCount} org`} subtitle={`Kapasitas ${(simulatedCapacity.dailyCapacityMinutes / 60).toFixed(1)} jam/hr`} accent="info" />
             <KpiMetricCard title="WIP Antrean Terbuka" value={`${simulatedCapacity.wipTotalStages} tahap`} subtitle={`${simulatedCapacity.wipTotalMinutes} menit estimasi`} accent="gold" />
@@ -323,8 +347,8 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                         <th className="py-2 text-center">Risiko</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[var(--divider-subtle)]">
-                      {simulatedCapacity.stageLoads.map((row) => (
+                      <tbody className="divide-y divide-[var(--divider-subtle)]">
+                      {pagedStages.rows.map((row) => (
                         <tr key={row.stageQueueKey}>
                           <td className="py-2">
                             <div className="font-bold">{row.stageName}</div>
@@ -345,6 +369,15 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                     </tbody>
                   </table>
                 </div>
+              )}
+              {simulatedCapacity.stageLoads.length > 6 && (
+                <PaginationBar
+                  currentPage={pagedStages.safePage}
+                  totalItems={simulatedCapacity.stageLoads.length}
+                  pageSize={6}
+                  onPageChange={setStagePage}
+                  itemLabel="tahap"
+                />
               )}
             </ReShoesCard>
           </div>
@@ -428,7 +461,7 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--divider-subtle)]">
-                  {techScores.map((ts) => (
+                  {pagedTechScores.rows.map((ts) => (
                     <tr key={ts.technicianId}>
                       <td className="py-2">
                         <div className="font-bold">{ts.technicianName}</div>
@@ -447,6 +480,15 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                 </tbody>
               </table>
             </div>
+            {techScores.length > 6 && (
+              <PaginationBar
+                currentPage={pagedTechScores.safePage}
+                totalItems={techScores.length}
+                pageSize={6}
+                onPageChange={setTechScorePage}
+                itemLabel="teknisi"
+              />
+            )}
           </ReShoesCard>
         </div>
       )}
@@ -478,7 +520,7 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                 <p className="text-[var(--text-muted)]">Belum ada resep BOM. Tambahkan resep agar stok otomatis berkurang secara idempoten saat tahap/QC selesai.</p>
               ) : (
                 <div className="space-y-2">
-                  {bomRecipes.map((rec) => (
+                  {pagedBomRecipes.rows.map((rec) => (
                     <div key={rec.id} className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2">
                       <div>
                         <div className="font-bold">{rec.serviceName} → {rec.inventoryItemName}</div>
@@ -491,6 +533,15 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                       </button>
                     </div>
                   ))}
+                  {bomRecipes.length > 6 && (
+                    <PaginationBar
+                      currentPage={pagedBomRecipes.safePage}
+                      totalItems={bomRecipes.length}
+                      pageSize={6}
+                      onPageChange={setBomRecipePage}
+                      itemLabel="resep"
+                    />
+                  )}
                 </div>
               )}
             </ReShoesCard>
@@ -500,8 +551,8 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
               {consumptionRecords.length === 0 ? (
                 <p className="text-[var(--text-muted)]">Belum ada catatan konsumsi otomatis BOM.</p>
               ) : (
-                <div className="max-h-72 space-y-2 overflow-y-auto">
-                  {consumptionRecords.slice(0, 30).map((rec) => (
+                <div className="space-y-2">
+                  {pagedConsumptions.rows.map((rec) => (
                     <div key={rec.id} className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2">
                       <div>
                         <div className="flex items-center gap-1.5">
@@ -543,6 +594,15 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                       )}
                     </div>
                   ))}
+                  {consumptionRecords.length > 6 && (
+                    <PaginationBar
+                      currentPage={pagedConsumptions.safePage}
+                      totalItems={consumptionRecords.length}
+                      pageSize={6}
+                      onPageChange={setConsumptionPage}
+                      itemLabel="log"
+                    />
+                  )}
                 </div>
               )}
             </ReShoesCard>
@@ -591,8 +651,8 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-2 max-h-60 overflow-y-auto">
-                {sopTemplates.map((tpl) => (
+              <div className="space-y-2">
+                {pagedSopTemplates.rows.map((tpl) => (
                   <div key={tpl.id} className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5">
                     <div className="flex items-center justify-between">
                       <span className="font-bold">{tpl.title} (v{tpl.version})</span>
@@ -603,12 +663,21 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                     </div>
                   </div>
                 ))}
+                {sopTemplates.length > 5 && (
+                  <PaginationBar
+                    currentPage={pagedSopTemplates.safePage}
+                    totalItems={sopTemplates.length}
+                    pageSize={5}
+                    onPageChange={setSopTplPage}
+                    itemLabel="SOP"
+                  />
+                )}
               </div>
 
               {sopExecutions.length > 0 && (
                 <div className="border-t border-[var(--divider-subtle)] pt-2 space-y-1.5">
                   <div className="font-bold">Riwayat Eksekusi SOP ({sopExecutions.length})</div>
-                  {sopExecutions.slice(0, 8).map((ex) => (
+                  {pagedSopExecs.rows.map((ex) => (
                     <div key={ex.id} className="flex items-center justify-between rounded-lg bg-[var(--surface-secondary)] px-2.5 py-1.5">
                       <div>
                         <span className="font-bold">{ex.shoeCode}</span> ({ex.stageCode}) • {ex.technicianName}
@@ -627,6 +696,15 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                       </div>
                     </div>
                   ))}
+                  {sopExecutions.length > 5 && (
+                    <PaginationBar
+                      currentPage={pagedSopExecs.safePage}
+                      totalItems={sopExecutions.length}
+                      pageSize={5}
+                      onPageChange={setSopExecPage}
+                      itemLabel="eksekusi"
+                    />
+                  )}
                 </div>
               )}
             </ReShoesCard>
@@ -653,8 +731,8 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
               {deliveryJobs.length === 0 ? (
                 <p className="text-[var(--text-muted)]">Belum ada jadwal pickup/delivery tercatat.</p>
               ) : (
-                <div className="max-h-80 space-y-2 overflow-y-auto">
-                  {deliveryJobs.map((job) => {
+                <div className="space-y-2">
+                  {pagedDeliveries.rows.map((job) => {
                     const isTerminal = job.status === 'DELIVERED' || job.status === 'CANCELLED';
                     return (
                       <div key={job.id} className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 space-y-1.5">
@@ -693,6 +771,15 @@ export const CommandCenterOperationalPanel: React.FC<OperationalPanelProps> = ({
                       </div>
                     );
                   })}
+                  {deliveryJobs.length > 5 && (
+                    <PaginationBar
+                      currentPage={pagedDeliveries.safePage}
+                      totalItems={deliveryJobs.length}
+                      pageSize={5}
+                      onPageChange={setDeliveryPage}
+                      itemLabel="pengiriman"
+                    />
+                  )}
                 </div>
               )}
             </ReShoesCard>

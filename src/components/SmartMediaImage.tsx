@@ -374,8 +374,52 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
       let loaded = false;
       let shouldRetry = false;
 
-      // Priority 2: Centralized Firebase Storage via canonical storagePath (fast-cached & 3s timeout guarded)
-      if (orderedStoragePaths.length > 0 && mediaStorageResolver?.resolveStorageUrl) {
+      // Priority 2: Direct verified Cloud Storage for Firebase download URL from Firestore metadata (no extra getDownloadURL RPC)
+      const isDirectFirebaseUrl = (url: string) =>
+        /^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com)\//i.test(url);
+
+      const directFirebaseCandidates = candidates.filter((c) => isDirectFirebaseUrl(c.url));
+      for (const candidate of directFirebaseCandidates) {
+        if (cancelled) return;
+        try {
+          if (verifiedExternalUrls.has(candidate.url)) {
+            setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
+            loaded = true;
+            break;
+          }
+          const blob = await fetchMediaBlobDeduped(`ext:${candidate.url}`, async () => {
+            const res = await fetch(candidate.url).catch(() => null);
+            if (!res || !res.ok) return null;
+            const b = await res.blob();
+            return b && b.size > 0 ? b : null;
+          });
+          if (!cancelled && blob) {
+            if (effectivePhotoId) {
+              const cachedObjUrl = await putCachedMediaBlob(effectivePhotoId, candidate.variant, blob);
+              if (!cancelled) {
+                setResolved({ key: requestKey, url: cachedObjUrl, loading: false, errored: false });
+              }
+            } else {
+              verifiedExternalUrls.add(candidate.url);
+              setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
+            }
+            loaded = true;
+            break;
+          }
+          const ok = await probeExternalImage(candidate.url);
+          if (cancelled) return;
+          if (ok) {
+            setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
+            loaded = true;
+            break;
+          }
+        } catch {
+          // Fall through to storagePath resolution
+        }
+      }
+
+      // Priority 3: Resolve fresh Cloud Storage download URL via canonical storagePath (fast-cached & 3s timeout guarded)
+      if (!loaded && orderedStoragePaths.length > 0 && mediaStorageResolver?.resolveStorageUrl) {
         for (const storagePath of orderedStoragePaths) {
           if (cancelled) return;
           try {
@@ -413,16 +457,17 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
               break;
             }
           } catch {
-            // Fall through to server compatibility API
+            // Fall through to remaining compatibility candidates
           }
         }
       }
 
-      // Priority 3: Ordered URL candidates (Firebase HTTPS URL, authenticated /api/media/* server API, Google Drive backup)
+      // Priority 4: Remaining ordered URL candidates (authenticated /api/media/* server API, legacy Google Drive backup)
       if (!loaded) {
         const token = authToken ?? mediaAuthConfig.getAuthToken();
         for (const candidate of candidates) {
           if (cancelled) return;
+          if (isDirectFirebaseUrl(candidate.url)) continue;
           if (isInlineUrl(candidate.url)) {
             setResolved({ key: requestKey, url: candidate.url, loading: false, errored: false });
             loaded = true;
@@ -430,11 +475,9 @@ export const SmartMediaImage: React.FC<SmartMediaImageProps> = ({
           }
 
           if (isExternalHttpsUrl(candidate.url)) {
-            const isFirebaseOrExternal =
-              /^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com|drive\.google\.com|lh3\.googleusercontent\.com)\//i.test(
-                candidate.url
-              );
-            if (isFirebaseOrExternal) {
+            const isExternal =
+              /^https:\/\/(drive\.google\.com|lh3\.googleusercontent\.com)\//i.test(candidate.url);
+            if (isExternal) {
               try {
                 const imgOk = await probeExternalImage(candidate.url);
                 if (cancelled) return;

@@ -6,6 +6,7 @@ import {
   KpiMetricCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -22,6 +23,8 @@ import { formatDateTime, formatRupiah, sanitizeCode } from '../utils/formatters'
 export const InventoryScreen: React.FC = () => {
   const { state, isManager, saveInventoryItem, recordInventoryMovement, showToast } = useReShoes();
   const [tab, setTab] = useState<'STOCK' | 'REORDER' | 'PAIR_USAGE' | 'HISTORY'>('STOCK');
+  const [invPage, setInvPage] = useState(1);
+  const [invPageSize, setInvPageSize] = useState(6);
   const [editingSku, setEditingSku] = useState<InventoryItem | null>(null);
   const [movementModal, setMovementModal] = useState<{ item: InventoryItem; type: InventoryMovementType } | null>(null);
   const [movQty, setMovQty] = useState(1);
@@ -58,8 +61,20 @@ export const InventoryScreen: React.FC = () => {
     });
   };
 
+  const activeTotal =
+    tab === 'PAIR_USAGE'
+      ? state.pairInventoryUsage.length
+      : tab === 'HISTORY'
+        ? state.inventoryMovements.length
+        : displayedItems.length;
+  const safeInvPage = Math.min(Math.max(1, invPage), Math.max(1, Math.ceil(activeTotal / invPageSize)));
+  const invStart = (safeInvPage - 1) * invPageSize;
+  const pagedPairUsage = state.pairInventoryUsage.slice(invStart, invStart + invPageSize);
+  const pagedMovements = state.inventoryMovements.slice(invStart, invStart + invPageSize);
+  const pagedItems = displayedItems.slice(invStart, invStart + invPageSize);
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       <SectionHeader
         title="Persediaan Bahan & Custom Sole"
         subtitle="Stok otomatis berkurang saat order POS dibuat dengan layanan terkait"
@@ -114,7 +129,10 @@ export const InventoryScreen: React.FC = () => {
           { value: 'HISTORY' as const, label: 'Riwayat Mutasi', count: state.inventoryMovements.length },
         ]}
         selected={tab}
-        onSelect={setTab}
+        onSelect={(val) => {
+          setTab(val);
+          setInvPage(1);
+        }}
       />
 
       {tab === 'PAIR_USAGE' ? (
@@ -125,8 +143,8 @@ export const InventoryScreen: React.FC = () => {
             subtitle="Catat pemakaian bahan dari detail pasang sepatu di POS, Antrean Produksi, atau Tugas Teknisi."
           />
         ) : (
-          <div className="space-y-2">
-            {state.pairInventoryUsage.map((u) => (
+          <div className="space-y-2.5">
+            {pagedPairUsage.map((u) => (
               <ReShoesCard key={u.id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -147,6 +165,18 @@ export const InventoryScreen: React.FC = () => {
                 <div className="font-mono-num text-sm font-extrabold">{formatRupiah(u.totalCostRp)}</div>
               </ReShoesCard>
             ))}
+            <PaginationBar
+              currentPage={safeInvPage}
+              totalItems={state.pairInventoryUsage.length}
+              pageSize={invPageSize}
+              onPageChange={setInvPage}
+              onPageSizeChange={(s) => {
+                setInvPageSize(s);
+                setInvPage(1);
+              }}
+              pageSizeOptions={[6, 10, 20]}
+              itemLabel="pemakaian"
+            />
           </div>
         )
       ) : tab === 'HISTORY' ? (
@@ -157,8 +187,8 @@ export const InventoryScreen: React.FC = () => {
             subtitle="Mutasi masuk, keluar otomatis dari order POS, dan restock akan tercatat di sini."
           />
         ) : (
-          <div className="space-y-2">
-            {state.inventoryMovements.map((m) => (
+          <div className="space-y-2.5">
+            {pagedMovements.map((m) => (
               <ReShoesCard key={m.id} className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -187,11 +217,24 @@ export const InventoryScreen: React.FC = () => {
                 </div>
               </ReShoesCard>
             ))}
+            <PaginationBar
+              currentPage={safeInvPage}
+              totalItems={state.inventoryMovements.length}
+              pageSize={invPageSize}
+              onPageChange={setInvPage}
+              onPageSizeChange={(s) => {
+                setInvPageSize(s);
+                setInvPage(1);
+              }}
+              pageSizeOptions={[6, 10, 20]}
+              itemLabel="mutasi"
+            />
           </div>
         )
       ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-          {displayedItems.map((item) => {
+        <div className="space-y-3">
+        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+          {pagedItems.map((item) => {
             const isOut = item.currentStock <= 0;
             const low = item.currentStock <= item.reorderLevel;
             return (
@@ -259,6 +302,19 @@ export const InventoryScreen: React.FC = () => {
               </ReShoesCard>
             );
           })}
+        </div>
+        <PaginationBar
+          currentPage={safeInvPage}
+          totalItems={displayedItems.length}
+          pageSize={invPageSize}
+          onPageChange={setInvPage}
+          onPageSizeChange={(s) => {
+            setInvPageSize(s);
+            setInvPage(1);
+          }}
+          pageSizeOptions={[6, 9, 15]}
+          itemLabel="SKU bahan"
+        />
         </div>
       )}
 

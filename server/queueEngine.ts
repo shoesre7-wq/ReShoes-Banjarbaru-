@@ -4564,10 +4564,25 @@ export class ProductionQueueEngine {
   uploadWorkPhoto(params: {
     actorId: string;
     assignmentId: string;
+    photoId?: string;
     photoType: PhotoType;
     imageDataUrl: string;
     fileSizeBytes: number;
     caption?: string;
+    storageProvider?: WorkPhoto['storageProvider'];
+    storageBucket?: string | null;
+    thumbnailPath?: string | null;
+    mediumPath?: string | null;
+    originalPath?: string | null;
+    thumbnailUrl?: string | null;
+    mediumUrl?: string | null;
+    originalUrl?: string | null;
+    checksumSha256?: string | null;
+    mimeType?: string | null;
+    imageWidth?: number | null;
+    imageHeight?: number | null;
+    sourcePlatform?: WorkPhoto['sourcePlatform'];
+    verifiedAt?: number | null;
     snapshotMode?: SnapshotResponseMode;
   }): ServerStateSnapshot {
     const actor = this.requireActor(params.actorId);
@@ -4578,16 +4593,65 @@ export class ProductionQueueEngine {
       if (!row) throw new QueueEngineError(404, 'TASK_NOT_FOUND', 'Tahapan tidak ditemukan.');
       const task = JSON.parse(row.data_json) as WorkAssignment;
       const now = Date.now();
-      const photoId = generateId('wph');
+      const photoId = (params.photoId || '').trim() || generateId('wph');
       let resolvedPhotoId = photoId;
-      let refUrl = params.imageDataUrl;
-      let thumbnailUrl: string | null = null;
-      let mediumUrl: string | null = null;
-      let originalUrl: string | null = null;
-      let checksumSha256: string | null = null;
+      let refUrl = params.mediumUrl || params.originalUrl || params.imageDataUrl;
+      let thumbnailUrl: string | null = params.thumbnailUrl ?? null;
+      let mediumUrl: string | null = params.mediumUrl ?? null;
+      let originalUrl: string | null = params.originalUrl ?? null;
+      let thumbnailPath: string | null = params.thumbnailPath ?? null;
+      let mediumPath: string | null = params.mediumPath ?? null;
+      let originalPath: string | null = params.originalPath ?? null;
+      let storageProvider: WorkPhoto['storageProvider'] = params.storageProvider ?? null;
+      let storageBucket: string | null = params.storageBucket ?? null;
+      let checksumSha256: string | null = params.checksumSha256 ?? null;
       let uploadStatus: WorkPhoto['uploadStatus'] = 'COMPLETED';
 
-      if (params.imageDataUrl && params.imageDataUrl.startsWith('data:image/')) {
+      const hasHttpsUrl = Boolean(refUrl && /^https:\/\//i.test(refUrl.trim()));
+      if (hasHttpsUrl) {
+        try {
+          const savedMedia = this.syncMedia.saveMediaUpload({
+            photoId,
+            actor,
+            transactionId: task.orderNumber || task.orderId,
+            orderId: task.orderId,
+            shoeId: task.shoeId,
+            assignmentId: task.id,
+            entityKind: 'WORK_PHOTO',
+            stageType: params.photoType,
+            mimeType: params.mimeType ?? undefined,
+            imageWidth: params.imageWidth ?? undefined,
+            imageHeight: params.imageHeight ?? undefined,
+            fileSize: Number(params.fileSizeBytes) || undefined,
+            checksumSha256: params.checksumSha256 ?? undefined,
+            storageProvider: params.storageProvider ?? 'FIREBASE_STORAGE',
+            storageBucket: params.storageBucket ?? null,
+            thumbnailPath: params.thumbnailPath ?? null,
+            mediumPath: params.mediumPath ?? null,
+            originalPath: params.originalPath ?? null,
+            thumbnailUrl: params.thumbnailUrl ?? refUrl,
+            mediumUrl: params.mediumUrl ?? refUrl,
+            originalUrl: params.originalUrl ?? refUrl,
+            sourcePlatform: params.sourcePlatform ?? undefined,
+            verifiedAt: params.verifiedAt ?? now,
+            idempotencyKey: `${task.id}:${params.photoType}:${photoId}`,
+          });
+          resolvedPhotoId = savedMedia.asset.photoId;
+          refUrl = savedMedia.asset.mediumUrl;
+          thumbnailUrl = savedMedia.asset.thumbnailUrl;
+          mediumUrl = savedMedia.asset.mediumUrl;
+          originalUrl = savedMedia.asset.originalUrl;
+          thumbnailPath = savedMedia.asset.thumbnailPath ?? thumbnailPath;
+          mediumPath = savedMedia.asset.mediumPath ?? mediumPath;
+          originalPath = savedMedia.asset.originalPath ?? originalPath;
+          storageProvider = savedMedia.asset.storageProvider ?? storageProvider ?? 'FIREBASE_STORAGE';
+          storageBucket = savedMedia.asset.storageBucket ?? storageBucket;
+          checksumSha256 = savedMedia.asset.checksumSha256;
+          uploadStatus = savedMedia.asset.uploadStatus;
+        } catch {
+          storageProvider = storageProvider ?? 'FIREBASE_STORAGE';
+        }
+      } else if (params.imageDataUrl && params.imageDataUrl.startsWith('data:image/')) {
         try {
           const savedMedia = this.syncMedia.saveMediaUpload({
             photoId,
@@ -4624,7 +4688,17 @@ export class ProductionQueueEngine {
         thumbnailUrl,
         mediumUrl,
         originalUrl,
+        thumbnailPath,
+        mediumPath,
+        originalPath,
+        storageProvider,
+        storageBucket,
         checksumSha256,
+        mimeType: params.mimeType ?? null,
+        imageWidth: params.imageWidth ?? null,
+        imageHeight: params.imageHeight ?? null,
+        sourcePlatform: params.sourcePlatform ?? null,
+        verifiedAt: params.verifiedAt ?? (hasHttpsUrl ? now : null),
         uploadStatus,
         caption: params.caption ?? null,
         uploadedById: actor.id,
@@ -7953,7 +8027,28 @@ export class ProductionQueueEngine {
   addOrderPhotos(
     actorId: string | undefined,
     orderId: string,
-    photos: Array<{ dataUrl: string; sizeBytes: number; docType: OrderPhotoDocType; caption?: string; shoeId?: string | null }>,
+    photos: Array<{
+      photoId?: string;
+      dataUrl: string;
+      sizeBytes: number;
+      docType: OrderPhotoDocType;
+      caption?: string;
+      shoeId?: string | null;
+      storageProvider?: OrderPhoto['storageProvider'];
+      storageBucket?: string | null;
+      thumbnailPath?: string | null;
+      mediumPath?: string | null;
+      originalPath?: string | null;
+      thumbnailUrl?: string | null;
+      mediumUrl?: string | null;
+      originalUrl?: string | null;
+      checksumSha256?: string | null;
+      mimeType?: string | null;
+      imageWidth?: number | null;
+      imageHeight?: number | null;
+      sourcePlatform?: OrderPhoto['sourcePlatform'];
+      verifiedAt?: number | null;
+    }>,
     snapshotMode?: SnapshotResponseMode
   ): ServerStateSnapshot {
     const actor = this.requireActor(actorId);
@@ -7965,16 +8060,64 @@ export class ProductionQueueEngine {
       const txNumber = orderRow?.order_number || orderId;
       const existing = this.getKv<OrderPhoto[]>('orderPhotos', []);
       const items: OrderPhoto[] = photos.map((p, i) => {
-        const photoId = generateId('oph');
+        const photoId = (p.photoId || '').trim() || generateId('oph');
         let resolvedPhotoId = photoId;
-        let refUrl = p.dataUrl;
-        let thumbnailUrl: string | null = null;
-        let mediumUrl: string | null = null;
-        let originalUrl: string | null = null;
-        let checksumSha256: string | null = null;
+        let refUrl = p.mediumUrl || p.originalUrl || p.dataUrl;
+        let thumbnailUrl: string | null = p.thumbnailUrl ?? null;
+        let mediumUrl: string | null = p.mediumUrl ?? null;
+        let originalUrl: string | null = p.originalUrl ?? null;
+        let thumbnailPath: string | null = p.thumbnailPath ?? null;
+        let mediumPath: string | null = p.mediumPath ?? null;
+        let originalPath: string | null = p.originalPath ?? null;
+        let storageProvider: OrderPhoto['storageProvider'] = p.storageProvider ?? null;
+        let storageBucket: string | null = p.storageBucket ?? null;
+        let checksumSha256: string | null = p.checksumSha256 ?? null;
         let uploadStatus: OrderPhoto['uploadStatus'] = 'COMPLETED';
 
-        if (p.dataUrl && p.dataUrl.startsWith('data:image/')) {
+        const hasHttpsUrl = Boolean(refUrl && /^https:\/\//i.test(refUrl.trim()));
+        if (hasHttpsUrl) {
+          try {
+            const savedMedia = this.syncMedia.saveMediaUpload({
+              photoId,
+              actor,
+              transactionId: txNumber,
+              orderId,
+              shoeId: p.shoeId ?? null,
+              entityKind: 'ORDER_PHOTO',
+              stageType: p.docType,
+              mimeType: p.mimeType ?? undefined,
+              imageWidth: p.imageWidth ?? undefined,
+              imageHeight: p.imageHeight ?? undefined,
+              fileSize: Number(p.sizeBytes) || undefined,
+              checksumSha256: p.checksumSha256 ?? undefined,
+              storageProvider: p.storageProvider ?? 'FIREBASE_STORAGE',
+              storageBucket: p.storageBucket ?? null,
+              thumbnailPath: p.thumbnailPath ?? null,
+              mediumPath: p.mediumPath ?? null,
+              originalPath: p.originalPath ?? null,
+              thumbnailUrl: p.thumbnailUrl ?? refUrl,
+              mediumUrl: p.mediumUrl ?? refUrl,
+              originalUrl: p.originalUrl ?? refUrl,
+              sourcePlatform: p.sourcePlatform ?? undefined,
+              verifiedAt: p.verifiedAt ?? now,
+              idempotencyKey: `${orderId}:${photoId}`,
+            });
+            resolvedPhotoId = savedMedia.asset.photoId;
+            refUrl = savedMedia.asset.mediumUrl;
+            thumbnailUrl = savedMedia.asset.thumbnailUrl;
+            mediumUrl = savedMedia.asset.mediumUrl;
+            originalUrl = savedMedia.asset.originalUrl;
+            thumbnailPath = savedMedia.asset.thumbnailPath ?? thumbnailPath;
+            mediumPath = savedMedia.asset.mediumPath ?? mediumPath;
+            originalPath = savedMedia.asset.originalPath ?? originalPath;
+            storageProvider = savedMedia.asset.storageProvider ?? storageProvider ?? 'FIREBASE_STORAGE';
+            storageBucket = savedMedia.asset.storageBucket ?? storageBucket;
+            checksumSha256 = savedMedia.asset.checksumSha256;
+            uploadStatus = savedMedia.asset.uploadStatus;
+          } catch {
+            storageProvider = storageProvider ?? 'FIREBASE_STORAGE';
+          }
+        } else if (p.dataUrl && p.dataUrl.startsWith('data:image/')) {
           try {
             const savedMedia = this.syncMedia.saveMediaUpload({
               photoId,
@@ -8008,7 +8151,17 @@ export class ProductionQueueEngine {
           thumbnailUrl,
           mediumUrl,
           originalUrl,
+          thumbnailPath,
+          mediumPath,
+          originalPath,
+          storageProvider,
+          storageBucket,
           checksumSha256,
+          mimeType: p.mimeType ?? null,
+          imageWidth: p.imageWidth ?? null,
+          imageHeight: p.imageHeight ?? null,
+          sourcePlatform: p.sourcePlatform ?? null,
+          verifiedAt: p.verifiedAt ?? (hasHttpsUrl ? now : null),
           uploadStatus,
           isPrimary: i === 0,
           caption: p.caption ?? 'Dokumentasi Order',
@@ -13001,9 +13154,12 @@ export class ProductionQueueEngine {
     mimeType?: string;
     imageWidth?: number;
     imageHeight?: number;
-    originalDataUrl: string;
+    originalDataUrl?: string;
     thumbnailDataUrl?: string;
     mediumDataUrl?: string;
+    fileSize?: number;
+    thumbnailSize?: number;
+    mediumSize?: number;
     checksumSha256?: string;
     checksumThumbSha256?: string | null;
     checksumMediumSha256?: string | null;
@@ -13012,13 +13168,18 @@ export class ProductionQueueEngine {
     thumbnailFileId?: string | null;
     mediumFileId?: string | null;
     driveWebViewLink?: string | null;
+    storageBucket?: string | null;
     thumbnailPath?: string | null;
     mediumPath?: string | null;
     originalPath?: string | null;
+    thumbnailUrl?: string | null;
+    mediumUrl?: string | null;
+    originalUrl?: string | null;
     storageProvider?: MediaAsset['storageProvider'];
     sourcePlatform?: MediaAsset['sourcePlatform'];
     deviceId?: string | null;
     uploadDurationMs?: number | null;
+    verifiedAt?: number | null;
     snapshotMode?: SnapshotResponseMode;
   }): { media: SaveMediaResult; snapshot: ServerStateSnapshot } {
     const actor = this.requireActor(params.actorId);
@@ -13067,6 +13228,9 @@ export class ProductionQueueEngine {
         originalDataUrl: params.originalDataUrl,
         thumbnailDataUrl: params.thumbnailDataUrl,
         mediumDataUrl: params.mediumDataUrl,
+        fileSize: params.fileSize,
+        thumbnailSize: params.thumbnailSize,
+        mediumSize: params.mediumSize,
         checksumSha256: params.checksumSha256,
         checksumThumbSha256: params.checksumThumbSha256 ?? null,
         checksumMediumSha256: params.checksumMediumSha256 ?? null,
@@ -13075,13 +13239,18 @@ export class ProductionQueueEngine {
         thumbnailFileId: params.thumbnailFileId,
         mediumFileId: params.mediumFileId,
         driveWebViewLink: params.driveWebViewLink,
+        storageBucket: params.storageBucket ?? null,
         thumbnailPath: params.thumbnailPath ?? null,
         mediumPath: params.mediumPath ?? null,
         originalPath: params.originalPath ?? null,
+        thumbnailUrl: params.thumbnailUrl ?? null,
+        mediumUrl: params.mediumUrl ?? null,
+        originalUrl: params.originalUrl ?? null,
         storageProvider: params.storageProvider,
         sourcePlatform: params.sourcePlatform,
         deviceId: params.deviceId ?? null,
         uploadDurationMs: params.uploadDurationMs ?? null,
+        verifiedAt: params.verifiedAt ?? null,
       });
 
       const asset = mediaResult.asset;
@@ -13108,7 +13277,8 @@ export class ProductionQueueEngine {
             thumbnailUrl: asset.thumbnailUrl,
             mediumUrl: asset.mediumUrl,
             originalUrl: asset.originalUrl,
-            storageProvider: asset.storageProvider ?? 'SERVER_DURABLE',
+            storageProvider: asset.storageProvider ?? 'FIREBASE_STORAGE',
+            storageBucket: asset.storageBucket ?? null,
             sourcePlatform: asset.sourcePlatform ?? 'WEB',
             deviceId: asset.deviceId ?? null,
             uploadStatus: asset.uploadStatus,
@@ -13154,7 +13324,8 @@ export class ProductionQueueEngine {
             thumbnailUrl: asset.thumbnailUrl,
             mediumUrl: asset.mediumUrl,
             originalUrl: asset.originalUrl,
-            storageProvider: asset.storageProvider ?? prev.storageProvider ?? 'SERVER_DURABLE',
+            storageProvider: asset.storageProvider ?? prev.storageProvider ?? 'FIREBASE_STORAGE',
+            storageBucket: asset.storageBucket ?? prev.storageBucket ?? null,
             sourcePlatform: asset.sourcePlatform ?? prev.sourcePlatform ?? 'WEB',
             uploadStatus: asset.uploadStatus,
             driveFileId: asset.originalFileId ?? prev.driveFileId,
@@ -13203,7 +13374,8 @@ export class ProductionQueueEngine {
           thumbnailUrl: asset.thumbnailUrl,
           mediumUrl: asset.mediumUrl,
           originalUrl: asset.originalUrl,
-          storageProvider: asset.storageProvider ?? 'SERVER_DURABLE',
+          storageProvider: asset.storageProvider ?? 'FIREBASE_STORAGE',
+          storageBucket: asset.storageBucket ?? null,
           sourcePlatform: asset.sourcePlatform ?? 'WEB',
           deviceId: asset.deviceId ?? null,
           uploadStatus: asset.uploadStatus,
@@ -13243,7 +13415,8 @@ export class ProductionQueueEngine {
           thumbnailUrl: asset.thumbnailUrl,
           mediumUrl: asset.mediumUrl,
           originalUrl: asset.originalUrl,
-          storageProvider: asset.storageProvider ?? prev.storageProvider ?? 'SERVER_DURABLE',
+          storageProvider: asset.storageProvider ?? prev.storageProvider ?? 'FIREBASE_STORAGE',
+          storageBucket: asset.storageBucket ?? prev.storageBucket ?? null,
           sourcePlatform: asset.sourcePlatform ?? prev.sourcePlatform ?? 'WEB',
           uploadStatus: asset.uploadStatus,
           driveFileId: asset.originalFileId ?? prev.driveFileId,

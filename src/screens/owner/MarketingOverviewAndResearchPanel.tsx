@@ -1,11 +1,18 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   BrainCircuit,
   Globe,
   Play,
   ShieldCheck,
 } from 'lucide-react';
-import { EmptyStateCard, ReShoesCard, SectionHeader, StatusBadge } from '../../components/SharedComponents';
+import {
+  CompactTabBar,
+  EmptyStateCard,
+  PaginationBar,
+  ReShoesCard,
+  SectionHeader,
+  StatusBadge,
+} from '../../components/SharedComponents';
 import type {
   MarketingOverviewPayload,
   MarketingTriggerSignalItem,
@@ -221,65 +228,91 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
   const ops = internal.capacityAndOperations;
   const cust = internal.customerSegments;
 
+  const [triggerPage, setTriggerPage] = useState(1);
+  const [researchSubTab, setResearchSubTab] = useState<'FORM_PRESETS' | 'JOBS'>('FORM_PRESETS');
+  const [presetPage, setPresetPage] = useState(1);
+  const [jobsPage, setJobsPage] = useState(1);
+  const [orderSourcePage, setOrderSourcePage] = useState(1);
+  const [servicesPerfPage, setServicesPerfPage] = useState(1);
+  const [webSourcesPage, setWebSourcesPage] = useState(1);
+  const [analysisSubTab, setAnalysisSubTab] = useState<'FOUR_LAYERS' | 'CLAIMS_INSIGHTS' | 'NARRATIVE'>('FOUR_LAYERS');
+  const [insightsPage, setInsightsPage] = useState(1);
+
   const activeReport: MarketingReport | undefined =
     reports.find((r) => r.id === selectedReportId) ?? reports[0];
 
   const reportInsights: MarketingInsight[] = activeReport
     ? insights.filter((i) => i.reportId === activeReport.id)
-    : insights.slice(0, 8);
+    : insights;
 
   const pendingApprovals = recommendations.filter(
     (r) => r.status === 'NEED_OWNER_APPROVAL' || r.status === 'PROPOSED'
   ).length;
 
-  const renderTriggers = (triggers: MarketingTriggerSignalItem[]) => (
-    <ReShoesCard>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <SectionHeader
-          title="Sinyal Pemicu Marketing Otomatis"
-          subtitle="Deteksi fakta kapasitas, rework, diskon, stok, dan pelanggan pasif secara real-time"
-        />
-        <button
-          type="button"
-          disabled={scanningTriggers}
-          onClick={onScanTriggers}
-          className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-[11px] font-bold hover:border-[var(--primary)] disabled:opacity-60"
-        >
-          {scanningTriggers ? 'Memindai...' : 'Pindai Sinyal Sekarang'}
-        </button>
-      </div>
-      {triggers.length === 0 ? (
-        <div className="mt-3 text-xs text-[var(--text-muted)]">
-          Tidak ada sinyal anomali atau peluang mendesak pada periode {internal.periodLabel}.
+  const renderTriggers = (triggers: MarketingTriggerSignalItem[]) => {
+    const pageSize = 4;
+    const totalPages = Math.max(1, Math.ceil(triggers.length / pageSize));
+    const safePage = Math.min(Math.max(1, triggerPage), totalPages);
+    const pagedTriggers = triggers.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+    return (
+      <ReShoesCard>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <SectionHeader
+            title="Sinyal Pemicu Marketing Otomatis"
+            subtitle="Deteksi fakta kapasitas, rework, diskon, stok, dan pelanggan pasif secara real-time"
+          />
+          <button
+            type="button"
+            disabled={scanningTriggers}
+            onClick={onScanTriggers}
+            className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-[11px] font-bold hover:border-[var(--primary)] disabled:opacity-60"
+          >
+            {scanningTriggers ? 'Memindai...' : 'Pindai Sinyal Sekarang'}
+          </button>
         </div>
-      ) : (
-        <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
-          {triggers.map((t) => (
-            <div
-              key={t.id}
-              className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/55 p-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-extrabold text-[var(--text-primary)]">{t.title}</span>
-                <StatusBadge
-                  label={t.severity}
-                  tone={t.severity === 'CRITICAL' ? 'error' : t.severity === 'WARNING' ? 'warning' : 'info'}
-                />
-              </div>
-              <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{t.observation}</p>
-              <p className="mt-1.5 text-[11px] font-semibold text-[var(--brand-gold)]">
-                Arahan: {t.suggestedAction}
-              </p>
+        {triggers.length === 0 ? (
+          <div className="mt-3 text-xs text-[var(--text-muted)]">
+            Tidak ada sinyal anomali atau peluang mendesak pada periode {internal.periodLabel}.
+          </div>
+        ) : (
+          <div className="mt-3 space-y-2.5">
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              {pagedTriggers.map((t) => (
+                <div
+                  key={t.id}
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/55 p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-[var(--text-primary)]">{t.title}</span>
+                    <StatusBadge
+                      label={t.severity}
+                      tone={t.severity === 'CRITICAL' ? 'error' : t.severity === 'WARNING' ? 'warning' : 'info'}
+                    />
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{t.observation}</p>
+                  <p className="mt-1.5 text-[11px] font-semibold text-[var(--brand-gold)]">
+                    Arahan: {t.suggestedAction}
+                  </p>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-      )}
-    </ReShoesCard>
-  );
+            <PaginationBar
+              currentPage={safePage}
+              totalItems={triggers.length}
+              pageSize={pageSize}
+              onPageChange={setTriggerPage}
+              itemLabel="sinyal"
+            />
+          </div>
+        )}
+      </ReShoesCard>
+    );
+  };
 
   if (activeTab === 'OVERVIEW') {
     return (
-      <div className="space-y-4">
+      <div className="space-y-3">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <ReShoesCard>
             <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
@@ -416,149 +449,195 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
   }
 
   if (activeTab === 'RESEARCH_CENTER') {
+    const presetPageSize = 4;
+    const safePresetPage = Math.min(Math.max(1, presetPage), Math.max(1, Math.ceil(OWNER_PRESET_COMMANDS.length / presetPageSize)));
+    const pagedPresets = OWNER_PRESET_COMMANDS.slice((safePresetPage - 1) * presetPageSize, safePresetPage * presetPageSize);
+
+    const jobsPageSize = 6;
+    const safeJobsPage = Math.min(Math.max(1, jobsPage), Math.max(1, Math.ceil(jobs.length / jobsPageSize)));
+    const pagedJobs = jobs.slice((safeJobsPage - 1) * jobsPageSize, safeJobsPage * jobsPageSize);
+
     return (
-      <div className="space-y-4">
-        <ReShoesCard>
-          <SectionHeader
-            title="AI Research Center (Owner-Only)"
-            subtitle="Kombinasikan data internal POS/Produksi/Keuangan (PII masked) dengan Google Search Grounding yang terverifikasi URL"
-          />
-          <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-[11px] font-bold text-[var(--text-muted)]">
-                Topik Fokus Riset
-              </label>
-              <input
-                type="text"
-                value={focusTopic}
-                onChange={(e) => setFocusTopic(e.target.value)}
-                placeholder="Mis. Strategi repeat order sneakers & harga bundling Q2"
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-bold text-[var(--text-muted)]">
-                Mode Eksekusi & Jadwal
-              </label>
-              <select
-                value={jobType}
-                onChange={(e) => setJobType(e.target.value as MarketingJobType)}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-              >
-                <option value="MANUAL_QUERY">Riset Manual On-Demand</option>
-                <option value="SCHEDULED_DAILY">Snapshot Harian (Daily)</option>
-                <option value="SCHEDULED_WEEKLY">Audit Mingguan (Weekly)</option>
-                <option value="SCHEDULED_MONTHLY">Strategi Bulanan (Monthly)</option>
-                <option value="TRIGGER_ALERT">Investigasi Pemicu Anomali</option>
-              </select>
-            </div>
-            <div className="md:col-span-2">
-              <label className="mb-1 block text-[11px] font-bold text-[var(--text-muted)]">
-                Kueri Pencarian Web / Pertanyaan Strategis Spesifik
-              </label>
-              <textarea
-                rows={2}
-                value={queryText}
-                onChange={(e) => setQueryText(e.target.value)}
-                placeholder={`Contoh: tren harga layanan cuci sepatu & unyellowing di ${overview.settings.marketRegion} serta strategi promosi retensi WhatsApp`}
-                className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
-              />
-            </div>
-          </div>
+      <div className="space-y-3">
+        <CompactTabBar
+          ariaLabel="Subtab AI Research Center"
+          activeTab={researchSubTab}
+          onChange={setResearchSubTab}
+          tabs={[
+            { id: 'FORM_PRESETS', label: 'Jalankan Riset & Preset Owner', count: OWNER_PRESET_COMMANDS.length },
+            { id: 'JOBS', label: 'Riwayat Sesi Riset (Jobs)', count: jobs.length },
+          ]}
+        />
 
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--divider-subtle)] pt-3">
-            <label className="flex items-center gap-2 text-xs font-semibold text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={includeWeb}
-                onChange={(e) => setIncludeWeb(e.target.checked)}
-                className="h-4 w-4 rounded"
-              />
-              Sertakan Web Research Terverifikasi ({webStatus.status}) · Periode: {periodFilter}
-            </label>
-            <button
-              type="button"
-              disabled={runningResearch}
-              onClick={() => onRunResearch()}
-              className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-gold)] px-4 py-2 text-xs font-extrabold text-[#101C28] disabled:opacity-60"
-            >
-              <Play className="h-3.5 w-3.5" />
-              {runningResearch ? 'Menjalankan Analisis 4-Layer...' : 'Jalankan Riset AI Sekarang'}
-            </button>
-          </div>
-
-          <div className="mt-4 border-t border-[var(--divider-subtle)] pt-3">
-            <div className="mb-2 text-[11px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
-              10 Perintah Strategis Cepat Owner ReShoes (Klik untuk Langsung Menjalankan Analisis)
-            </div>
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-              {OWNER_PRESET_COMMANDS.map((preset) => (
-                <button
-                  key={preset.title}
-                  type="button"
-                  disabled={runningResearch}
-                  onClick={() => onRunResearch(preset.command, preset.query)}
-                  className="flex flex-col items-start rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/60 p-2.5 text-left text-xs transition-colors hover:border-[var(--brand-gold)] disabled:opacity-60"
+        {researchSubTab === 'FORM_PRESETS' && (
+          <ReShoesCard>
+            <SectionHeader
+              title="AI Research Center (Owner-Only)"
+              subtitle="Kombinasikan data internal POS/Produksi/Keuangan (PII masked) dengan Google Search Grounding yang terverifikasi URL"
+            />
+            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-bold text-[var(--text-muted)]">
+                  Topik Fokus Riset
+                </label>
+                <input
+                  type="text"
+                  value={focusTopic}
+                  onChange={(e) => setFocusTopic(e.target.value)}
+                  placeholder="Mis. Strategi repeat order sneakers & harga bundling Q2"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-bold text-[var(--text-muted)]">
+                  Mode Eksekusi & Jadwal
+                </label>
+                <select
+                  value={jobType}
+                  onChange={(e) => setJobType(e.target.value as MarketingJobType)}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
                 >
-                  <span className="font-extrabold text-[var(--text-primary)]">{preset.title}</span>
-                  <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">{preset.command}</span>
-                </button>
-              ))}
+                  <option value="MANUAL_QUERY">Riset Manual On-Demand</option>
+                  <option value="SCHEDULED_DAILY">Snapshot Harian (Daily)</option>
+                  <option value="SCHEDULED_WEEKLY">Audit Mingguan (Weekly)</option>
+                  <option value="SCHEDULED_MONTHLY">Strategi Bulanan (Monthly)</option>
+                  <option value="TRIGGER_ALERT">Investigasi Pemicu Anomali</option>
+                </select>
+              </div>
+              <div className="md:col-span-2">
+                <label className="mb-1 block text-[11px] font-bold text-[var(--text-muted)]">
+                  Kueri Pencarian Web / Pertanyaan Strategis Spesifik
+                </label>
+                <textarea
+                  rows={2}
+                  value={queryText}
+                  onChange={(e) => setQueryText(e.target.value)}
+                  placeholder={`Contoh: tren harga layanan cuci sepatu & unyellowing di ${overview.settings.marketRegion} serta strategi promosi retensi WhatsApp`}
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+                />
+              </div>
             </div>
-          </div>
-        </ReShoesCard>
 
-        <ReShoesCard>
-          <SectionHeader
-            title="Riwayat Sesi Riset (Marketing Jobs)"
-            subtitle="Setiap sesi menyimpan status konektor internal & web tanpa duplikasi dalam jendela 2 menit"
-          />
-          {jobs.length === 0 ? (
-            <div className="mt-3 text-xs text-[var(--text-muted)]">Belum ada riwayat riset dijalankan.</div>
-          ) : (
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[var(--border-default)] text-[10px] uppercase text-[var(--text-muted)]">
-                  <tr>
-                    <th className="py-2 pr-3">Waktu</th>
-                    <th className="py-2 pr-3">Topik</th>
-                    <th className="py-2 pr-3">Status</th>
-                    <th className="py-2 pr-3">Web</th>
-                    <th className="py-2">Ringkasan</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--divider-subtle)]">
-                  {jobs.slice(0, 15).map((j) => (
-                    <tr key={j.id}>
-                      <td className="font-mono-num py-2 pr-3 text-[11px] text-[var(--text-muted)]">
-                        {formatDateTime(j.createdAt)}
-                      </td>
-                      <td className="py-2 pr-3 font-bold text-[var(--text-primary)]">{j.focusTopic}</td>
-                      <td className="py-2 pr-3">
-                        <StatusBadge
-                          label={j.status}
-                          tone={
-                            j.status === 'COMPLETED' ? 'success' : j.status === 'PARTIAL_DATA' ? 'warning' : 'error'
-                          }
-                        />
-                      </td>
-                      <td className="py-2 pr-3 text-[11px]">{j.webConnectorStatus}</td>
-                      <td className="py-2 text-[11px] text-[var(--text-secondary)]">{j.summary}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--divider-subtle)] pt-3">
+              <label className="flex items-center gap-2 text-xs font-semibold text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={includeWeb}
+                  onChange={(e) => setIncludeWeb(e.target.checked)}
+                  className="h-4 w-4 rounded"
+                />
+                Sertakan Web Research Terverifikasi ({webStatus.status}) · Periode: {periodFilter}
+              </label>
+              <button
+                type="button"
+                disabled={runningResearch}
+                onClick={() => onRunResearch()}
+                className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-gold)] px-4 py-2 text-xs font-extrabold text-[#101C28] disabled:opacity-60"
+              >
+                <Play className="h-3.5 w-3.5" />
+                {runningResearch ? 'Menjalankan Analisis 4-Layer...' : 'Jalankan Riset AI Sekarang'}
+              </button>
             </div>
-          )}
-        </ReShoesCard>
+
+            <div className="mt-3 space-y-2.5 border-t border-[var(--divider-subtle)] pt-3">
+              <div className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
+                10 Perintah Strategis Cepat Owner ReShoes (Klik untuk Langsung Menjalankan Analisis)
+              </div>
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                {pagedPresets.map((preset) => (
+                  <button
+                    key={preset.title}
+                    type="button"
+                    disabled={runningResearch}
+                    onClick={() => onRunResearch(preset.command, preset.query)}
+                    className="flex flex-col items-start rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/60 p-2.5 text-left text-xs transition-colors hover:border-[var(--brand-gold)] disabled:opacity-60"
+                  >
+                    <span className="font-extrabold text-[var(--text-primary)]">{preset.title}</span>
+                    <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">{preset.command}</span>
+                  </button>
+                ))}
+              </div>
+              <PaginationBar
+                currentPage={safePresetPage}
+                totalItems={OWNER_PRESET_COMMANDS.length}
+                pageSize={presetPageSize}
+                onPageChange={setPresetPage}
+                itemLabel="preset"
+              />
+            </div>
+          </ReShoesCard>
+        )}
+
+        {researchSubTab === 'JOBS' && (
+          <ReShoesCard>
+            <SectionHeader
+              title="Riwayat Sesi Riset (Marketing Jobs)"
+              subtitle="Setiap sesi menyimpan status konektor internal & web tanpa duplikasi dalam jendela 2 menit"
+            />
+            {jobs.length === 0 ? (
+              <div className="mt-3 text-xs text-[var(--text-muted)]">Belum ada riwayat riset dijalankan.</div>
+            ) : (
+              <div className="mt-3 space-y-2.5">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[var(--border-default)] text-[10px] uppercase text-[var(--text-muted)]">
+                      <tr>
+                        <th className="py-2 pr-3">Waktu</th>
+                        <th className="py-2 pr-3">Topik</th>
+                        <th className="py-2 pr-3">Status</th>
+                        <th className="py-2 pr-3">Web</th>
+                        <th className="py-2">Ringkasan</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--divider-subtle)]">
+                      {pagedJobs.map((j) => (
+                        <tr key={j.id}>
+                          <td className="font-mono-num py-2 pr-3 text-[11px] text-[var(--text-muted)]">
+                            {formatDateTime(j.createdAt)}
+                          </td>
+                          <td className="py-2 pr-3 font-bold text-[var(--text-primary)]">{j.focusTopic}</td>
+                          <td className="py-2 pr-3">
+                            <StatusBadge
+                              label={j.status}
+                              tone={
+                                j.status === 'COMPLETED' ? 'success' : j.status === 'PARTIAL_DATA' ? 'warning' : 'error'
+                              }
+                            />
+                          </td>
+                          <td className="py-2 pr-3 text-[11px]">{j.webConnectorStatus}</td>
+                          <td className="py-2 text-[11px] text-[var(--text-secondary)]">{j.summary}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <PaginationBar
+                  currentPage={safeJobsPage}
+                  totalItems={jobs.length}
+                  pageSize={jobsPageSize}
+                  onPageChange={setJobsPage}
+                  itemLabel="sesi"
+                />
+              </div>
+            )}
+          </ReShoesCard>
+        )}
       </div>
     );
   }
 
   if (activeTab === 'MARKET_INTELLIGENCE') {
+    const srcPageSize = 5;
+    const safeSrcPage = Math.min(Math.max(1, orderSourcePage), Math.max(1, Math.ceil(tx.byOrderSource.length / srcPageSize)));
+    const pagedOrderSources = tx.byOrderSource.slice((safeSrcPage - 1) * srcPageSize, safeSrcPage * srcPageSize);
+
+    const svcPageSize = 6;
+    const safeSvcPage = Math.min(Math.max(1, servicesPerfPage), Math.max(1, Math.ceil(internal.servicesPerformance.length / svcPageSize)));
+    const pagedServicesPerf = internal.servicesPerformance.slice((safeSvcPage - 1) * svcPageSize, safeSvcPage * svcPageSize);
+
     return (
-      <div className="space-y-4">
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="space-y-3">
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
           <ReShoesCard>
             <SectionHeader
               title="Distribusi Order per Kanal Masuk"
@@ -570,7 +649,7 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
               </div>
             ) : (
               <div className="mt-3 space-y-2">
-                {tx.byOrderSource.map((src) => (
+                {pagedOrderSources.map((src) => (
                   <div
                     key={src.source}
                     className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 px-3 py-2 text-xs"
@@ -586,6 +665,13 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
                     </div>
                   </div>
                 ))}
+                <PaginationBar
+                  currentPage={safeSrcPage}
+                  totalItems={tx.byOrderSource.length}
+                  pageSize={srcPageSize}
+                  onPageChange={setOrderSourcePage}
+                  itemLabel="kanal"
+                />
               </div>
             )}
           </ReShoesCard>
@@ -628,40 +714,49 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
           {internal.servicesPerformance.length === 0 ? (
             <div className="mt-3 text-xs text-[var(--text-muted)]">Belum ada pasangan sepatu diproses pada periode ini.</div>
           ) : (
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[var(--border-default)] text-[10px] uppercase text-[var(--text-muted)]">
-                  <tr>
-                    <th className="py-2 pr-3">Layanan</th>
-                    <th className="py-2 pr-3 text-right">Pasang</th>
-                    <th className="py-2 pr-3 text-right">Pendapatan</th>
-                    <th className="py-2 pr-3 text-right">Margin</th>
-                    <th className="py-2 pr-3 text-right">Share</th>
-                    <th className="py-2 text-right">Rework</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--divider-subtle)]">
-                  {internal.servicesPerformance.map((svc) => (
-                    <tr key={svc.catalogCode}>
-                      <td className="py-2 pr-3">
-                        <div className="font-bold text-[var(--text-primary)]">{svc.serviceName}</div>
-                        <div className="text-[10px] text-[var(--text-muted)]">{svc.catalogCode}</div>
-                      </td>
-                      <td className="font-mono-num py-2 pr-3 text-right">{svc.pairsCount}</td>
-                      <td className="font-mono-num py-2 pr-3 text-right font-bold">{formatRupiah(svc.revenueRp)}</td>
-                      <td className="font-mono-num py-2 pr-3 text-right">
-                        {svc.marginPct !== null ? `${svc.marginPct}%` : '-'}
-                      </td>
-                      <td className="font-mono-num py-2 pr-3 text-right">{svc.revenueSharePct}%</td>
-                      <td className="font-mono-num py-2 text-right">
-                        <span className={svc.reworkRatePct >= 8 ? 'font-bold text-[var(--error)]' : ''}>
-                          {svc.reworkRatePct}% ({svc.reworkCount})
-                        </span>
-                      </td>
+            <div className="mt-3 space-y-2.5">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[var(--border-default)] text-[10px] uppercase text-[var(--text-muted)]">
+                    <tr>
+                      <th className="py-2 pr-3">Layanan</th>
+                      <th className="py-2 pr-3 text-right">Pasang</th>
+                      <th className="py-2 pr-3 text-right">Pendapatan</th>
+                      <th className="py-2 pr-3 text-right">Margin</th>
+                      <th className="py-2 pr-3 text-right">Share</th>
+                      <th className="py-2 text-right">Rework</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--divider-subtle)]">
+                    {pagedServicesPerf.map((svc) => (
+                      <tr key={svc.catalogCode}>
+                        <td className="py-2 pr-3">
+                          <div className="font-bold text-[var(--text-primary)]">{svc.serviceName}</div>
+                          <div className="text-[10px] text-[var(--text-muted)]">{svc.catalogCode}</div>
+                        </td>
+                        <td className="font-mono-num py-2 pr-3 text-right">{svc.pairsCount}</td>
+                        <td className="font-mono-num py-2 pr-3 text-right font-bold">{formatRupiah(svc.revenueRp)}</td>
+                        <td className="font-mono-num py-2 pr-3 text-right">
+                          {svc.marginPct !== null ? `${svc.marginPct}%` : '-'}
+                        </td>
+                        <td className="font-mono-num py-2 pr-3 text-right">{svc.revenueSharePct}%</td>
+                        <td className="font-mono-num py-2 text-right">
+                          <span className={svc.reworkRatePct >= 8 ? 'font-bold text-[var(--error)]' : ''}>
+                            {svc.reworkRatePct}% ({svc.reworkCount})
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <PaginationBar
+                currentPage={safeSvcPage}
+                totalItems={internal.servicesPerformance.length}
+                pageSize={svcPageSize}
+                onPageChange={setServicesPerfPage}
+                itemLabel="layanan"
+              />
             </div>
           )}
         </ReShoesCard>
@@ -672,7 +767,7 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
   if (activeTab === 'CUSTOMER_INSIGHTS') {
     const rev = internal.reviewsAndFeedback;
     return (
-      <div className="space-y-4">
+      <div className="space-y-3">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <ReShoesCard>
             <div className="text-[10px] font-bold uppercase text-[var(--text-muted)]">Total Profil Pelanggan</div>
@@ -770,8 +865,12 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
 
   if (activeTab === 'COMPETITOR_INTELLIGENCE') {
     const webSources = sources.filter((s) => s.sourceType !== 'INTERNAL_DB');
+    const webPageSize = 5;
+    const safeWebPage = Math.min(Math.max(1, webSourcesPage), Math.max(1, Math.ceil(webSources.length / webPageSize)));
+    const pagedWebSources = webSources.slice((safeWebPage - 1) * webPageSize, safeWebPage * webPageSize);
+
     return (
-      <div className="space-y-4">
+      <div className="space-y-3">
         <ReShoesCard>
           <SectionHeader
             title="Intelijen Kompetitor & Pembanding Pasar"
@@ -791,8 +890,8 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
               />
             </div>
           ) : (
-            <div className="mt-4 space-y-2.5">
-              {webSources.slice(0, 12).map((s) => (
+            <div className="mt-3 space-y-2.5">
+              {pagedWebSources.map((s) => (
                 <div
                   key={s.id}
                   className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 p-3 text-xs"
@@ -815,6 +914,13 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
                   </div>
                 </div>
               ))}
+              <PaginationBar
+                currentPage={safeWebPage}
+                totalItems={webSources.length}
+                pageSize={webPageSize}
+                onPageChange={setWebSourcesPage}
+                itemLabel="sumber"
+              />
             </div>
           )}
         </ReShoesCard>
@@ -823,8 +929,12 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
   }
 
   // activeTab === 'ANALYSIS'
+  const insightsPageSize = 4;
+  const safeInsightsPage = Math.min(Math.max(1, insightsPage), Math.max(1, Math.ceil(reportInsights.length / insightsPageSize)));
+  const pagedInsights = reportInsights.slice((safeInsightsPage - 1) * insightsPageSize, safeInsightsPage * insightsPageSize);
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <ReShoesCard>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <SectionHeader
@@ -834,7 +944,10 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
           {reports.length > 0 && (
             <select
               value={activeReport?.id ?? ''}
-              onChange={(e) => setSelectedReportId(e.target.value)}
+              onChange={(e) => {
+                setSelectedReportId(e.target.value);
+                setInsightsPage(1);
+              }}
               className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-semibold"
             >
               {reports.map((r) => (
@@ -855,63 +968,84 @@ export const MarketingOverviewAndResearchPanel: React.FC<PanelProps> = ({
             />
           </div>
         ) : (
-          <div className="mt-4 space-y-4">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {activeReport.sections.map((sec) => (
-                <div
-                  key={sec.layer}
-                  className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/55 p-3.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold text-[var(--text-primary)]">{sec.heading}</span>
-                    <StatusBadge
-                      label={sec.layer}
-                      tone={
-                        sec.layer === 'PREDICTIVE' && activeReport.predictiveStatus === 'INSUFFICIENT_HISTORY'
-                          ? 'warning'
-                          : 'info'
-                      }
-                    />
-                  </div>
-                  <p className="mt-2 whitespace-pre-line text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                    {sec.narrative}
-                  </p>
-                </div>
-              ))}
-            </div>
+          <div className="mt-3 space-y-3">
+            <CompactTabBar
+              ariaLabel="Subtab Laporan Analisa 4-Layer"
+              activeTab={analysisSubTab}
+              onChange={setAnalysisSubTab}
+              tabs={[
+                { id: 'FOUR_LAYERS', label: 'Matriks 4-Layer', count: activeReport.sections.length },
+                { id: 'CLAIMS_INSIGHTS', label: 'Klasifikasi Klaim & Insight', count: reportInsights.length },
+                { id: 'NARRATIVE', label: 'Narasi Laporan Lengkap' },
+              ]}
+            />
 
-            <div>
-              <div className="mb-2 text-xs font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
-                Klasifikasi Klaim & Insight Terstruktur
-              </div>
-              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                {reportInsights.map((ins) => {
-                  const meta = CLAIM_META[ins.claimLabel];
-                  return (
-                    <div
-                      key={ins.id}
-                      className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-bold text-[var(--text-primary)]">{ins.title}</span>
-                        <StatusBadge label={meta.label} tone={meta.tone} />
-                      </div>
-                      <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">{ins.finding}</p>
-                      <div className="mt-1.5 text-[10px] text-[var(--text-muted)]">
-                        Layer: {ins.analysisLayer} · Bukti: {ins.evidenceSummary}
-                      </div>
+            {analysisSubTab === 'FOUR_LAYERS' && (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {activeReport.sections.map((sec) => (
+                  <div
+                    key={sec.layer}
+                    className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/55 p-3.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-[var(--text-primary)]">{sec.heading}</span>
+                      <StatusBadge
+                        label={sec.layer}
+                        tone={
+                          sec.layer === 'PREDICTIVE' && activeReport.predictiveStatus === 'INSUFFICIENT_HISTORY'
+                            ? 'warning'
+                            : 'info'
+                        }
+                      />
                     </div>
-                  );
-                })}
+                    <p className="mt-2 whitespace-pre-line text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      {sec.narrative}
+                    </p>
+                  </div>
+                ))}
               </div>
-            </div>
+            )}
 
-            <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/35 p-4">
-              <div className="mb-3 text-xs font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
-                Narasi Laporan Eksekutif Lengkap (Bahasa Indonesia)
+            {analysisSubTab === 'CLAIMS_INSIGHTS' && (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  {pagedInsights.map((ins) => {
+                    const meta = CLAIM_META[ins.claimLabel];
+                    return (
+                      <div
+                        key={ins.id}
+                        className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-[var(--text-primary)]">{ins.title}</span>
+                          <StatusBadge label={meta.label} tone={meta.tone} />
+                        </div>
+                        <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">{ins.finding}</p>
+                        <div className="mt-1.5 text-[10px] text-[var(--text-muted)]">
+                          Layer: {ins.analysisLayer} · Bukti: {ins.evidenceSummary}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <PaginationBar
+                  currentPage={safeInsightsPage}
+                  totalItems={reportInsights.length}
+                  pageSize={insightsPageSize}
+                  onPageChange={setInsightsPage}
+                  itemLabel="insight"
+                />
               </div>
-              {renderMarkdownNarrative(activeReport.narrativeMarkdown)}
-            </div>
+            )}
+
+            {analysisSubTab === 'NARRATIVE' && (
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/35 p-4">
+                <div className="mb-3 text-xs font-extrabold uppercase tracking-wider text-[var(--brand-gold)]">
+                  Narasi Laporan Eksekutif Lengkap (Bahasa Indonesia)
+                </div>
+                {renderMarkdownNarrative(activeReport.narrativeMarkdown)}
+              </div>
+            )}
           </div>
         )}
       </ReShoesCard>

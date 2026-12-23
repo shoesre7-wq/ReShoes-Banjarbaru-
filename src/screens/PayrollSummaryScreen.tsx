@@ -5,6 +5,7 @@ import {
   KpiMetricCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   ResponsiveDataView,
   SectionHeader,
@@ -38,6 +39,7 @@ export const PayrollSummaryScreen: React.FC = () => {
   const [periodMonth, setPeriodMonth] = useState(currentPeriodMonth());
   const [search, setSearch] = useState('');
   const [detailRow, setDetailRow] = useState<TechnicianMonthlyPayrollSummaryRow | null>(null);
+  const [detailEarningPage, setDetailEarningPage] = useState(1);
   const [resetPeriodOpen, setResetPeriodOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -143,6 +145,7 @@ export const PayrollSummaryScreen: React.FC = () => {
   const openEditPayrollForRow = (r: TechnicianMonthlyPayrollSummaryRow) => {
     const matched = findPayrollForRow(r);
     if (!matched) {
+      setDetailEarningPage(1);
       setDetailRow(r);
       return;
     }
@@ -204,7 +207,10 @@ export const PayrollSummaryScreen: React.FC = () => {
           <div className="flex items-center justify-center gap-1.5">
             <button
               type="button"
-              onClick={() => setDetailRow(r)}
+              onClick={() => {
+                setDetailEarningPage(1);
+                setDetailRow(r);
+              }}
               className="rounded-lg border border-[var(--border-default)] px-2.5 py-1 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
             >
               Rincian
@@ -236,7 +242,7 @@ export const PayrollSummaryScreen: React.FC = () => {
   ];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       <SectionHeader
         title="Ringkasan Payroll Teknisi"
         subtitle="Edit langsung gaji/upah, reset payroll per teknisi atau periode, & rekap pencairan"
@@ -333,7 +339,10 @@ export const PayrollSummaryScreen: React.FC = () => {
               <div className="flex flex-wrap gap-1.5 border-t border-[var(--divider-subtle)] pt-2">
                 <button
                   type="button"
-                  onClick={() => setDetailRow(r)}
+                  onClick={() => {
+                    setDetailEarningPage(1);
+                    setDetailRow(r);
+                  }}
                   className="rounded-lg border border-[var(--border-default)] px-2.5 py-1 text-[11px] font-semibold"
                 >
                   Rincian &amp; Edit Upah
@@ -371,17 +380,25 @@ export const PayrollSummaryScreen: React.FC = () => {
         title={`Detail Payroll • ${activeDetailRow?.technicianName ?? ''}`}
         subtitle={activeDetailRow ? formatPeriodMonthLabel(activeDetailRow.periodMonth) : ''}
       >
-        {activeDetailRow && (
-          <div className="space-y-4 text-xs">
+        {activeDetailRow && (() => {
+          const earningPageSize = 4;
+          const earningTotalPages = Math.max(1, Math.ceil(activeDetailRow.earnings.length / earningPageSize));
+          const safeEarningPage = Math.min(Math.max(1, detailEarningPage), earningTotalPages);
+          const pagedEarnings = activeDetailRow.earnings.slice(
+            (safeEarningPage - 1) * earningPageSize,
+            safeEarningPage * earningPageSize
+          );
+          return (
+          <div className="space-y-3 text-xs">
             <div>
               <div className="mb-2 font-bold">Rincian Tahap Disetujui ({activeDetailRow.earnings.length})</div>
-              <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                {activeDetailRow.earnings.map((e) => {
+              <div className="space-y-2">
+                {pagedEarnings.map((e) => {
                   const { stageLabel, serviceLabel, shoeLabel } = resolveEarningDetails(e);
                   return (
                     <div
                       key={e.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-secondary)] px-3 py-2.5"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-secondary)] px-3 py-2"
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
@@ -420,6 +437,14 @@ export const PayrollSummaryScreen: React.FC = () => {
                   );
                 })}
               </div>
+              <PaginationBar
+                className="mt-2"
+                currentPage={safeEarningPage}
+                totalItems={activeDetailRow.earnings.length}
+                pageSize={earningPageSize}
+                onPageChange={setDetailEarningPage}
+                itemLabel="tahap"
+              />
             </div>
             <div>
               <div className="mb-2 font-bold">Riwayat Pencairan ({activeDetailRow.payments.length})</div>
@@ -483,7 +508,8 @@ export const PayrollSummaryScreen: React.FC = () => {
               </button>
             </div>
           </div>
-        )}
+          );
+        })()}
       </ModalDialog>
 
       {/* Direct Edit Payroll Modal */}

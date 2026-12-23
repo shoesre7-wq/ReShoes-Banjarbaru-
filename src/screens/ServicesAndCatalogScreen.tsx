@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Edit3, Layers, Package, Percent, Plus, RefreshCw, Tag, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Edit3, Layers, Package, Percent, Plus, RefreshCw, Tag, Trash2 } from 'lucide-react';
 import {
+  CompactTabBar,
   FilterChipRow,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -44,6 +46,11 @@ export const ServicesAndCatalogScreen: React.FC = () => {
   } = useReShoes();
   const [tab, setTab] = useState<'CATALOG' | 'TEMPLATES'>('CATALOG');
   const [groupFilter, setGroupFilter] = useState<string>('ALL');
+  const [catPage, setCatPage] = useState(1);
+  const [catPageSize, setCatPageSize] = useState(6);
+  const [tplPage, setTplPage] = useState(1);
+  const [tplPageSize, setTplPageSize] = useState(4);
+  const [expandedTemplates, setExpandedTemplates] = useState<Record<string, boolean>>({});
 
   // Catalog Modal
   const [editingItem, setEditingItem] = useState<MasterServiceItem | null>(null);
@@ -294,7 +301,7 @@ export const ServicesAndCatalogScreen: React.FC = () => {
   }, [editingTpl, simPriceRp, state.settings.defaultPriceWagePct, state.settings.wagePolicyMethod]);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       <SectionHeader
         title="Master Layanan & Katalog POS"
         subtitle="Kelola item katalog POS, tautkan ke template alur kerja spesifik, serta atur tarif tetap atau persentase upah teknisi"
@@ -349,17 +356,18 @@ export const ServicesAndCatalogScreen: React.FC = () => {
         }
       />
 
-      <FilterChipRow
-        options={[
-          { value: 'CATALOG' as const, label: 'Katalog Layanan POS', count: state.catalogItems.length },
-          { value: 'TEMPLATES' as const, label: 'Template Alur Kerja & Upah', count: state.templates.length },
+      <CompactTabBar
+        ariaLabel="Tab master layanan dan template"
+        activeTab={tab}
+        onChange={setTab}
+        tabs={[
+          { id: 'CATALOG', label: 'Katalog Layanan POS', count: state.catalogItems.length },
+          { id: 'TEMPLATES', label: 'Template Alur Kerja & Upah', count: state.templates.length },
         ]}
-        selected={tab}
-        onSelect={setTab}
       />
 
       {tab === 'CATALOG' ? (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <FilterChipRow
             options={[
               { value: 'ALL', label: 'Semua Grup', count: state.catalogItems.length },
@@ -370,11 +378,19 @@ export const ServicesAndCatalogScreen: React.FC = () => {
               })),
             ]}
             selected={groupFilter}
-            onSelect={setGroupFilter}
+            onSelect={(val) => {
+              setGroupFilter(val);
+              setCatPage(1);
+            }}
           />
 
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-            {filteredCatalog.map((item) => {
+          {(() => {
+            const safeCatPage = Math.min(Math.max(1, catPage), Math.max(1, Math.ceil(filteredCatalog.length / catPageSize)));
+            const pagedCatalog = filteredCatalog.slice((safeCatPage - 1) * catPageSize, safeCatPage * catPageSize);
+            return (
+              <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+            {pagedCatalog.map((item) => {
               const marginRp = item.defaultPosPriceRp - item.defaultDirectMaterialCostRp;
               const marginPct =
                 item.defaultPosPriceRp > 0 ? Math.round((marginRp / item.defaultPosPriceRp) * 100) : 0;
@@ -471,10 +487,29 @@ export const ServicesAndCatalogScreen: React.FC = () => {
               );
             })}
           </div>
+          <PaginationBar
+            currentPage={safeCatPage}
+            totalItems={filteredCatalog.length}
+            pageSize={catPageSize}
+            onPageChange={setCatPage}
+            onPageSizeChange={(s) => {
+              setCatPageSize(s);
+              setCatPage(1);
+            }}
+            pageSizeOptions={[6, 9, 15, 24]}
+            itemLabel="layanan POS"
+          />
+              </div>
+            );
+          })()}
         </div>
       ) : (
-        <div className="space-y-4">
-          {state.templates.map((tpl) => {
+        (() => {
+          const safeTplPage = Math.min(Math.max(1, tplPage), Math.max(1, Math.ceil(state.templates.length / tplPageSize)));
+          const pagedTemplates = state.templates.slice((safeTplPage - 1) * tplPageSize, safeTplPage * tplPageSize);
+          return (
+        <div className="space-y-3">
+          {pagedTemplates.map((tpl) => {
             const activeStages = tpl.stageConfigs.filter((s) => s.active);
             const totalTariff = activeStages.reduce((a, s) => a + s.tariffRp, 0);
             const totalMinutes = activeStages.reduce((a, s) => a + s.estimatedMinutes, 0);
@@ -522,6 +557,21 @@ export const ServicesAndCatalogScreen: React.FC = () => {
                         </>
                       )}
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedTemplates((prev) => ({ ...prev, [tpl.id]: !prev[tpl.id] }))}
+                      className="inline-flex min-h-[36px] items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-elevated)]"
+                    >
+                      {expandedTemplates[tpl.id] ? (
+                        <>
+                          Tutup Tahap <ChevronUp className="h-3.5 w-3.5" />
+                        </>
+                      ) : (
+                        <>
+                          Lihat Tahap ({tpl.stageConfigs.length}) <ChevronDown className="h-3.5 w-3.5" />
+                        </>
+                      )}
+                    </button>
                     {isManager && (
                       <>
                         <button
@@ -547,41 +597,57 @@ export const ServicesAndCatalogScreen: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {tpl.stageConfigs.map((st, idx) => {
-                    const equalSharePct =
-                      activeStages.length > 0 ? Math.round(((tpl.wagePricePct ?? 0) / activeStages.length) * 100) / 100 : 0;
-                    const displayStagePct =
-                      tpl.wagePctSplitMode === 'CUSTOM_STAGE_PCT' ? (st.tariffPct ?? 0) : st.active ? equalSharePct : 0;
-                    return (
-                      <div
-                        key={st.stageCode}
-                        className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-bold">
-                            {idx + 1}. {st.name}
-                          </span>
-                          <span className="font-mono-num font-bold text-[var(--success)]">
-                            {isPctMode ? `${displayStagePct}% harga` : formatRupiah(st.tariffRp)}
-                          </span>
+                {expandedTemplates[tpl.id] && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {tpl.stageConfigs.map((st, idx) => {
+                      const equalSharePct =
+                        activeStages.length > 0 ? Math.round(((tpl.wagePricePct ?? 0) / activeStages.length) * 100) / 100 : 0;
+                      const displayStagePct =
+                        tpl.wagePctSplitMode === 'CUSTOM_STAGE_PCT' ? (st.tariffPct ?? 0) : st.active ? equalSharePct : 0;
+                      return (
+                        <div
+                          key={st.stageCode}
+                          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-2.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold">
+                              {idx + 1}. {st.name}
+                            </span>
+                            <span className="font-mono-num font-bold text-[var(--success)]">
+                              {isPctMode ? `${displayStagePct}% harga` : formatRupiah(st.tariffRp)}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-[11px] text-[var(--text-secondary)]">{st.description}</div>
+                          <div className="mt-2 flex flex-wrap gap-1">
+                            {!st.active && <StatusBadge label="Nonaktif" tone="neutral" />}
+                            {st.requireQc && <StatusBadge label="Wajib QC" tone="warning" />}
+                            {st.requirePhotoBefore && <StatusBadge label="Before" tone="neutral" />}
+                            {st.requirePhotoProcess && <StatusBadge label="Proses" tone="neutral" />}
+                            {st.requirePhotoAfter && <StatusBadge label="After" tone="neutral" />}
+                          </div>
                         </div>
-                        <div className="mt-1 text-[11px] text-[var(--text-secondary)]">{st.description}</div>
-                        <div className="mt-2 flex flex-wrap gap-1">
-                          {!st.active && <StatusBadge label="Nonaktif" tone="neutral" />}
-                          {st.requireQc && <StatusBadge label="Wajib QC" tone="warning" />}
-                          {st.requirePhotoBefore && <StatusBadge label="Before" tone="neutral" />}
-                          {st.requirePhotoProcess && <StatusBadge label="Proses" tone="neutral" />}
-                          {st.requirePhotoAfter && <StatusBadge label="After" tone="neutral" />}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                )}
               </ReShoesCard>
             );
           })}
+          <PaginationBar
+            currentPage={safeTplPage}
+            totalItems={state.templates.length}
+            pageSize={tplPageSize}
+            onPageChange={setTplPage}
+            onPageSizeChange={(s) => {
+              setTplPageSize(s);
+              setTplPage(1);
+            }}
+            pageSizeOptions={[4, 8, 12]}
+            itemLabel="template"
+          />
         </div>
+          );
+        })()
       )}
 
       {/* Edit/Create Catalog Item Modal */}

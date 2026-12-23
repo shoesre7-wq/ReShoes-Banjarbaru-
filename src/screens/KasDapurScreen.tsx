@@ -22,6 +22,7 @@ import {
   EmptyStateCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ResponsiveDataView,
 } from '../components/SharedComponents';
 import { KasDapurCashflowChart, KasDapurCategoryAndSourceCharts } from '../components/HrisCashCharts';
@@ -51,6 +52,7 @@ export const KasDapurScreen: React.FC = () => {
   } = useReShoes();
 
   const [tab, setTab] = useState<KasTab>('LEDGER');
+  const [reqPage, setReqPage] = useState(1);
   const [monthKey, setMonthKey] = useState(() => formatMonthKey(Date.now()));
   const [busy, setBusy] = useState(false);
 
@@ -105,6 +107,7 @@ export const KasDapurScreen: React.FC = () => {
   );
   const [newCatName, setNewCatName] = useState('');
   const [newCatDir, setNewCatDir] = useState<KasDapurDirection>('DEBIT');
+  const [catPage, setCatPage] = useState(1);
 
   useEffect(() => {
     void fetchHrisKasOverview(monthKey);
@@ -545,8 +548,12 @@ export const KasDapurScreen: React.FC = () => {
           {requests.length === 0 ? (
             <EmptyStateCard title="Belum ada pengajuan belanja" subtitle="Teknisi atau Admin dapat mengajukan pembelian galon, kopi, sabun, atau kebutuhan dapur." />
           ) : (
+            (() => {
+              const pageSize = 6;
+              const safePage = Math.min(Math.max(1, reqPage), Math.max(1, Math.ceil(requests.length / pageSize)));
+              return (
             <div className="space-y-2.5">
-              {requests.map((r) => (
+              {requests.slice((safePage - 1) * pageSize, safePage * pageSize).map((r) => (
                 <div
                   key={r.id}
                   className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] p-3 text-xs"
@@ -596,7 +603,16 @@ export const KasDapurScreen: React.FC = () => {
                   )}
                 </div>
               ))}
+              <PaginationBar
+                currentPage={safePage}
+                totalItems={requests.length}
+                pageSize={pageSize}
+                onPageChange={setReqPage}
+                itemLabel="pengajuan"
+              />
             </div>
+              );
+            })()
           )}
         </ReShoesCard>
       )}
@@ -857,16 +873,33 @@ export const KasDapurScreen: React.FC = () => {
                 Tambah
               </button>
             </div>
-            <div className="max-h-64 space-y-1.5 overflow-y-auto">
-              {categories.map((c) => (
-                <div key={c.id} className="flex items-center justify-between rounded-xl border border-[var(--border-default)] px-3 py-2">
-                  <span>
-                    <strong className="font-mono-num">{c.code}</strong> · {c.name}
-                  </span>
-                  <StatusBadge label={c.direction === 'CREDIT' ? 'Masuk' : 'Keluar'} tone={c.direction === 'CREDIT' ? 'success' : 'warning'} />
-                </div>
-              ))}
-            </div>
+            {(() => {
+              const catPageSize = 5;
+              const catTotalPages = Math.max(1, Math.ceil(categories.length / catPageSize));
+              const safeCatPage = Math.min(Math.max(1, catPage), catTotalPages);
+              const catSlice = categories.slice((safeCatPage - 1) * catPageSize, safeCatPage * catPageSize);
+              return (
+                <>
+                  <div className="space-y-1.5">
+                    {catSlice.map((c) => (
+                      <div key={c.id} className="flex items-center justify-between rounded-xl border border-[var(--border-default)] px-3 py-2">
+                        <span>
+                          <strong className="font-mono-num">{c.code}</strong> · {c.name}
+                        </span>
+                        <StatusBadge label={c.direction === 'CREDIT' ? 'Masuk' : 'Keluar'} tone={c.direction === 'CREDIT' ? 'success' : 'warning'} />
+                      </div>
+                    ))}
+                  </div>
+                  <PaginationBar
+                    currentPage={safeCatPage}
+                    totalItems={categories.length}
+                    pageSize={catPageSize}
+                    onPageChange={setCatPage}
+                    itemLabel="kategori"
+                  />
+                </>
+              );
+            })()}
           </ReShoesCard>
         </div>
       )}

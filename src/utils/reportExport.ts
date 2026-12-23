@@ -1,5 +1,5 @@
-import type { Order, QcInspection, Shoe, WorkAssignment } from '../types/models.ts';
-import { formatDate, formatDateTime, formatPeriodMonthLabel } from './formatters.ts';
+import type { Order, QcInspection, Shoe, TechnicianEarning, WorkAssignment } from '../types/models.ts';
+import { formatDate, formatDateTime, formatPeriodMonthLabel, formatRupiah } from './formatters.ts';
 
 export interface ExportColumn<T = Record<string, unknown>> {
   header: string;
@@ -392,6 +392,10 @@ export interface ShoeStageProductionItem {
   requiredSkill: string;
   technicianName: string;
   hasTechnician: boolean;
+  wageRp: number;
+  wageLabel: string;
+  wageApproved: boolean;
+  wageStatusLabel: string;
   statusCode: string;
   statusLabel: string;
   activityMillis: number | null;
@@ -417,22 +421,32 @@ export interface MonthlyShoeProductionItem {
   techniciansSummary: string;
   completedStages: number;
   totalStages: number;
+  totalWageRp: number;
+  approvedWageRp: number;
+  pendingWageRp: number;
   stages: ShoeStageProductionItem[];
 }
 
 export interface MonthlyShoeProductionReport {
   monthKey: string;
   monthLabel: string;
+  orderNumberFilter?: string;
+  scopeTitle: string;
   shoes: MonthlyShoeProductionItem[];
   totalShoes: number;
   completedShoes: number;
   totalOrders: number;
   totalStages: number;
   completedStages: number;
+  totalWageRp: number;
+  approvedWageRp: number;
+  pendingWageRp: number;
   technicianSummary: Array<{
     technicianName: string;
     stagesCount: number;
     shoesCount: number;
+    totalWageRp: number;
+    approvedWageRp: number;
   }>;
 }
 
@@ -492,14 +506,24 @@ export function buildMonthlyShoeProductionReport(params: {
   shoes: Shoe[];
   assignments: WorkAssignment[];
   qcInspections?: QcInspection[];
+  earnings?: TechnicianEarning[];
+  orderFilter?: { orderId?: string; orderNumber?: string };
 }): MonthlyShoeProductionReport {
-  const { monthKey, orders, shoes, assignments, qcInspections = [] } = params;
+  const { monthKey, orders, shoes, assignments, qcInspections = [], earnings = [], orderFilter } = params;
   const orderById = new Map(orders.map((o) => [o.id, o]));
   const assignmentsByShoeId = new Map<string, WorkAssignment[]>();
   for (const asg of assignments) {
     const list = assignmentsByShoeId.get(asg.shoeId);
     if (list) list.push(asg);
     else assignmentsByShoeId.set(asg.shoeId, [asg]);
+  }
+
+  const earningByAssignmentId = new Map<string, TechnicianEarning>();
+  for (const er of earnings) {
+    const existing = earningByAssignmentId.get(er.assignmentId);
+    if (!existing || er.createdAt >= existing.createdAt) {
+      earningByAssignmentId.set(er.assignmentId, er);
+    }
   }
 
   const latestQcByAssignmentId = new Map<string, QcInspection>();
@@ -511,25 +535,37 @@ export function buildMonthlyShoeProductionReport(params: {
   }
 
   const items: MonthlyShoeProductionItem[] = [];
-  const techStatMap = new Map<string, { stagesCount: number; shoeIds: Set<string> }>();
+  const techStatMap = new Map<
+    string,
+    { stagesCount: number; shoeIds: Set<string>; totalWageRp: number; approvedWageRp: number }
+  >();
   const orderIdsSeen = new Set<string>();
 
+  const hasOrderFilter = Boolean(orderFilter?.orderId || orderFilter?.orderNumber);
   const sortedShoes = [...shoes].sort(
     (a, b) => a.createdAt - b.createdAt || (a.globalQueueSeq ?? 0) - (b.globalQueueSeq ?? 0),
   );
 
   for (const shoe of sortedShoes) {
+    if (hasOrderFilter) {
+      const matchId = orderFilter?.orderId && shoe.orderId === orderFilter.orderId;
+      const matchNum = orderFilter?.orderNumber && shoe.orderNumber === orderFilter.orderNumber;
+      if (!matchId && !matchNum) continue;
+    }
+
     const rawAssignments = [...(assignmentsByShoeId.get(shoe.id) ?? [])].sort(
       (a, b) => a.stageOrder - b.stageOrder,
     );
 
-    const createdInMonth = toLocalMonthKey(shoe.createdAt) === monthKey;
-    const workedInMonth = rawAssignments.some((a) =>
-      [a.claimedAtMillis, a.startedAtMillis, a.completedAtMillis, a.approvedAtMillis].some(
-        (ts) => ts && toLocalMonthKey(ts) === monthKey,
-      ),
-    );
-    if (!createdInMonth && !workedInMonth) continue;
+    if (!hasOrderFilter) {
+      const createdInMonth = toLocalMonthKey(shoe.createdAt) === monthKey;
+      const workedInMonth = rawAssignments.some((a) =>
+        [a.claimedAtMillis, a.startedAtMillis, a.completedAtMillis, a.approvedAtMillis].some(
+          (ts) => ts && toLocalMonthKey(ts) === monthKey,
+        ),
+      );
+      if (!createdInMonth && !workedInMonth) continue;
+    }
 
     orderIdsSeen.add(shoe.orderId);
     const parentOrder = orderById.get(shoe.orderId);
@@ -542,11 +578,37 @@ export function buildMonthlyShoeProductionReport(params: {
     const stages: ShoeStageProductionItem[] = rawAssignments.map((a, idx) => {
       const techName = a.technicianName?.trim() || '';
       const hasTech = techName.length > 0;
+      const earning = earningByAssignmentId.get(a.id);
+      const wageRp = Math.max(0, Math.round((earning ? earning.amountRp : a.wageSnapshotRp) || 0));
+      const wageApproved = Boolean(
+        earning
+          ? (earning.approvalStatus ?? 'APPROVED') === 'APPROVED'
+          : a.status === 'APPROVED' || a.status === 'ARCHIVED',
+      );
+      const wageStatusLabel = earning
+        ? earning.paidStatus === 'PAID'
+          ? 'Cair'
+          : wageApproved
+            ? 'Diakui'
+            : 'Pending'
+        : wageApproved
+          ? 'Diakui'
+          : 'Estimasi';
+
       if (hasTech) {
         techSet.add(techName);
-        const stat = techStatMap.get(techName) ?? { stagesCount: 0, shoeIds: new Set<string>() };
+        const stat = techStatMap.get(techName) ?? {
+          stagesCount: 0,
+          shoeIds: new Set<string>(),
+          totalWageRp: 0,
+          approvedWageRp: 0,
+        };
         stat.stagesCount += 1;
         stat.shoeIds.add(shoe.id);
+        stat.totalWageRp += wageRp;
+        if (wageApproved) {
+          stat.approvedWageRp += wageRp;
+        }
         techStatMap.set(techName, stat);
       }
       const qc = latestQcByAssignmentId.get(a.id);
@@ -566,6 +628,10 @@ export function buildMonthlyShoeProductionReport(params: {
         requiredSkill: a.requiredSkill,
         technicianName: hasTech ? techName : 'Belum diambil',
         hasTechnician: hasTech,
+        wageRp,
+        wageLabel: formatRupiah(wageRp),
+        wageApproved,
+        wageStatusLabel,
         statusCode: a.status,
         statusLabel: formatStageStatusLabel(a.status),
         activityMillis: activityTs,
@@ -579,6 +645,9 @@ export function buildMonthlyShoeProductionReport(params: {
     const techniciansInvolved = Array.from(techSet);
     const completedStages = stages.filter((st) => st.statusCode === 'APPROVED').length;
     const totalStages = Math.max(stages.length, shoe.totalStages || 0);
+    const shoeTotalWageRp = stages.reduce((sum, st) => sum + st.wageRp, 0);
+    const shoeApprovedWageRp = stages.reduce((sum, st) => sum + (st.wageApproved ? st.wageRp : 0), 0);
+    const shoePendingWageRp = Math.max(0, shoeTotalWageRp - shoeApprovedWageRp);
     const shoeLabelParts = [shoe.brand, shoe.model || ''].filter(Boolean).join(' ');
 
     items.push({
@@ -598,6 +667,9 @@ export function buildMonthlyShoeProductionReport(params: {
         techniciansInvolved.length > 0 ? techniciansInvolved.join(', ') : 'Belum ada teknisi',
       completedStages,
       totalStages,
+      totalWageRp: shoeTotalWageRp,
+      approvedWageRp: shoeApprovedWageRp,
+      pendingWageRp: shoePendingWageRp,
       stages,
     });
   }
@@ -607,26 +679,40 @@ export function buildMonthlyShoeProductionReport(params: {
       technicianName,
       stagesCount: data.stagesCount,
       shoesCount: data.shoeIds.size,
+      totalWageRp: data.totalWageRp,
+      approvedWageRp: data.approvedWageRp,
     }))
-    .sort((a, b) => b.stagesCount - a.stagesCount || a.technicianName.localeCompare(b.technicianName));
+    .sort((a, b) => b.totalWageRp - a.totalWageRp || b.stagesCount - a.stagesCount || a.technicianName.localeCompare(b.technicianName));
+
+  const totalWageRp = items.reduce((s, item) => s + item.totalWageRp, 0);
+  const approvedWageRp = items.reduce((s, item) => s + item.approvedWageRp, 0);
+  const pendingWageRp = Math.max(0, totalWageRp - approvedWageRp);
+  const monthLabel = formatPeriodMonthLabel(monthKey);
+  const orderNumberFilter =
+    orderFilter?.orderNumber || (orderFilter?.orderId ? orderById.get(orderFilter.orderId)?.orderNumber : undefined);
 
   return {
     monthKey,
-    monthLabel: formatPeriodMonthLabel(monthKey),
+    monthLabel,
+    orderNumberFilter,
+    scopeTitle: orderNumberFilter ? `Order ${orderNumberFilter}` : monthLabel,
     shoes: items,
     totalShoes: items.length,
     completedShoes: items.filter((s) => s.shoeStatus === 'COMPLETED' || s.shoeStatus === 'ARCHIVED').length,
     totalOrders: orderIdsSeen.size,
     totalStages: items.reduce((s, item) => s + item.stages.length, 0),
     completedStages: items.reduce((s, item) => s + item.completedStages, 0),
+    totalWageRp,
+    approvedWageRp,
+    pendingWageRp,
     technicianSummary,
   };
 }
 
 /**
- * Generates a structured multi-page A4 landscape PDF detailing every shoe pair for a month,
- * listing all technicians involved on the pair and every individual production stage with its technician,
- * status, timestamp, and QC inspector — without truncating multi-stage or multi-technician details.
+ * Generates a structured multi-page A4 landscape PDF detailing every shoe pair (for a month or a single order),
+ * listing all technicians involved, every individual production stage with its technician, stage wage,
+ * status, timestamp, and QC inspector — plus per-shoe and technician wage summaries.
  */
 export function buildMonthlyShoeProductionPdfBytes(params: {
   report: MonthlyShoeProductionReport;
@@ -640,13 +726,14 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
   const usableWidth = pageWidth - marginX * 2; // 774pt
 
   const stageCols = [
-    { header: 'Thp', widthPt: 26 },
-    { header: 'Tahapan Pengerjaan', widthPt: 204 },
-    { header: 'Skill', widthPt: 86 },
-    { header: 'Teknisi Pengerja', widthPt: 136 },
-    { header: 'Status Tahap', widthPt: 108 },
-    { header: 'Waktu Aktivitas', widthPt: 104 },
-    { header: 'QC / Keterangan', widthPt: 110 },
+    { header: 'Thp', widthPt: 24 },
+    { header: 'Tahapan Pengerjaan', widthPt: 180 },
+    { header: 'Skill', widthPt: 74 },
+    { header: 'Teknisi Pengerja', widthPt: 120 },
+    { header: 'Upah Tahap', widthPt: 90 },
+    { header: 'Status Tahap', widthPt: 96 },
+    { header: 'Waktu Aktivitas', widthPt: 94 },
+    { header: 'QC / Keterangan', widthPt: 96 },
   ];
 
   const pageStreams: string[] = [];
@@ -670,7 +757,7 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
     drawText(
       marginX,
       20,
-      `${shopName} - Laporan Pengerjaan Per Sepatu & Tahapan (${report.monthLabel}) - Halaman ${pageStreams.length + 1}`,
+      `${shopName} - Pengerjaan & Upah Tahapan (${report.scopeTitle}) - Halaman ${pageStreams.length + 1}`,
       7.5,
       false,
       '0.48 0.45 0.42',
@@ -683,19 +770,15 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
   const drawDocHeader = (isFirstPage: boolean) => {
     cursorY = pageHeight - 34;
     drawRect(marginX, cursorY - 6, usableWidth, 24, '0.11 0.10 0.09');
-    drawText(
-      marginX + 10,
-      cursorY + 2,
-      `RESHOES WORKSHOP - LAPORAN PENGERJAAN PER SEPATU & TAHAPAN (${report.monthLabel.toUpperCase()})`,
-      10.5,
-      true,
-      '0.98 0.96 0.92',
-    );
+    const heading = report.orderNumberFilter
+      ? `RESHOES WORKSHOP - PENGERJAAN & RINCIAN UPAH TAHAPAN (${report.orderNumberFilter.toUpperCase()})`
+      : `RESHOES WORKSHOP - LAPORAN PENGERJAAN & UPAH TAHAPAN (${report.monthLabel.toUpperCase()})`;
+    drawText(marginX + 10, cursorY + 2, heading, 10.5, true, '0.98 0.96 0.92');
     cursorY -= 19;
     drawText(
       marginX,
       cursorY,
-      `Workshop: ${shopName} | Dicetak oleh: ${generatedBy} | Waktu cetak: ${new Date().toLocaleString('id-ID')}`,
+      `Workshop: ${shopName} | Periode/Scope: ${report.scopeTitle} | Dicetak oleh: ${generatedBy} | Waktu cetak: ${new Date().toLocaleString('id-ID')}`,
       7.8,
       false,
       '0.35 0.33 0.31',
@@ -704,30 +787,33 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
 
     if (isFirstPage) {
       const kpis: ExportSummaryItem[] = [
-        { label: 'Total Pasang Sepatu', value: `${report.totalShoes} psg (${report.completedShoes} selesai)` },
-        { label: 'Total Order Terkait', value: `${report.totalOrders} order` },
-        { label: 'Total Tahapan Kerja', value: `${report.completedStages} / ${report.totalStages} tahap lulus` },
-        { label: 'Teknisi Terlibat', value: `${report.technicianSummary.length} teknisi aktif` },
+        { label: 'Pasang Sepatu & Order', value: `${report.totalShoes} psg / ${report.totalOrders} order (${report.completedShoes} selesai)` },
+        { label: 'Progres Tahapan Kerja', value: `${report.completedStages} / ${report.totalStages} tahap lulus QC` },
+        { label: 'Total Upah Tahapan', value: formatRupiah(report.totalWageRp) },
+        { label: 'Upah Diakui QC / Sisa', value: `${formatRupiah(report.approvedWageRp)} / ${formatRupiah(report.pendingWageRp)}` },
       ];
       const boxW = usableWidth / 4;
       kpis.forEach((item, i) => {
         const bx = marginX + i * boxW;
         drawRect(bx + 2, cursorY - 22, boxW - 5, 26, '0.96 0.95 0.93');
         drawText(bx + 8, cursorY - 5, item.label, 7, false, '0.45 0.42 0.39');
-        drawText(bx + 8, cursorY - 16, item.value, 8.8, true, '0.11 0.10 0.09');
+        drawText(bx + 8, cursorY - 16, truncateChars(item.value, 30), 8.4, true, '0.11 0.10 0.09');
       });
       cursorY -= 31;
 
       const techRecapText =
         report.technicianSummary.length > 0
-          ? `Kontribusi Tim Bulan Ini: ${report.technicianSummary
-              .map((t) => `${t.technicianName} (${t.stagesCount} tahap / ${t.shoesCount} psg)`)
-              .join(', ')}`
-          : 'Kontribusi Tim Bulan Ini: Belum ada teknisi yang mengambil tahapan kerja.';
+          ? `Rincian Upah & Kontribusi Teknisi: ${report.technicianSummary
+              .map(
+                (t) =>
+                  `${t.technicianName} (${t.stagesCount} tahap / ${t.shoesCount} psg | Upah ${formatRupiah(t.totalWageRp)}, Diakui ${formatRupiah(t.approvedWageRp)})`,
+              )
+              .join('; ')}`
+          : 'Rincian Upah & Kontribusi Teknisi: Belum ada teknisi yang mengambil tahapan kerja.';
       const recapLines = wrapTextLines(techRecapText, 128);
       recapLines.forEach((line) => {
-        drawText(marginX + 2, cursorY, line, 7.8, true, '0.24 0.21 0.18');
-        cursorY -= 11;
+        drawText(marginX + 2, cursorY, line, 7.6, true, '0.24 0.21 0.18');
+        cursorY -= 10.5;
       });
       cursorY -= 4;
     }
@@ -754,23 +840,22 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
     drawText(
       marginX + 6,
       cursorY - 16,
-      `Tidak ada data pengerjaan sepatu pada periode ${report.monthLabel}.`,
+      `Tidak ada data pengerjaan sepatu pada ${report.scopeTitle}.`,
       9.5,
       false,
       '0.45 0.42 0.39',
     );
   } else {
     report.shoes.forEach((shoe, shoeIdx) => {
-      const techLineText = `Teknisi yang Mengerjakan: ${shoe.techniciansSummary}`;
+      const techLineText = `Teknisi Pengerja: ${shoe.techniciansSummary} | Total Upah Tahapan: ${formatRupiah(shoe.totalWageRp)} (Diakui QC: ${formatRupiah(shoe.approvedWageRp)})`;
       const techWrapped = wrapTextLines(techLineText, 124);
       const headerHeight = 32 + techWrapped.length * 10;
-      const minNeededToStart = headerHeight + 15 + 15; // header + table header + at least 1 row
+      const minNeededToStart = headerHeight + 15 + 18;
 
       if (cursorY - minNeededToStart < 34) {
         pushPageBreak();
       }
 
-      // Draw Shoe Banner Card Header
       drawRect(marginX, cursorY - headerHeight + 6, usableWidth, headerHeight, '0.95 0.94 0.91');
       drawLine(marginX, cursorY + 6, marginX + usableWidth, cursorY + 6, '0.32 0.29 0.26');
 
@@ -795,10 +880,11 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
         cursorY -= 20;
       } else {
         shoe.stages.forEach((stg, rowIdx) => {
-          const stageNameLines = wrapTextLines(stg.stageName, 40);
-          const techNameLines = wrapTextLines(stg.technicianName, 26);
-          const lineCount = Math.max(stageNameLines.length, techNameLines.length, 1);
-          const rowHeight = Math.max(14, 5 + lineCount * 9.5);
+          const stageNameLines = wrapTextLines(stg.stageName, 34);
+          const techNameLines = wrapTextLines(stg.technicianName, 22);
+          const wageLines = [`${stg.wageLabel}`, `(${stg.wageStatusLabel})`];
+          const lineCount = Math.max(stageNameLines.length, techNameLines.length, wageLines.length, 1);
+          const rowHeight = Math.max(15, 5 + lineCount * 9.5);
 
           if (cursorY - rowHeight < 34) {
             pushPageBreak();
@@ -812,24 +898,33 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
           const cellValues: string[][] = [
             [String(stg.stageNumber)],
             stageNameLines,
-            [truncateChars(stg.requiredSkill, 16)],
+            [truncateChars(stg.requiredSkill, 14)],
             techNameLines,
-            [truncateChars(stg.statusLabel, 21)],
-            [truncateChars(stg.activityLabel, 20)],
-            [truncateChars(stg.qcNote, 22)],
+            wageLines,
+            [truncateChars(stg.statusLabel, 18)],
+            [truncateChars(stg.activityLabel, 18)],
+            [truncateChars(stg.qcNote, 19)],
           ];
 
           let cx = marginX + 4;
           cellValues.forEach((linesForCol, colIdx) => {
             linesForCol.forEach((txt, lineOffset) => {
               const isTechCol = colIdx === 3;
-              const rgb =
-                isTechCol && !stg.hasTechnician
-                  ? '0.52 0.48 0.44'
-                  : isTechCol
-                    ? '0.10 0.25 0.45'
-                    : '0.15 0.14 0.13';
-              drawText(cx, cursorY - 7 - lineOffset * 9.5, txt, 7.6, isTechCol && stg.hasTechnician, rgb);
+              const isWageCol = colIdx === 4;
+              let rgb = '0.15 0.14 0.13';
+              let bold = false;
+              if (isTechCol) {
+                rgb = stg.hasTechnician ? '0.10 0.25 0.45' : '0.52 0.48 0.44';
+                bold = stg.hasTechnician;
+              } else if (isWageCol) {
+                if (lineOffset === 0) {
+                  rgb = stg.wageApproved ? '0.10 0.40 0.22' : '0.15 0.14 0.13';
+                  bold = true;
+                } else {
+                  rgb = stg.wageApproved ? '0.15 0.45 0.26' : '0.52 0.45 0.36';
+                }
+              }
+              drawText(cx, cursorY - 7 - lineOffset * 9.5, txt, isWageCol && lineOffset === 1 ? 6.8 : 7.5, bold, rgb);
             });
             cx += stageCols[colIdx].widthPt;
           });
@@ -837,7 +932,21 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
           drawLine(marginX, cursorY - rowHeight + 3, marginX + usableWidth, cursorY - rowHeight + 3, '0.90 0.89 0.87');
           cursorY -= rowHeight;
         });
-        cursorY -= 8;
+
+        if (cursorY - 18 < 30) {
+          pushPageBreak();
+        }
+        drawRect(marginX, cursorY - 13, usableWidth, 15, '0.94 0.96 0.94');
+        drawText(
+          marginX + 8,
+          cursorY - 8.5,
+          `Subtotal Upah Tahapan (${shoe.shoeCode}): Total ${formatRupiah(shoe.totalWageRp)}  |  Diakui/Lulus QC: ${formatRupiah(shoe.approvedWageRp)}  |  Estimasi/Proses: ${formatRupiah(shoe.pendingWageRp)}`,
+          7.5,
+          true,
+          '0.12 0.34 0.20',
+        );
+        drawLine(marginX, cursorY - 13, marginX + usableWidth, cursorY - 13, '0.72 0.78 0.72');
+        cursorY -= 21;
       }
     });
   }
@@ -845,7 +954,7 @@ export function buildMonthlyShoeProductionPdfBytes(params: {
   drawText(
     marginX,
     20,
-    `${shopName} - Laporan Pengerjaan Per Sepatu & Tahapan (${report.monthLabel}) - Halaman ${pageStreams.length + 1} (${report.totalShoes} pasang, ${report.totalStages} tahap)`,
+    `${shopName} - Pengerjaan & Upah Tahapan (${report.scopeTitle}) - Halaman ${pageStreams.length + 1} (${report.totalShoes} pasang, ${report.totalStages} tahap, Total Upah ${formatRupiah(report.totalWageRp)})`,
     7.5,
     false,
     '0.48 0.45 0.42',
@@ -861,6 +970,8 @@ export function exportMonthlyShoeProductionPdf(params: {
   shoes: Shoe[];
   assignments: WorkAssignment[];
   qcInspections?: QcInspection[];
+  earnings?: TechnicianEarning[];
+  orderFilter?: { orderId?: string; orderNumber?: string };
   shopName?: string;
   generatedBy?: string;
 }): MonthlyShoeProductionReport {
@@ -870,6 +981,8 @@ export function exportMonthlyShoeProductionPdf(params: {
     shoes: params.shoes,
     assignments: params.assignments,
     qcInspections: params.qcInspections,
+    earnings: params.earnings,
+    orderFilter: params.orderFilter,
   });
   const bytes = buildMonthlyShoeProductionPdfBytes({
     report,
@@ -877,7 +990,13 @@ export function exportMonthlyShoeProductionPdf(params: {
     generatedBy: params.generatedBy,
   });
   const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' });
-  triggerBlobDownload(blob, `pengerjaan-sepatu-per-tahap-${params.monthKey}.pdf`);
+  const safeOrderSlug = report.orderNumberFilter
+    ? report.orderNumberFilter.replace(/[^a-zA-Z0-9_-]/g, '_')
+    : '';
+  const fileName = safeOrderSlug
+    ? `pengerjaan-upah-order-${safeOrderSlug}.pdf`
+    : `pengerjaan-sepatu-per-tahap-${params.monthKey}.pdf`;
+  triggerBlobDownload(blob, fileName);
   return report;
 }
 
@@ -887,6 +1006,8 @@ export function exportMonthlyShoeProductionExcel(params: {
   shoes: Shoe[];
   assignments: WorkAssignment[];
   qcInspections?: QcInspection[];
+  earnings?: TechnicianEarning[];
+  orderFilter?: { orderId?: string; orderNumber?: string };
 }): MonthlyShoeProductionReport {
   const report = buildMonthlyShoeProductionReport(params);
 
@@ -900,6 +1021,8 @@ export function exportMonthlyShoeProductionExcel(params: {
     statusLabel: s.shoeStatusLabel,
     progress: `${s.completedStages}/${s.totalStages}`,
     technicians: s.techniciansSummary,
+    totalWageRp: s.totalWageRp,
+    approvedWageRp: s.approvedWageRp,
     createdAt: s.createdAtLabel,
   }));
 
@@ -914,6 +1037,8 @@ export function exportMonthlyShoeProductionExcel(params: {
       stageName: st.stageName,
       requiredSkill: st.requiredSkill,
       technicianName: st.technicianName,
+      wageRp: st.wageRp,
+      wageStatusLabel: st.wageStatusLabel,
       statusLabel: st.statusLabel,
       activityLabel: st.activityLabel,
       qcNote: st.qcNote,
@@ -926,10 +1051,12 @@ export function exportMonthlyShoeProductionExcel(params: {
     sheets: [
       {
         sheetName: 'Per Pasang Sepatu',
-        title: `Rekap Pengerjaan Tiap Pasang Sepatu (${report.monthLabel})`,
+        title: `Rekap Pengerjaan & Upah Tiap Pasang Sepatu (${report.scopeTitle})`,
         summary: [
           { label: 'Total Pasang Sepatu', value: `${report.totalShoes} pasang` },
           { label: 'Total Tahapan', value: `${report.completedStages}/${report.totalStages} selesai` },
+          { label: 'Total Upah Tahapan', value: formatRupiah(report.totalWageRp) },
+          { label: 'Upah Diakui QC', value: formatRupiah(report.approvedWageRp) },
           { label: 'Teknisi Terlibat', value: `${report.technicianSummary.length} teknisi` },
         ],
         columns: [
@@ -942,13 +1069,15 @@ export function exportMonthlyShoeProductionExcel(params: {
           { header: 'Status', key: 'statusLabel', width: 15 },
           { header: 'Progres', key: 'progress', width: 10 },
           { header: 'Tim Teknisi Pengerja', key: 'technicians', width: 28 },
+          { header: 'Total Upah Tahap (Rp)', key: 'totalWageRp', width: 18 },
+          { header: 'Upah Diakui QC (Rp)', key: 'approvedWageRp', width: 18 },
           { header: 'Tanggal Masuk', key: 'createdAt', width: 15 },
         ],
         rows: pairRows,
       },
       {
         sheetName: 'Detail Per Tahapan',
-        title: `Rincian Pengerjaan Per Tahapan & Teknisi (${report.monthLabel})`,
+        title: `Rincian Pengerjaan, Teknisi & Upah Per Tahapan (${report.scopeTitle})`,
         columns: [
           { header: 'No Order', key: 'orderNumber', width: 13 },
           { header: 'Kode Sepatu', key: 'shoeCode', width: 15 },
@@ -959,6 +1088,8 @@ export function exportMonthlyShoeProductionExcel(params: {
           { header: 'Nama Tahapan', key: 'stageName', width: 26 },
           { header: 'Skill', key: 'requiredSkill', width: 14 },
           { header: 'Teknisi Pengerja', key: 'technicianName', width: 22 },
+          { header: 'Upah Tahap (Rp)', key: 'wageRp', width: 16 },
+          { header: 'Status Upah', key: 'wageStatusLabel', width: 13 },
           { header: 'Status Tahap', key: 'statusLabel', width: 18 },
           { header: 'Waktu Aktivitas', key: 'activityLabel', width: 19 },
           { header: 'QC / Keterangan', key: 'qcNote', width: 22 },

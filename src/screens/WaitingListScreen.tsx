@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Bell, Camera, Clock, ListChecks, Loader2, PauseCircle, PlayCircle, Search, Wrench } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   FilterChipRow,
   FullScreenPhotoModal,
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -19,8 +21,11 @@ import { formatDate, formatLiveCountdown, formatRupiah, getDeadlineCardTheme } f
 
 export const WaitingListScreen: React.FC = () => {
   const { state, activeMember, activeTechnician, isManager, claimAssignment, requestHold, deletePhoto, showToast } = useReShoes();
+  const [wlTab, setWlTab] = useState<'QUEUE' | 'SUMMARY'>('QUEUE');
   const [skillFilter, setSkillFilter] = useState<'ALL' | ServiceCode>('ALL');
   const [search, setSearch] = useState('');
+  const [wlPage, setWlPage] = useState(1);
+  const [wlPageSize, setWlPageSize] = useState(6);
   const [holdTargetShoe, setHoldTargetShoe] = useState<Shoe | null>(null);
   const [holdReason, setHoldReason] = useState('');
   const [holdMinutes, setHoldMinutes] = useState(120);
@@ -187,11 +192,15 @@ export const WaitingListScreen: React.FC = () => {
     }
   };
 
+  const totalWlPages = Math.max(1, Math.ceil(filtered.length / wlPageSize));
+  const safeWlPage = Math.min(Math.max(1, wlPage), totalWlPages);
+  const paginatedFiltered = filtered.slice((safeWlPage - 1) * wlPageSize, safeWlPage * wlPageSize);
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       <SectionHeader
         title="Waiting List Produksi"
-        subtitle="Hingga 5 pasang terbuka serentak per tahap, indikator warna card sesuai deadline, dan pengajuan Hold"
+        subtitle="Hingga 5 pasang terbuka serentak per tahap, indikator deadline, dan pengajuan Hold"
         action={
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge label="Batas 5 Pasang Terbuka" tone="gold" />
@@ -205,67 +214,91 @@ export const WaitingListScreen: React.FC = () => {
         }
       />
 
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-[11px]">
-        <span className="font-bold text-[var(--text-secondary)]">Indikator Warna Card:</span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-red-600/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
-          <span className="h-2 w-2 rounded-full bg-red-600" /> Lewat Deadline
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-red-500/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
-          <span className="h-2 w-2 rounded-full bg-red-500" /> Deadline (&le;{Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24))} hari)
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-orange-500/15 px-2 py-0.5 font-bold text-orange-600 dark:text-orange-400">
-          <span className="h-2 w-2 rounded-full bg-orange-500" /> Mendekati Deadline (&le;{Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24))} hari)
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 font-bold text-amber-700 dark:text-amber-300">
-          <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian (&le;{Math.max(Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24)), Math.round((state.settings.deadlineWarningHours ?? 120) / 24))} hari)
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-2 py-0.5 font-bold text-sky-700 dark:text-sky-300">
-          <span className="h-2 w-2 rounded-full bg-sky-500" /> Hold
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 font-bold text-emerald-700 dark:text-emerald-300">
-          <span className="h-2 w-2 rounded-full bg-emerald-500" /> Aman
-        </span>
-      </div>
+      <CompactTabBar
+        ariaLabel="Tab Waiting List"
+        activeTab={wlTab}
+        onChange={setWlTab}
+        tabs={[
+          { id: 'QUEUE', label: 'Antrean Siap Ambil', icon: <ListChecks className="h-3.5 w-3.5" />, count: filtered.length },
+          { id: 'SUMMARY', label: 'Ringkasan Tahap & Warna', icon: <Bell className="h-3.5 w-3.5" />, count: stageBubbleCounts.length },
+        ]}
+      />
 
-      {/* Notification Bubbles per Stage */}
-      {stageBubbleCounts.length > 0 && (
-        <ReShoesCard className="space-y-2.5">
-          <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
-            <Bell className="h-3.5 w-3.5 text-[var(--primary)]" />
-            <span>Notifikasi Antrean per Tahap</span>
+      {wlTab === 'SUMMARY' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-[11px]">
+            <span className="font-bold text-[var(--text-secondary)]">Indikator Warna Card:</span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-red-600/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
+              <span className="h-2 w-2 rounded-full bg-red-600" /> Lewat Deadline
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-red-500/15 px-2 py-0.5 font-bold text-red-600 dark:text-red-400">
+              <span className="h-2 w-2 rounded-full bg-red-500" /> Deadline (&le;{Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24))} hari)
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-orange-500/15 px-2 py-0.5 font-bold text-orange-600 dark:text-orange-400">
+              <span className="h-2 w-2 rounded-full bg-orange-500" /> Mendekati Deadline (&le;{Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24))} hari)
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 font-bold text-amber-700 dark:text-amber-300">
+              <span className="h-2 w-2 rounded-full bg-amber-500" /> Perhatian (&le;{Math.max(Math.max(Math.max(1, Math.round((state.settings.deadlineCriticalHours ?? 24) / 24)), Math.round((state.settings.deadlineNearHours ?? 72) / 24)), Math.round((state.settings.deadlineWarningHours ?? 120) / 24))} hari)
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-2 py-0.5 font-bold text-sky-700 dark:text-sky-300">
+              <span className="h-2 w-2 rounded-full bg-sky-500" /> Hold
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 font-bold text-emerald-700 dark:text-emerald-300">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" /> Aman
+            </span>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {stageBubbleCounts.map((b) => (
-              <div
-                key={b.stageName}
-                className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs"
-              >
-                <span className="font-bold text-[var(--text-primary)]">{b.stageName}</span>
-                <span className="font-mono-num rounded-md bg-[var(--primary)] px-1.5 py-0.5 text-[11px] font-extrabold text-[var(--text-inverted)]">
-                  {b.total}
-                </span>
-                {b.transitionCount > 0 && (
-                  <span
-                    className="inline-flex items-center gap-1 rounded-md bg-[var(--error-bg)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--error)]"
-                    title="Ada pasang sepatu yang baru berpindah tahap"
-                  >
-                    <span className="h-2 w-2 rounded-full bg-[var(--error)]" />
-                    {b.transitionCount}
-                  </span>
-                )}
+
+          {stageBubbleCounts.length > 0 ? (
+            <ReShoesCard className="space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
+                <Bell className="h-3.5 w-3.5 text-[var(--primary)]" />
+                <span>Notifikasi Antrean per Tahap</span>
               </div>
-            ))}
-          </div>
-        </ReShoesCard>
+              <div className="flex flex-wrap gap-2">
+                {stageBubbleCounts.map((b) => (
+                  <div
+                    key={b.stageName}
+                    className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs"
+                  >
+                    <span className="font-bold text-[var(--text-primary)]">{b.stageName}</span>
+                    <span className="font-mono-num rounded-md bg-[var(--primary)] px-1.5 py-0.5 text-[11px] font-extrabold text-[var(--text-inverted)]">
+                      {b.total}
+                    </span>
+                    {b.transitionCount > 0 && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-md bg-[var(--error-bg)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--error)]"
+                        title="Ada pasang sepatu yang baru berpindah tahap"
+                      >
+                        <span className="h-2 w-2 rounded-full bg-[var(--error)]" />
+                        {b.transitionCount}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </ReShoesCard>
+          ) : (
+            <EmptyStateCard
+              icon={<Bell className="h-6 w-6" />}
+              title="Tidak Ada Tahap Menunggu"
+              subtitle="Semua tahapan produksi sudah selesai atau sedang dikerjakan."
+            />
+          )}
+        </div>
       )}
 
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      {wlTab === 'QUEUE' && (
+        <div className="space-y-3">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="relative flex-1 sm:max-w-sm">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
           <input
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setWlPage(1);
+            }}
             placeholder="Cari kode antrean (RSQ-...), sepatu, order, tahap..."
             className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] py-2 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
           />
@@ -280,7 +313,10 @@ export const WaitingListScreen: React.FC = () => {
             })),
           ]}
           selected={skillFilter}
-          onSelect={setSkillFilter}
+          onSelect={(val) => {
+            setSkillFilter(val);
+            setWlPage(1);
+          }}
         />
       </div>
 
@@ -291,8 +327,9 @@ export const WaitingListScreen: React.FC = () => {
           subtitle="Tidak ada tahap yang menunggu untuk filter ini. Buat order baru dari POS atau selesaikan tahap sebelumnya."
         />
       ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {filtered.map((a) => {
+        <div className="space-y-3">
+        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+          {paginatedFiltered.map((a) => {
             const shoe = shoesById.get(a.shoeId);
             const hasSkill = !activeTechnician || activeTechnician.skills.includes(a.requiredSkill);
             const isReady = a.status === 'READY';
@@ -487,6 +524,21 @@ export const WaitingListScreen: React.FC = () => {
               </ReShoesCard>
             );
           })}
+        </div>
+        <PaginationBar
+          currentPage={safeWlPage}
+          totalItems={filtered.length}
+          pageSize={wlPageSize}
+          onPageChange={setWlPage}
+          onPageSizeChange={(size) => {
+            setWlPageSize(size);
+            setWlPage(1);
+          }}
+          pageSizeOptions={[6, 10, 16, 24]}
+          itemLabel="tahap"
+        />
+        </div>
+      )}
         </div>
       )}
 

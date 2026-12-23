@@ -40,6 +40,7 @@ import {
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   PrintableDocumentModal,
   ReShoesCard,
   SectionHeader,
@@ -424,7 +425,8 @@ export const OrdersScreen: React.FC = () => {
     >
   >([]);
   const [savingShoeStages, setSavingShoeStages] = useState(false);
-  const [visibleOrderLimit, setVisibleOrderLimit] = useState(30);
+  const [orderPage, setOrderPage] = useState(1);
+  const [orderPageSize, setOrderPageSize] = useState(6);
 
   const hasAnyModalOpen = Boolean(
     createOpen ||
@@ -474,10 +476,12 @@ export const OrdersScreen: React.FC = () => {
     });
   }, [state.orders, deferredSearch, statusFilter, entityFilter]);
 
-  const displayedOrders = useMemo(
-    () => visibleOrders.slice(0, visibleOrderLimit),
-    [visibleOrders, visibleOrderLimit]
-  );
+  const safeOrderTotalPages = Math.max(1, Math.ceil(visibleOrders.length / orderPageSize));
+  const safeOrderPage = Math.min(Math.max(1, orderPage), safeOrderTotalPages);
+  const displayedOrders = useMemo(() => {
+    const start = (safeOrderPage - 1) * orderPageSize;
+    return visibleOrders.slice(start, start + orderPageSize);
+  }, [visibleOrders, safeOrderPage, orderPageSize]);
 
   const orderQuickCounts = useMemo(() => {
     let total = 0;
@@ -862,6 +866,37 @@ export const OrdersScreen: React.FC = () => {
       setReceiptOrder(order);
     },
     [shoesByOrderId, state.whatsappTemplates]
+  );
+
+  const handleExportOrderProductionPdf = useCallback(
+    (order: Order) => {
+      const orderMonth = currentPeriodMonth(order.createdAt);
+      const res = exportMonthlyShoeProductionPdf({
+        monthKey: orderMonth,
+        orders: state.orders,
+        shoes: state.shoes,
+        assignments: state.assignments,
+        qcInspections: state.qcInspections,
+        earnings: state.earnings,
+        orderFilter: { orderId: order.id, orderNumber: order.orderNumber },
+        shopName: state.settings.shopName || 'ReShoes Banjarbaru',
+        generatedBy: activeMember?.displayName || 'Admin / Owner',
+      });
+      showToast(
+        `PDF Pengerjaan ${order.orderNumber} diunduh (${res.totalShoes} psg, ${res.totalStages} tahap • Total Upah ${formatRupiah(res.totalWageRp)}).`,
+        'success'
+      );
+    },
+    [
+      activeMember?.displayName,
+      showToast,
+      state.assignments,
+      state.earnings,
+      state.orders,
+      state.qcInspections,
+      state.settings.shopName,
+      state.shoes,
+    ]
   );
 
   const validateCreateForm = (): boolean => {
@@ -1449,29 +1484,16 @@ export const OrdersScreen: React.FC = () => {
     }
 
     const paginationBar =
-      visibleOrders.length > displayedOrders.length ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3.5 py-2.5 text-xs">
-          <span className="text-[var(--text-secondary)]">
-            Menampilkan <strong className="font-mono-num text-[var(--text-primary)]">{displayedOrders.length}</strong> dari{' '}
-            <strong className="font-mono-num text-[var(--text-primary)]">{visibleOrders.length}</strong> order
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setVisibleOrderLimit((prev) => prev + 30)}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 font-bold hover:bg-[var(--surface-elevated)]"
-            >
-              Tampilkan 30 Lagi
-            </button>
-            <button
-              type="button"
-              onClick={() => setVisibleOrderLimit(visibleOrders.length)}
-              className="rounded-lg bg-[var(--primary)] px-3 py-1.5 font-bold text-[var(--text-inverted)] hover:bg-[var(--primary-hover)]"
-            >
-              Semua ({visibleOrders.length})
-            </button>
-          </div>
-        </div>
+      visibleOrders.length > 0 ? (
+        <PaginationBar
+          currentPage={safeOrderPage}
+          totalItems={visibleOrders.length}
+          pageSize={orderPageSize}
+          onPageChange={setOrderPage}
+          onPageSizeChange={setOrderPageSize}
+          pageSizeOptions={[6, 8, 15, 30]}
+          itemLabel="order"
+        />
       ) : null;
 
     if (orderViewMode === 'table') {
@@ -1592,6 +1614,14 @@ export const OrdersScreen: React.FC = () => {
                             title="Kwitansi & WA"
                           >
                             <MessageCircle className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleExportOrderProductionPdf(order)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-default)] hover:bg-[var(--surface-secondary)]"
+                            title="PDF Pengerjaan & Upah Tahapan"
+                          >
+                            <FileText className="h-3.5 w-3.5 text-[var(--primary)]" />
                           </button>
                           {(() => {
                             const normPhone = normalizePhoneNumber(order.customerPhone);
@@ -2052,6 +2082,15 @@ export const OrdersScreen: React.FC = () => {
                     <MessageCircle className="h-3.5 w-3.5" />
                     Kwitansi & WA
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportOrderProductionPdf(order)}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+                    title="Unduh PDF pengerjaan order ini lengkap dengan rincian upah tiap tahapan"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-[var(--primary)]" />
+                    PDF Pengerjaan
+                  </button>
                   {(() => {
                     const normPhone = normalizePhoneNumber(order.customerPhone);
                     if (!normPhone || (order.status !== 'COMPLETED' && remaining <= 0)) return null;
@@ -2146,14 +2185,17 @@ export const OrdersScreen: React.FC = () => {
     activeUsageCountByShoeId,
     displayedOrders,
     handleExistingOrderPhotoUpload,
+    handleExportOrderProductionPdf,
     nowTick,
     openEditOrderModal,
     openReceiptModal,
     openStageEditorModal,
     orderPhotoDocType,
+    orderPageSize,
     orderViewMode,
     photosByOrderId,
     recordWhatsAppLog,
+    safeOrderPage,
     shoesByOrderId,
     showToast,
     state.inventoryItems,
@@ -2179,7 +2221,7 @@ export const OrdersScreen: React.FC = () => {
   }
 
   return (
-    <div className="space-y-3.5 sm:space-y-4">
+    <div className="space-y-3">
       <SectionHeader
         title="Order & Point of Sale (POS)"
         subtitle="Customer Retail / Mitra B2B, multi-layanan per pasang, DP manual fleksibel, & tenggat per hari"
@@ -2202,16 +2244,17 @@ export const OrdersScreen: React.FC = () => {
                     shoes: state.shoes,
                     assignments: state.assignments,
                     qcInspections: state.qcInspections,
+                    earnings: state.earnings,
                     shopName: state.settings.shopName || 'ReShoes Banjarbaru',
                     generatedBy: activeMember?.displayName || 'Admin / Owner',
                   });
                   showToast(
-                    `PDF Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} pasang, ${res.totalStages} tahap).`,
+                    `PDF Pengerjaan ${res.monthLabel} diunduh (${res.totalShoes} psg, ${res.totalStages} tahap • Total Upah ${formatRupiah(res.totalWageRp)}).`,
                     'success'
                   );
                 }}
                 className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--surface-secondary)] px-2.5 py-1.5 text-[11px] font-bold text-[var(--text-primary)] hover:bg-[var(--surface-elevated)]"
-                title="Ekspor PDF pengerjaan tiap pasang sepatu per bulan hingga per tahapan & teknisi"
+                title="Ekspor PDF pengerjaan tiap pasang sepatu per bulan hingga per tahapan, teknisi, & upah"
               >
                 <FileText className="h-3.5 w-3.5 text-[var(--primary)]" />
                 PDF Pengerjaan
@@ -2242,7 +2285,7 @@ export const OrdersScreen: React.FC = () => {
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
-              setVisibleOrderLimit(30);
+              setOrderPage(1);
             }}
             placeholder="Cari no. order, mitra, PO mitra, nama, HP..."
             className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] py-2 pl-9 pr-3 text-xs outline-none focus:border-[var(--primary)]"
@@ -2259,7 +2302,7 @@ export const OrdersScreen: React.FC = () => {
               selected={entityFilter}
               onSelect={(val) => {
                 setEntityFilter(val);
-                setVisibleOrderLimit(30);
+                setOrderPage(1);
               }}
             />
             <FilterChipRow
@@ -2276,7 +2319,7 @@ export const OrdersScreen: React.FC = () => {
               selected={statusFilter}
               onSelect={(val) => {
                 setStatusFilter(val);
-                setVisibleOrderLimit(30);
+                setOrderPage(1);
               }}
             />
           </div>
@@ -2335,7 +2378,7 @@ export const OrdersScreen: React.FC = () => {
             type="button"
             onClick={() => {
               setStatusFilter('ALL');
-              setVisibleOrderLimit(30);
+              setOrderPage(1);
             }}
             className="text-[11px] font-bold text-[var(--primary)] hover:underline"
           >
@@ -3981,11 +4024,15 @@ export const OrdersScreen: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  void deleteOrder(deleteTarget.id);
+                onClick={async () => {
+                  const idToDelete = deleteTarget.id;
                   setDeleteTarget(null);
+                  if (detailOrder?.id === idToDelete) {
+                    setDetailOrder(null);
+                  }
+                  await deleteOrder(idToDelete);
                 }}
-                className="rounded-xl bg-[var(--error)] px-4 py-2 text-xs font-bold text-white"
+                className="rounded-xl bg-[var(--error)] px-4 py-2 text-xs font-bold text-white hover:opacity-90"
               >
                 Ya, Hapus Order
               </button>
@@ -5460,6 +5507,14 @@ export const OrdersScreen: React.FC = () => {
                       <ExternalLink className="h-3.5 w-3.5" />
                       Lihat Halaman
                     </a>
+                    <button
+                      type="button"
+                      onClick={() => handleExportOrderProductionPdf(liveOrder)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--primary)]/35 bg-[var(--primary-tint)]/20 px-3 py-1.5 text-xs font-bold text-[var(--primary)] hover:bg-[var(--primary-tint)]/35"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      PDF Pengerjaan & Upah
+                    </button>
                     {normPhone ? (
                       <a
                         href={buildWaMeUrl(normPhone, statusWaBody)}
@@ -5487,6 +5542,24 @@ export const OrdersScreen: React.FC = () => {
                         No. WA belum tersedia untuk kirim status otomatis.
                       </span>
                     )}
+                    {!liveOrder.archived && (
+                      <button
+                        type="button"
+                        onClick={() => openEditOrderModal(liveOrder)}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-tertiary)]"
+                      >
+                        <Edit3 className="h-3.5 w-3.5 text-[var(--primary)]" />
+                        Edit Order
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(liveOrder)}
+                      className="ml-auto inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-1.5 text-xs font-bold text-[var(--error)] hover:opacity-90"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Hapus Order
+                    </button>
                   </div>
                 );
               })()}

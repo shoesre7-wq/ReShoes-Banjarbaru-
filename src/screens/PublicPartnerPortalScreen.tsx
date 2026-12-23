@@ -148,6 +148,7 @@ export const PublicPartnerPortalScreen: React.FC<{ token: string }> = ({ token }
   const [filter, setFilter] = useState<'ALL' | 'IN_PROGRESS' | 'COMPLETED' | 'PRICE_PENDING'>('ALL');
   const [query, setQuery] = useState('');
   const [expandedOrder, setExpandedOrder] = useState<string | null>(null);
+  const [orderPage, setOrderPage] = useState(1);
 
   useEffect(() => {
     let cancelled = false;
@@ -229,7 +230,7 @@ export const PublicPartnerPortalScreen: React.FC<{ token: string }> = ({ token }
         </div>
       </header>
 
-      <main className="mx-auto max-w-4xl space-y-4 px-4 py-5 pb-12">
+      <main className="mx-auto max-w-4xl space-y-3 px-4 py-4 pb-6">
         {loading && !data ? (
           <div className="rounded-2xl border border-[#DCE3E8] bg-white p-8 text-center text-xs font-semibold text-[#667887]">
             Memuat data portal mitra...
@@ -304,7 +305,10 @@ export const PublicPartnerPortalScreen: React.FC<{ token: string }> = ({ token }
                   <button
                     key={chip.id}
                     type="button"
-                    onClick={() => setFilter(chip.id)}
+                    onClick={() => {
+                      setFilter(chip.id);
+                      setOrderPage(1);
+                    }}
                     className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
                       filter === chip.id
                         ? 'bg-[#101C28] text-white'
@@ -320,7 +324,10 @@ export const PublicPartnerPortalScreen: React.FC<{ token: string }> = ({ token }
                 <input
                   type="text"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setOrderPage(1);
+                  }}
                   placeholder="Cari no. order / merek sepatu..."
                   className="w-full rounded-xl border border-[#DCE3E8] bg-white py-2 pl-8 pr-3 text-xs outline-none focus:border-[#101C28]"
                 />
@@ -331,9 +338,14 @@ export const PublicPartnerPortalScreen: React.FC<{ token: string }> = ({ token }
               <div className="rounded-2xl border border-[#DCE3E8] bg-white p-8 text-center text-xs text-[#667887]">
                 Tidak ada order yang cocok dengan filter saat ini.
               </div>
-            ) : (
+            ) : (() => {
+              const pageSize = 4;
+              const totalPages = Math.max(1, Math.ceil(filteredOrders.length / pageSize));
+              const safePage = Math.min(Math.max(1, orderPage), totalPages);
+              const pagedOrders = filteredOrders.slice((safePage - 1) * pageSize, safePage * pageSize);
+              return (
               <div className="space-y-3">
-                {filteredOrders.map((order) => {
+                {pagedOrders.map((order) => {
                   const st = statusMeta(order.status);
                   const isOpen = expandedOrder === order.orderNumber;
                   return (
@@ -465,8 +477,34 @@ export const PublicPartnerPortalScreen: React.FC<{ token: string }> = ({ token }
                     </div>
                   );
                 })}
+                {totalPages > 1 && (
+                  <div className="flex items-center justify-between rounded-2xl border border-[#DCE3E8] bg-white px-4 py-2.5 text-xs">
+                    <span className="font-semibold text-[#667887]">
+                      Order {(safePage - 1) * pageSize + 1}–{Math.min(safePage * pageSize, filteredOrders.length)} dari {filteredOrders.length}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setOrderPage((p) => Math.max(1, p - 1))}
+                        className="rounded-lg border border-[#DCE3E8] px-3 py-1 font-bold disabled:opacity-40"
+                      >
+                        Sebelumnya
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setOrderPage((p) => Math.min(totalPages, p + 1))}
+                        className="rounded-lg bg-[#101C28] px-3 py-1 font-bold text-white disabled:opacity-40"
+                      >
+                        Berikutnya
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
+              );
+            })()}
           </>
         ) : null}
       </main>

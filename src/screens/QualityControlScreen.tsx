@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Camera, CheckCircle2, Link2, Loader2, MessageCircle, PackageCheck, RotateCcw, ShieldAlert, XCircle } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   FullScreenPhotoModal,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -75,18 +77,24 @@ export const QualityControlScreen: React.FC = () => {
     return map;
   }, [state.workPhotos]);
 
+  const [qcTab, setQcTab] = useState<'QUEUE' | 'REWORK' | 'HISTORY'>('QUEUE');
+  const [qcQueuePage, setQcQueuePage] = useState(1);
+  const [qcReworkPage, setQcReworkPage] = useState(1);
+  const [qcHistoryPage, setQcHistoryPage] = useState(1);
+  const [qcPageSize, setQcPageSize] = useState(6);
+
   const pendingQc = useMemo(
     () => state.assignments.filter((a) => !a.archived && a.status === 'PENDING_QC'),
     [state.assignments]
   );
 
   const recentInspections = useMemo(
-    () => [...state.qcInspections].sort((a, b) => b.createdAt - a.createdAt).slice(0, 12),
+    () => [...state.qcInspections].sort((a, b) => b.createdAt - a.createdAt),
     [state.qcInspections]
   );
 
   const recentReworks = useMemo(
-    () => [...state.reworkRecords].sort((a, b) => b.createdAt - a.createdAt).slice(0, 9),
+    () => [...state.reworkRecords].sort((a, b) => b.createdAt - a.createdAt),
     [state.reworkRecords]
   );
 
@@ -100,12 +108,32 @@ export const QualityControlScreen: React.FC = () => {
     );
   }
 
+  const safeQueuePage = Math.min(Math.max(1, qcQueuePage), Math.max(1, Math.ceil(pendingQc.length / qcPageSize)));
+  const pagedPendingQc = pendingQc.slice((safeQueuePage - 1) * qcPageSize, safeQueuePage * qcPageSize);
+
+  const safeReworkPage = Math.min(Math.max(1, qcReworkPage), Math.max(1, Math.ceil(recentReworks.length / qcPageSize)));
+  const pagedReworks = recentReworks.slice((safeReworkPage - 1) * qcPageSize, safeReworkPage * qcPageSize);
+
+  const safeHistoryPage = Math.min(Math.max(1, qcHistoryPage), Math.max(1, Math.ceil(recentInspections.length / qcPageSize)));
+  const pagedInspections = recentInspections.slice((safeHistoryPage - 1) * qcPageSize, safeHistoryPage * qcPageSize);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Antrean Quality Control (QC)"
-        subtitle="Setujui hasil kerja teknisi untuk menerbitkan upah, atau kembalikan ke Rework dengan kategori defect & biaya rework"
+        subtitle="Setujui hasil kerja teknisi untuk menerbitkan upah, atau kembalikan ke Rework"
         action={<StatusBadge label={`${pendingQc.length} Menunggu QC`} tone={pendingQc.length > 0 ? 'warning' : 'success'} />}
+      />
+
+      <CompactTabBar
+        ariaLabel="Navigasi Quality Control"
+        activeTab={qcTab}
+        onChange={setQcTab}
+        tabs={[
+          { id: 'QUEUE', label: 'Antrean Inspeksi', icon: <CheckCircle2 className="h-3.5 w-3.5" />, count: pendingQc.length },
+          { id: 'REWORK', label: 'Catatan Rework', icon: <RotateCcw className="h-3.5 w-3.5" />, count: recentReworks.length },
+          { id: 'HISTORY', label: 'Riwayat QC', icon: <PackageCheck className="h-3.5 w-3.5" />, count: recentInspections.length },
+        ]}
       />
 
       {approvedPickupBanner && (() => {
@@ -204,15 +232,16 @@ export const QualityControlScreen: React.FC = () => {
         );
       })()}
 
-      {pendingQc.length === 0 ? (
+      {qcTab === 'QUEUE' && (pendingQc.length === 0 ? (
         <EmptyStateCard
           icon={<CheckCircle2 className="h-6 w-6" />}
           title="Antrean QC Bersih"
           subtitle="Belum ada tahap yang menunggu verifikasi Quality Control saat ini."
         />
       ) : (
+        <div className="space-y-3">
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {pendingQc.map((asg) => {
+          {pagedPendingQc.map((asg) => {
             const photos = workPhotosByAssignmentId.get(asg.id) ?? [];
             const shoe = shoesById.get(asg.shoeId);
             return (
@@ -349,17 +378,32 @@ export const QualityControlScreen: React.FC = () => {
             );
           })}
         </div>
-      )}
+        <PaginationBar
+          currentPage={safeQueuePage}
+          totalItems={pendingQc.length}
+          pageSize={qcPageSize}
+          onPageChange={setQcQueuePage}
+          onPageSizeChange={(size) => {
+            setQcPageSize(size);
+            setQcQueuePage(1);
+          }}
+          pageSizeOptions={[6, 10, 16]}
+          itemLabel="item QC"
+        />
+        </div>
+      ))}
 
       {/* Rework Defect Analytics Summary */}
-      {recentReworks.length > 0 && (
+      {qcTab === 'REWORK' && (recentReworks.length === 0 ? (
+        <EmptyStateCard
+          icon={<RotateCcw className="h-6 w-6" />}
+          title="Belum Ada Catatan Rework"
+          subtitle="Semua pekerjaan yang masuk QC belum memiliki catatan perbaikan ulang."
+        />
+      ) : (
         <div className="space-y-3">
-          <SectionHeader
-            title="Catatan Rework & Defect QC"
-            subtitle="Klasifikasi penyebab rework dan tambahan biaya bahan/tenaga"
-          />
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-            {recentReworks.map((rw) => (
+            {pagedReworks.map((rw) => (
               <ReShoesCard key={rw.id} className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono-num text-xs font-extrabold">{rw.shoeCode}</span>
@@ -374,15 +418,32 @@ export const QualityControlScreen: React.FC = () => {
               </ReShoesCard>
             ))}
           </div>
+          <PaginationBar
+            currentPage={safeReworkPage}
+            totalItems={recentReworks.length}
+            pageSize={qcPageSize}
+            onPageChange={setQcReworkPage}
+            onPageSizeChange={(size) => {
+              setQcPageSize(size);
+              setQcReworkPage(1);
+            }}
+            pageSizeOptions={[6, 9, 15]}
+            itemLabel="rework"
+          />
         </div>
-      )}
+      ))}
 
       {/* Recent QC History */}
-      {recentInspections.length > 0 && (
+      {qcTab === 'HISTORY' && (recentInspections.length === 0 ? (
+        <EmptyStateCard
+          icon={<PackageCheck className="h-6 w-6" />}
+          title="Belum Ada Riwayat QC"
+          subtitle="Keputusan inspeksi QC terbaru akan tercatat di sini."
+        />
+      ) : (
         <div className="space-y-3">
-          <SectionHeader title="Riwayat Inspeksi QC Terbaru" />
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-            {recentInspections.map((qc) => (
+            {pagedInspections.map((qc) => (
               <ReShoesCard key={qc.id} className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono-num text-xs font-extrabold">{qc.shoeCode}</span>
@@ -406,8 +467,20 @@ export const QualityControlScreen: React.FC = () => {
               </ReShoesCard>
             ))}
           </div>
+          <PaginationBar
+            currentPage={safeHistoryPage}
+            totalItems={recentInspections.length}
+            pageSize={qcPageSize}
+            onPageChange={setQcHistoryPage}
+            onPageSizeChange={(size) => {
+              setQcPageSize(size);
+              setQcHistoryPage(1);
+            }}
+            pageSizeOptions={[6, 9, 15]}
+            itemLabel="inspeksi"
+          />
         </div>
-      )}
+      ))}
 
       {/* QC Decision Modal */}
       <ModalDialog

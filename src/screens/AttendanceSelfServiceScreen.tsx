@@ -21,14 +21,17 @@ import {
   type LiveGpsCaptureResult,
 } from '../services/deviceGps';
 import { useReShoes } from '../store/ReShoesContext';
+import { CheckMorph, LocationPinPulse } from '../components/InteractiveUiEffects';
 import {
-  ReShoesCard,
-  KpiMetricCard,
-  StatusBadge,
-  SectionHeader,
+  CompactTabBar,
   EmptyStateCard,
+  KpiMetricCard,
   ModalDialog,
+  PaginationBar,
+  ReShoesCard,
   ResponsiveDataView,
+  SectionHeader,
+  StatusBadge,
   type BadgeTone,
 } from '../components/SharedComponents';
 import {
@@ -96,7 +99,10 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
   } = useReShoes();
 
   const [monthKey, setMonthKey] = useState(() => formatMonthKey(Date.now()));
-  const [subTab, setSubTab] = useState<'ABSENSI' | 'KALENDER' | 'IZIN_KOREKSI' | 'DENDA'>('ABSENSI');
+  const [subTab, setSubTab] = useState<'ABSENSI' | 'RIWAYAT' | 'KALENDER' | 'IZIN_KOREKSI' | 'DENDA'>('ABSENSI');
+  const [leavePage, setLeavePage] = useState(1);
+  const [corrPage, setCorrPage] = useState(1);
+  const [penaltyPage, setPenaltyPage] = useState(1);
   const [gps, setGps] = useState<LiveGpsState>({
     status: 'IDLE',
     latitude: null,
@@ -372,30 +378,21 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              { id: 'ABSENSI', label: 'Check-In GPS & Harian' },
+        <div className="min-w-0 flex-1">
+          <CompactTabBar
+            ariaLabel="Tab absensi pribadi"
+            activeTab={subTab}
+            onChange={setSubTab}
+            tabs={[
+              { id: 'ABSENSI', label: 'Check-In GPS' },
+              { id: 'RIWAYAT', label: 'Riwayat Absen', count: myRecords.length },
               { id: 'KALENDER', label: 'Kalender 7-Warna' },
-              { id: 'IZIN_KOREKSI', label: 'Izin, Cuti & Koreksi' },
-              { id: 'DENDA', label: `Denda Saya (${myPenalties.length})` },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setSubTab(t.id)}
-              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
-                subTab === t.id
-                  ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
-                  : 'border border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
+              { id: 'IZIN_KOREKSI', label: 'Izin & Koreksi', count: myLeaves.length + myCorrections.length },
+              { id: 'DENDA', label: 'Denda Saya', count: myPenalties.length },
+            ]}
+          />
         </div>
 
         <input
@@ -446,7 +443,7 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
 
       {subTab === 'ABSENSI' && (
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-          <ReShoesCard className="space-y-4 lg:col-span-7">
+          <ReShoesCard className="space-y-3 lg:col-span-7">
             <SectionHeader
               title="Presensi Hari Ini & Verifikasi GPS"
               subtitle={`${todayStr} • ${mySchedule ? `${mySchedule.name} (${mySchedule.startTime}–${mySchedule.endTime}, toleransi ${mySchedule.graceMinutes} mnt)` : 'Shift Reguler'}`}
@@ -465,11 +462,25 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
             {/* Live GPS Box */}
             <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/60 p-3 text-xs space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-bold text-[var(--text-primary)]">Sinyal Lokasi Perangkat</span>
-                <StatusBadge
-                  label={GPS_STATUS_LABELS[gpsPreview.gpsStatus]}
-                  tone={gpsPreview.gpsStatus === 'VALID' ? 'success' : gpsPreview.gpsStatus === 'MOCK_LOCATION' ? 'error' : 'warning'}
-                />
+                <div className="flex items-center gap-2">
+                  <LocationPinPulse
+                    ready={gps.status === 'READY' && gpsPreview.gpsStatus === 'VALID'}
+                    locating={gps.status === 'LOCATING'}
+                    size="sm"
+                  />
+                  <span className="font-bold text-[var(--text-primary)]">Sinyal Lokasi Perangkat</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <CheckMorph
+                    checked={gps.status === 'READY' && gpsPreview.gpsStatus === 'VALID'}
+                    size={16}
+                    accent="emerald"
+                  />
+                  <StatusBadge
+                    label={GPS_STATUS_LABELS[gpsPreview.gpsStatus]}
+                    tone={gpsPreview.gpsStatus === 'VALID' ? 'success' : gpsPreview.gpsStatus === 'MOCK_LOCATION' ? 'error' : 'warning'}
+                  />
+                </div>
               </div>
               {gps.status === 'READY' && gps.latitude != null && gps.longitude != null ? (
                 <div className="grid grid-cols-1 gap-1 sm:grid-cols-3 text-[11px] text-[var(--text-secondary)]">
@@ -650,80 +661,83 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
             </div>
           </ReShoesCard>
 
-          <div className="lg:col-span-12">
-            <ReShoesCard className="space-y-3">
-              <SectionHeader title="Riwayat Kehadiran Saya" subtitle="Daftar check-in, check-out, dan status verifikasi GPS pribadi" />
-              <ResponsiveDataView<AttendanceRecord>
-                data={myRecords.slice(0, 40)}
-                columns={[
-                  {
-                    key: 'date',
-                    header: 'Tanggal',
-                    render: (r) => <span className="font-mono-num font-semibold">{r.attendanceDate}</span>,
-                  },
-                  {
-                    key: 'in',
-                    header: 'Masuk / Pulang',
-                    render: (r) => (
-                      <div className="text-[11px]">
-                        <div>In: {r.checkInTime ? formatDateTime(r.checkInTime) : '-'}</div>
-                        <div className="text-[var(--text-muted)]">
-                          Out: {r.checkOutTime ? formatDateTime(r.checkOutTime) : r.missingCheckOutFlag ? 'Belum Check-Out' : '-'}
-                        </div>
-                      </div>
-                    ),
-                  },
-                  {
-                    key: 'status',
-                    header: 'Status',
-                    render: (r) => (
-                      <div className="flex flex-wrap items-center gap-1">
-                        <StatusBadge label={ATTENDANCE_STATUS_LABELS[r.attendanceStatus]} tone={statusTone(r.attendanceStatus)} />
-                        {r.lateMinutes > 0 && <span className="font-mono-num text-[11px] text-amber-600">+{r.lateMinutes}m</span>}
-                      </div>
-                    ),
-                  },
-                  {
-                    key: 'gps',
-                    header: 'GPS',
-                    render: (r) => (
-                      <div className="text-[11px]">
-                        <StatusBadge
-                          label={GPS_STATUS_LABELS[r.checkInGpsStatus]}
-                          tone={r.checkInGpsStatus === 'VALID' ? 'success' : 'warning'}
-                        />
-                        {r.checkInDistanceM != null && (
-                          <div className="font-mono-num text-[var(--text-muted)]">Jarak {Math.round(r.checkInDistanceM)}m</div>
-                        )}
-                      </div>
-                    ),
-                  },
-                ]}
-                renderMobileCard={(r) => (
-                  <ReShoesCard className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono-num text-xs font-bold">{r.attendanceDate}</span>
-                      <StatusBadge label={ATTENDANCE_STATUS_LABELS[r.attendanceStatus]} tone={statusTone(r.attendanceStatus)} />
-                    </div>
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      Masuk: {r.checkInTime ? formatDateTime(r.checkInTime) : '-'} • GPS: {GPS_STATUS_LABELS[r.checkInGpsStatus]}
-                    </div>
-                  </ReShoesCard>
-                )}
-                emptyState={
-                  <EmptyStateCard
-                    title="Belum ada riwayat absensi"
-                    subtitle="Tekan tombol ABSEN MASUK di atas untuk memulai pencatatan kehadiran hari ini."
-                  />
-                }
-              />
-            </ReShoesCard>
-          </div>
         </div>
       )}
 
+      {subTab === 'RIWAYAT' && (
+        <ReShoesCard className="space-y-3">
+          <SectionHeader title="Riwayat Kehadiran Saya" subtitle="Daftar check-in, check-out, dan status verifikasi GPS pribadi" />
+          <ResponsiveDataView<AttendanceRecord>
+            data={myRecords}
+            defaultPageSize={5}
+            itemLabel="riwayat absen"
+            columns={[
+              {
+                key: 'date',
+                header: 'Tanggal',
+                render: (r) => <span className="font-mono-num font-semibold">{r.attendanceDate}</span>,
+              },
+              {
+                key: 'in',
+                header: 'Masuk / Pulang',
+                render: (r) => (
+                  <div className="text-[11px]">
+                    <div>In: {r.checkInTime ? formatDateTime(r.checkInTime) : '-'}</div>
+                    <div className="text-[var(--text-muted)]">
+                      Out: {r.checkOutTime ? formatDateTime(r.checkOutTime) : r.missingCheckOutFlag ? 'Belum Check-Out' : '-'}
+                    </div>
+                  </div>
+                ),
+              },
+              {
+                key: 'status',
+                header: 'Status',
+                render: (r) => (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <StatusBadge label={ATTENDANCE_STATUS_LABELS[r.attendanceStatus]} tone={statusTone(r.attendanceStatus)} />
+                    {r.lateMinutes > 0 && <span className="font-mono-num text-[11px] text-amber-600">+{r.lateMinutes}m</span>}
+                  </div>
+                ),
+              },
+              {
+                key: 'gps',
+                header: 'GPS',
+                render: (r) => (
+                  <div className="text-[11px]">
+                    <StatusBadge
+                      label={GPS_STATUS_LABELS[r.checkInGpsStatus]}
+                      tone={r.checkInGpsStatus === 'VALID' ? 'success' : 'warning'}
+                    />
+                    {r.checkInDistanceM != null && (
+                      <div className="font-mono-num text-[var(--text-muted)]">Jarak {Math.round(r.checkInDistanceM)}m</div>
+                    )}
+                  </div>
+                ),
+              },
+            ]}
+            renderMobileCard={(r) => (
+              <ReShoesCard className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono-num text-xs font-bold">{r.attendanceDate}</span>
+                  <StatusBadge label={ATTENDANCE_STATUS_LABELS[r.attendanceStatus]} tone={statusTone(r.attendanceStatus)} />
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Masuk: {r.checkInTime ? formatDateTime(r.checkInTime) : '-'} • GPS: {GPS_STATUS_LABELS[r.checkInGpsStatus]}
+                </div>
+              </ReShoesCard>
+            )}
+            emptyState={
+              <EmptyStateCard
+                title="Belum ada riwayat absensi"
+                subtitle="Tekan tombol ABSEN MASUK di tab Check-In GPS untuk memulai pencatatan kehadiran hari ini."
+              />
+            }
+          />
+        </ReShoesCard>
+      )}
+
       {subTab === 'KALENDER' && (
-        <ReShoesCard className="space-y-4">
+        <ReShoesCard className="space-y-3">
           <SectionHeader
             title={`Kalender Kehadiran 7-Warna (${monthKey})`}
             subtitle="Hijau=Hadir, Kuning=Telat, Merah=Alpa, Biru=Izin/Cuti, Ungu=Sakit, Abu=Libur, Oranye=Perlu Review"
@@ -759,25 +773,39 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
             />
             {myLeaves.length === 0 ? (
               <EmptyStateCard title="Belum ada pengajuan izin/cuti" subtitle="Gunakan tombol di atas untuk mengajukan izin atau cuti." />
-            ) : (
-              <div className="space-y-2">
-                {myLeaves.map((lv) => (
-                  <div key={lv.id} className="rounded-xl border border-[var(--border-default)] p-3 text-xs space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-[var(--text-primary)]">
-                        {lv.leaveType} ({lv.startDate} s/d {lv.endDate} · {lv.totalDays} hr)
-                      </span>
-                      <StatusBadge
-                        label={lv.status}
-                        tone={lv.status === 'APPROVED' ? 'success' : lv.status === 'REJECTED' ? 'error' : 'warning'}
-                      />
-                    </div>
-                    <p className="text-[var(--text-secondary)]">{lv.reason}</p>
-                    {lv.reviewNotes && <p className="text-[11px] text-[var(--text-muted)]">Catatan: {lv.reviewNotes}</p>}
+            ) : (() => {
+              const pageSize = 4;
+              const safePage = Math.min(Math.max(1, leavePage), Math.max(1, Math.ceil(myLeaves.length / pageSize)));
+              const slice = myLeaves.slice((safePage - 1) * pageSize, safePage * pageSize);
+              return (
+                <>
+                  <div className="space-y-2">
+                    {slice.map((lv) => (
+                      <div key={lv.id} className="rounded-xl border border-[var(--border-default)] p-2.5 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[var(--text-primary)]">
+                            {lv.leaveType} ({lv.startDate} s/d {lv.endDate} · {lv.totalDays} hr)
+                          </span>
+                          <StatusBadge
+                            label={lv.status}
+                            tone={lv.status === 'APPROVED' ? 'success' : lv.status === 'REJECTED' ? 'error' : 'warning'}
+                          />
+                        </div>
+                        <p className="text-[var(--text-secondary)]">{lv.reason}</p>
+                        {lv.reviewNotes && <p className="text-[11px] text-[var(--text-muted)]">Catatan: {lv.reviewNotes}</p>}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
+                  <PaginationBar
+                    currentPage={safePage}
+                    totalItems={myLeaves.length}
+                    pageSize={pageSize}
+                    onPageChange={setLeavePage}
+                    itemLabel="izin"
+                  />
+                </>
+              );
+            })()}
           </ReShoesCard>
 
           <ReShoesCard className="space-y-3">
@@ -795,25 +823,39 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
             />
             {myCorrections.length === 0 ? (
               <EmptyStateCard title="Belum ada koreksi absensi" subtitle="Ajukan koreksi jika lupa check-in atau sinyal GPS bermasalah." />
-            ) : (
-              <div className="space-y-2">
-                {myCorrections.map((c) => (
-                  <div key={c.id} className="rounded-xl border border-[var(--border-default)] p-3 text-xs space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-[var(--text-primary)]">
-                        {c.targetDate} · {c.correctionType}
-                      </span>
-                      <StatusBadge
-                        label={c.status}
-                        tone={c.status === 'APPROVED' ? 'success' : c.status === 'REJECTED' ? 'error' : 'warning'}
-                      />
-                    </div>
-                    <p className="text-[var(--text-secondary)]">{c.reason}</p>
-                    {c.reviewNotes && <p className="text-[11px] text-[var(--text-muted)]">Review: {c.reviewNotes}</p>}
+            ) : (() => {
+              const pageSize = 4;
+              const safePage = Math.min(Math.max(1, corrPage), Math.max(1, Math.ceil(myCorrections.length / pageSize)));
+              const slice = myCorrections.slice((safePage - 1) * pageSize, safePage * pageSize);
+              return (
+                <>
+                  <div className="space-y-2">
+                    {slice.map((c) => (
+                      <div key={c.id} className="rounded-xl border border-[var(--border-default)] p-2.5 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[var(--text-primary)]">
+                            {c.targetDate} · {c.correctionType}
+                          </span>
+                          <StatusBadge
+                            label={c.status}
+                            tone={c.status === 'APPROVED' ? 'success' : c.status === 'REJECTED' ? 'error' : 'warning'}
+                          />
+                        </div>
+                        <p className="text-[var(--text-secondary)]">{c.reason}</p>
+                        {c.reviewNotes && <p className="text-[11px] text-[var(--text-muted)]">Review: {c.reviewNotes}</p>}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
+                  <PaginationBar
+                    currentPage={safePage}
+                    totalItems={myCorrections.length}
+                    pageSize={pageSize}
+                    onPageChange={setCorrPage}
+                    itemLabel="koreksi"
+                  />
+                </>
+              );
+            })()}
           </ReShoesCard>
         </div>
       )}
@@ -826,52 +868,66 @@ export const AttendanceSelfServiceScreen: React.FC = () => {
           />
           {myPenalties.length === 0 ? (
             <EmptyStateCard title="Tidak ada catatan denda" subtitle="Pertahankan ketepatan waktu absen masuk Anda!" />
-          ) : (
-            <div className="space-y-2">
-              {myPenalties.map((p) => (
-                <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] p-3 text-xs">
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono-num font-bold text-[var(--text-primary)]">{p.attendanceDate}</span>
-                      <StatusBadge
-                        label={PENALTY_STATUS_LABELS[p.status]}
-                        tone={
-                          p.status === 'WAIVED' || p.status === 'COLLECTED' || p.status === 'RECONCILED'
-                            ? 'success'
-                            : p.status === 'DISPUTED'
-                            ? 'error'
-                            : 'warning'
-                        }
-                      />
+          ) : (() => {
+            const pageSize = 4;
+            const safePage = Math.min(Math.max(1, penaltyPage), Math.max(1, Math.ceil(myPenalties.length / pageSize)));
+            const slice = myPenalties.slice((safePage - 1) * pageSize, safePage * pageSize);
+            return (
+              <>
+                <div className="space-y-2">
+                  {slice.map((p) => (
+                    <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] p-2.5 text-xs">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono-num font-bold text-[var(--text-primary)]">{p.attendanceDate}</span>
+                          <StatusBadge
+                            label={PENALTY_STATUS_LABELS[p.status]}
+                            tone={
+                              p.status === 'WAIVED' || p.status === 'COLLECTED' || p.status === 'RECONCILED'
+                                ? 'success'
+                                : p.status === 'DISPUTED'
+                                ? 'error'
+                                : 'warning'
+                            }
+                          />
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">
+                          Alasan: {p.penaltyReason} {p.lateMinutes > 0 ? `(${p.lateMinutes} mnt telat)` : ''} · Nominal:{' '}
+                          <strong className="font-mono-num text-[var(--text-primary)]">{formatRupiah(p.finalAmountRp)}</strong>
+                        </div>
+                        {p.disputeReason && (
+                          <div className="text-[11px] text-amber-600 dark:text-amber-400">Keberatan Anda: {p.disputeReason}</div>
+                        )}
+                        {p.waiveReason && (
+                          <div className="text-[11px] text-emerald-600 dark:text-emerald-400">Catatan Owner: {p.waiveReason}</div>
+                        )}
+                      </div>
+                      {(p.status === 'DETECTED' || p.status === 'PENDING_REVIEW' || p.status === 'APPROVED') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDisputeTarget(p);
+                            setDisputeReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-bold text-amber-700 dark:text-amber-300"
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          Ajukan Keberatan
+                        </button>
+                      )}
                     </div>
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      Alasan: {p.penaltyReason} {p.lateMinutes > 0 ? `(${p.lateMinutes} mnt telat)` : ''} · Nominal:{' '}
-                      <strong className="font-mono-num text-[var(--text-primary)]">{formatRupiah(p.finalAmountRp)}</strong>
-                    </div>
-                    {p.disputeReason && (
-                      <div className="text-[11px] text-amber-600 dark:text-amber-400">Keberatan Anda: {p.disputeReason}</div>
-                    )}
-                    {p.waiveReason && (
-                      <div className="text-[11px] text-emerald-600 dark:text-emerald-400">Catatan Owner: {p.waiveReason}</div>
-                    )}
-                  </div>
-                  {(p.status === 'DETECTED' || p.status === 'PENDING_REVIEW' || p.status === 'APPROVED') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDisputeTarget(p);
-                        setDisputeReason('');
-                      }}
-                      className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-bold text-amber-700 dark:text-amber-300"
-                    >
-                      <ShieldAlert className="h-3.5 w-3.5" />
-                      Ajukan Keberatan
-                    </button>
-                  )}
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
+                <PaginationBar
+                  currentPage={safePage}
+                  totalItems={myPenalties.length}
+                  pageSize={pageSize}
+                  onPageChange={setPenaltyPage}
+                  itemLabel="denda"
+                />
+              </>
+            );
+          })()}
         </ReShoesCard>
       )}
 

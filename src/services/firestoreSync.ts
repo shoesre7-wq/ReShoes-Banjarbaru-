@@ -1014,60 +1014,106 @@ function isCloudRenderablePhotoUrl(url: string): boolean {
   return trimmed.startsWith('data:image/') || /^https:\/\//i.test(trimmed);
 }
 
+function appendOptionalPhotoStorageMetadata(
+  record: Record<string, unknown>,
+  item: WorkPhoto | OrderPhoto
+): Record<string, unknown> {
+  if (item.photoId) record.photoId = clipOptStr(item.photoId, 128);
+  if (item.storageProvider) record.storageProvider = item.storageProvider;
+  if (item.storageBucket) record.storageBucket = clipOptStr(item.storageBucket, 200);
+  if (item.thumbnailPath) record.thumbnailPath = clipOptStr(item.thumbnailPath, 500);
+  if (item.mediumPath) record.mediumPath = clipOptStr(item.mediumPath, 500);
+  if (item.originalPath) record.originalPath = clipOptStr(item.originalPath, 500);
+  if (item.thumbnailUrl && /^https:\/\//i.test(item.thumbnailUrl)) {
+    record.thumbnailUrl = clipOptStr(item.thumbnailUrl, 2048);
+  }
+  if (item.mediumUrl && /^https:\/\//i.test(item.mediumUrl)) {
+    record.mediumUrl = clipOptStr(item.mediumUrl, 2048);
+  }
+  if (item.originalUrl && /^https:\/\//i.test(item.originalUrl)) {
+    record.originalUrl = clipOptStr(item.originalUrl, 2048);
+  }
+  if (item.checksumSha256) record.checksumSha256 = clipOptStr(item.checksumSha256, 128);
+  if (item.mimeType) record.mimeType = clipOptStr(item.mimeType, 80);
+  if (typeof item.imageWidth === 'number' && Number.isFinite(item.imageWidth)) {
+    record.imageWidth = Math.max(0, Math.round(item.imageWidth));
+  }
+  if (typeof item.imageHeight === 'number' && Number.isFinite(item.imageHeight)) {
+    record.imageHeight = Math.max(0, Math.round(item.imageHeight));
+  }
+  if (item.sourcePlatform) record.sourcePlatform = item.sourcePlatform;
+  if (typeof item.verifiedAt === 'number' && Number.isFinite(item.verifiedAt)) {
+    record.verifiedAt = Math.round(item.verifiedAt);
+  }
+  return record;
+}
+
 export function buildPhotoRecordFields(
   photo: { kind: 'WORK'; item: WorkPhoto } | { kind: 'ORDER'; item: OrderPhoto },
   workshopId: string,
   creatorUid: string
 ): Record<string, unknown> | null {
-  const dataUrl = String(photo.item.imageDataUrl ?? '');
+  const preferredHttpsUrl = [
+    photo.item.mediumUrl,
+    photo.item.originalUrl,
+    photo.item.thumbnailUrl,
+    photo.item.imageDataUrl,
+  ].find((u) => typeof u === 'string' && /^https:\/\//i.test(u.trim()));
+  const dataUrl = preferredHttpsUrl ? preferredHttpsUrl.trim() : String(photo.item.imageDataUrl ?? '');
   if (!dataUrl || !isCloudRenderablePhotoUrl(dataUrl) || dataUrl.length > MAX_FIRESTORE_PHOTO_CHARS) {
     return null;
   }
   if (photo.kind === 'WORK') {
     const wp = photo.item;
     const safeId = toSafeFirestoreId(`wp_${wp.id}`, 'wp');
-    const record: Record<string, unknown> = {
-      id: safeId,
-      workshopId,
-      kind: 'WORK',
-      assignmentId: clipOptStr(wp.assignmentId, 128),
-      orderId: null,
-      shoeId: clipOptStr(wp.shoeId, 128),
-      shoeCode: clipOptStr(wp.shoeCode, 80),
-      photoType: clipOptStr(wp.photoType, 40),
-      docType: null,
-      isPrimary: false,
-      imageDataUrl: dataUrl,
-      caption: clipOptStr(wp.caption, 500),
-      uploadedById: clipReqStr(wp.uploadedById, 128, 'system'),
-      uploadedByName: clipReqStr(wp.uploadedByName, 160, 'Teknisi'),
-      fileSizeBytes: Math.max(0, finiteNum(wp.fileSizeBytes, dataUrl.length)),
-      recordCreatedAt: finiteNum(wp.createdAt, 0),
-      createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
-    };
+    const record: Record<string, unknown> = appendOptionalPhotoStorageMetadata(
+      {
+        id: safeId,
+        workshopId,
+        kind: 'WORK',
+        assignmentId: clipOptStr(wp.assignmentId, 128),
+        orderId: null,
+        shoeId: clipOptStr(wp.shoeId, 128),
+        shoeCode: clipOptStr(wp.shoeCode, 80),
+        photoType: clipOptStr(wp.photoType, 40),
+        docType: null,
+        isPrimary: false,
+        imageDataUrl: dataUrl,
+        caption: clipOptStr(wp.caption, 500),
+        uploadedById: clipReqStr(wp.uploadedById, 128, 'system'),
+        uploadedByName: clipReqStr(wp.uploadedByName, 160, 'Teknisi'),
+        fileSizeBytes: Math.max(0, finiteNum(wp.fileSizeBytes, dataUrl.length)),
+        recordCreatedAt: finiteNum(wp.createdAt, 0),
+        createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
+      },
+      wp
+    );
     return estimateUtf8Bytes(record) <= MAX_FIRESTORE_DOC_BYTES ? record : null;
   }
   const op = photo.item;
   const safeId = toSafeFirestoreId(`op_${op.id}`, 'op');
-  const record: Record<string, unknown> = {
-    id: safeId,
-    workshopId,
-    kind: 'ORDER',
-    assignmentId: null,
-    orderId: clipOptStr(op.orderId, 128),
-    shoeId: clipOptStr(op.shoeId, 128),
-    shoeCode: null,
-    photoType: null,
-    docType: clipOptStr(op.docType, 40),
-    isPrimary: Boolean(op.isPrimary),
-    imageDataUrl: dataUrl,
-    caption: clipOptStr(op.caption, 500),
-    uploadedById: clipReqStr(op.uploadedById, 128, 'system'),
-    uploadedByName: clipReqStr(op.uploadedByName, 160, 'Admin'),
-    fileSizeBytes: Math.max(0, finiteNum(op.fileSizeBytes, dataUrl.length)),
-    recordCreatedAt: finiteNum(op.createdAt, 0),
-    createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
-  };
+  const record: Record<string, unknown> = appendOptionalPhotoStorageMetadata(
+    {
+      id: safeId,
+      workshopId,
+      kind: 'ORDER',
+      assignmentId: null,
+      orderId: clipOptStr(op.orderId, 128),
+      shoeId: clipOptStr(op.shoeId, 128),
+      shoeCode: null,
+      photoType: null,
+      docType: clipOptStr(op.docType, 40),
+      isPrimary: Boolean(op.isPrimary),
+      imageDataUrl: dataUrl,
+      caption: clipOptStr(op.caption, 500),
+      uploadedById: clipReqStr(op.uploadedById, 128, 'system'),
+      uploadedByName: clipReqStr(op.uploadedByName, 160, 'Admin'),
+      fileSizeBytes: Math.max(0, finiteNum(op.fileSizeBytes, dataUrl.length)),
+      recordCreatedAt: finiteNum(op.createdAt, 0),
+      createdByUid: toSafeFirestoreId(creatorUid, 'uid'),
+    },
+    op
+  );
   return estimateUtf8Bytes(record) <= MAX_FIRESTORE_DOC_BYTES ? record : null;
 }
 
@@ -1213,15 +1259,37 @@ export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown
     if (!shardMeta && !/__s\d+$/.test(rawDocId)) {
       const imageUrl = String(r.imageDataUrl ?? '');
       const derived = deriveServerMediaUrls(imageUrl);
+      const storageMeta: Partial<WorkPhoto & OrderPhoto> = {
+        ...(typeof r.photoId === 'string' && r.photoId ? { photoId: r.photoId } : {}),
+        ...(typeof r.storageProvider === 'string' && r.storageProvider
+          ? { storageProvider: r.storageProvider as WorkPhoto['storageProvider'] }
+          : {}),
+        ...(typeof r.storageBucket === 'string' && r.storageBucket ? { storageBucket: r.storageBucket } : {}),
+        ...(typeof r.thumbnailPath === 'string' && r.thumbnailPath ? { thumbnailPath: r.thumbnailPath } : {}),
+        ...(typeof r.mediumPath === 'string' && r.mediumPath ? { mediumPath: r.mediumPath } : {}),
+        ...(typeof r.originalPath === 'string' && r.originalPath ? { originalPath: r.originalPath } : {}),
+        ...(typeof r.thumbnailUrl === 'string' && r.thumbnailUrl ? { thumbnailUrl: r.thumbnailUrl } : {}),
+        ...(typeof r.mediumUrl === 'string' && r.mediumUrl ? { mediumUrl: r.mediumUrl } : {}),
+        ...(typeof r.originalUrl === 'string' && r.originalUrl ? { originalUrl: r.originalUrl } : {}),
+        ...(typeof r.checksumSha256 === 'string' && r.checksumSha256 ? { checksumSha256: r.checksumSha256 } : {}),
+        ...(typeof r.mimeType === 'string' && r.mimeType ? { mimeType: r.mimeType } : {}),
+        ...(typeof r.imageWidth === 'number' && Number.isFinite(r.imageWidth) ? { imageWidth: r.imageWidth } : {}),
+        ...(typeof r.imageHeight === 'number' && Number.isFinite(r.imageHeight) ? { imageHeight: r.imageHeight } : {}),
+        ...(typeof r.sourcePlatform === 'string' && r.sourcePlatform
+          ? { sourcePlatform: r.sourcePlatform as WorkPhoto['sourcePlatform'] }
+          : {}),
+        ...(typeof r.verifiedAt === 'number' && Number.isFinite(r.verifiedAt) ? { verifiedAt: r.verifiedAt } : {}),
+      };
       if (kind === 'WORK') {
         workPhotos.push({
           id: rawDocId.replace(/^wp_/, ''),
           ...derived,
+          ...storageMeta,
           assignmentId: String(r.assignmentId ?? ''),
           shoeId: (r.shoeId as string | null) ?? null,
           shoeCode: (r.shoeCode as string | null) ?? null,
           photoType: (r.photoType as WorkPhoto['photoType']) ?? 'PROCESS',
-          imageDataUrl: imageUrl,
+          imageDataUrl: (storageMeta.mediumUrl || storageMeta.originalUrl || imageUrl),
           caption: (r.caption as string | null) ?? null,
           uploadedById: String(r.uploadedById ?? ''),
           uploadedByName: String(r.uploadedByName ?? ''),
@@ -1232,10 +1300,11 @@ export function reassemblePhotoShards(rawPhotoDocs: Array<Record<string, unknown
         orderPhotos.push({
           id: rawDocId.replace(/^op_/, ''),
           ...derived,
+          ...storageMeta,
           orderId: String(r.orderId ?? ''),
           shoeId: (r.shoeId as string | null) ?? null,
           docType: (r.docType as OrderPhoto['docType']) ?? 'INITIAL_CONDITION',
-          imageDataUrl: imageUrl,
+          imageDataUrl: (storageMeta.mediumUrl || storageMeta.originalUrl || imageUrl),
           isPrimary: Boolean(r.isPrimary),
           caption: (r.caption as string | null) ?? null,
           uploadedById: String(r.uploadedById ?? ''),
@@ -3354,31 +3423,82 @@ export async function syncWorkshopStateToFirestore(
     }
   }
 
-  // 4. Photos (multi-shard support for multi-MB photos; immutable create; owner-only metadata update)
-  // Skip relative /api/media/... or blob: URLs so Firestore only holds real cloud-renderable images.
+  // 4. Photos — store ONLY lightweight HTTPS Cloud Storage download URLs & metadata in Firestore (never Base64 blobs).
   for (const wp of params.state.workPhotos) {
-    if (!isCloudRenderablePhotoUrl(String(wp.imageDataUrl ?? ''))) continue;
-    const shards = buildPhotoRecordShards({ kind: 'WORK', item: wp }, workshopId, uid);
-    if (shards.length === 0) {
+    const urlCandidate = [wp.mediumUrl, wp.originalUrl, wp.thumbnailUrl, wp.imageDataUrl].find(
+      (u) => typeof u === 'string' && /^https:\/\//i.test(u.trim())
+    );
+    if (!urlCandidate) continue;
+    const pf = buildPhotoRecordFields({ kind: 'WORK', item: { ...wp, imageDataUrl: urlCandidate.trim() } }, workshopId, uid);
+    if (!pf) {
       skippedOversizedPhotos += 1;
       continue;
     }
-    for (const pf of shards) {
-      const pPath = `workshops/${workshopId}/photos/${pf.id}`;
-      enqueueRecord(pPath, pf, { caption: pf.caption, isPrimary: pf.isPrimary }, role !== 'OWNER');
-    }
+    const pPath = `workshops/${workshopId}/photos/${pf.id}`;
+    enqueueRecord(
+      pPath,
+      pf,
+      {
+        photoId: pf.photoId ?? null,
+        caption: pf.caption,
+        isPrimary: pf.isPrimary,
+        imageDataUrl: pf.imageDataUrl,
+        storageProvider: pf.storageProvider ?? null,
+        storageBucket: pf.storageBucket ?? null,
+        thumbnailPath: pf.thumbnailPath ?? null,
+        mediumPath: pf.mediumPath ?? null,
+        originalPath: pf.originalPath ?? null,
+        thumbnailUrl: pf.thumbnailUrl ?? null,
+        mediumUrl: pf.mediumUrl ?? null,
+        originalUrl: pf.originalUrl ?? null,
+        checksumSha256: pf.checksumSha256 ?? null,
+        mimeType: pf.mimeType ?? null,
+        imageWidth: pf.imageWidth ?? null,
+        imageHeight: pf.imageHeight ?? null,
+        sourcePlatform: pf.sourcePlatform ?? null,
+        verifiedAt: pf.verifiedAt ?? null,
+        fileSizeBytes: pf.fileSizeBytes,
+      },
+      role !== 'OWNER'
+    );
   }
   for (const op of params.state.orderPhotos) {
-    if (!isCloudRenderablePhotoUrl(String(op.imageDataUrl ?? ''))) continue;
-    const shards = buildPhotoRecordShards({ kind: 'ORDER', item: op }, workshopId, uid);
-    if (shards.length === 0) {
+    const urlCandidate = [op.mediumUrl, op.originalUrl, op.thumbnailUrl, op.imageDataUrl].find(
+      (u) => typeof u === 'string' && /^https:\/\//i.test(u.trim())
+    );
+    if (!urlCandidate) continue;
+    const pf = buildPhotoRecordFields({ kind: 'ORDER', item: { ...op, imageDataUrl: urlCandidate.trim() } }, workshopId, uid);
+    if (!pf) {
       skippedOversizedPhotos += 1;
       continue;
     }
-    for (const pf of shards) {
-      const pPath = `workshops/${workshopId}/photos/${pf.id}`;
-      enqueueRecord(pPath, pf, { caption: pf.caption, isPrimary: pf.isPrimary }, role !== 'OWNER');
-    }
+    const pPath = `workshops/${workshopId}/photos/${pf.id}`;
+    enqueueRecord(
+      pPath,
+      pf,
+      {
+        photoId: pf.photoId ?? null,
+        caption: pf.caption,
+        isPrimary: pf.isPrimary,
+        imageDataUrl: pf.imageDataUrl,
+        storageProvider: pf.storageProvider ?? null,
+        storageBucket: pf.storageBucket ?? null,
+        thumbnailPath: pf.thumbnailPath ?? null,
+        mediumPath: pf.mediumPath ?? null,
+        originalPath: pf.originalPath ?? null,
+        thumbnailUrl: pf.thumbnailUrl ?? null,
+        mediumUrl: pf.mediumUrl ?? null,
+        originalUrl: pf.originalUrl ?? null,
+        checksumSha256: pf.checksumSha256 ?? null,
+        mimeType: pf.mimeType ?? null,
+        imageWidth: pf.imageWidth ?? null,
+        imageHeight: pf.imageHeight ?? null,
+        sourcePlatform: pf.sourcePlatform ?? null,
+        verifiedAt: pf.verifiedAt ?? null,
+        fileSizeBytes: pf.fileSizeBytes,
+      },
+      role !== 'OWNER'
+    );
   }
 
   // 5. Normalized Ledger Records (uncapped for multi-hundred-MB workshop history + automatic sharding for >950 KB records)
@@ -4557,10 +4677,8 @@ const photoMissCache = new Map<string, number>();
 const PHOTO_MISS_TTL_MS = 20_000;
 
 /**
- * Immediately saves a compressed real image (data:image/jpeg;base64,...) into
- * workshops/{workshopId}/photos/{docId} so every workshop role can recover and
- * view it across devices, WebViews, container restarts, and Publish deploys,
- * even when Google Drive is not connected.
+ * Saves ONLY a Cloud Storage for Firebase HTTPS download URL + structured metadata
+ * into workshops/{workshopId}/photos/{docId}. NEVER shards Base64 images into Firestore.
  */
 export async function pushPhotoToFirestoreImmediately(
   photo:
@@ -4572,43 +4690,56 @@ export async function pushPhotoToFirestoreImmediately(
   if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
     return false;
   }
-  const preferredUrl =
-    /^https:\/\//i.test(String(photo.item.mediumUrl ?? ''))
-      ? String(photo.item.mediumUrl)
-      : String(photo.item.imageDataUrl ?? '');
-  if (!isCloudRenderablePhotoUrl(preferredUrl)) {
+  const preferredUrl = [
+    photo.item.mediumUrl,
+    photo.item.originalUrl,
+    photo.item.thumbnailUrl,
+    photo.item.imageDataUrl,
+  ].find((u) => typeof u === 'string' && /^https:\/\//i.test(u.trim()));
+  if (!preferredUrl) {
     return false;
   }
 
-  // When a centralized HTTPS Object Storage URL is present, NEVER shard Base64 into Firestore!
-  const normalizedPhoto =
-    /^https:\/\//i.test(preferredUrl)
-      ? {
-          kind: photo.kind,
-          item: { ...photo.item, imageDataUrl: preferredUrl },
-        } as typeof photo
-      : photo;
+  const normalizedPhoto = {
+    kind: photo.kind,
+    item: {
+      ...photo.item,
+      imageDataUrl: preferredUrl.trim(),
+    },
+  } as typeof photo;
 
-  const shards = buildPhotoRecordShards(normalizedPhoto, workshopId, user.uid);
-  if (shards.length === 0) {
+  const record = buildPhotoRecordFields(normalizedPhoto, workshopId, user.uid);
+  if (!record) {
     return false;
   }
 
+  const docId = String(record.id);
+  const photoDocPath = `workshops/${workshopId}/photos/${docId}`;
   try {
-    for (const shard of shards) {
-      const shardId = String(shard.id);
-      const ref = doc(db, 'workshops', workshopId, 'photos', shardId);
-      const existing = await getDoc(ref);
-      if (existing.exists()) {
-        const prevUrl = String(existing.data()?.imageDataUrl ?? '');
-        const incomingIsHttps = /^https:\/\//i.test(String(shard.imageDataUrl ?? ''));
-        const prevIsHttps = /^https:\/\//i.test(prevUrl);
-        if (isCloudRenderablePhotoUrl(prevUrl) && !(incomingIsHttps && !prevIsHttps)) {
-          continue;
-        }
+    const ref = doc(db, 'workshops', workshopId, 'photos', docId);
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      const prev = existing.data() as Record<string, unknown>;
+      const prevUrl = String(prev.imageDataUrl ?? '');
+      const prevProvider = String(prev.storageProvider ?? '');
+      const incomingIsFirebase = /^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com)\//i.test(
+        String(record.imageDataUrl ?? '')
+      );
+      const prevIsFirebase =
+        prevProvider === 'FIREBASE_STORAGE' &&
+        /^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com)\//i.test(prevUrl);
+      if (prevIsFirebase && incomingIsFirebase && prevUrl === record.imageDataUrl) {
+        return true;
       }
       await setDoc(ref, {
-        ...shard,
+        ...record,
+        createdByUid: prev.createdByUid ?? record.createdByUid,
+        createdAt: prev.createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...record,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -4619,9 +4750,46 @@ export async function pushPhotoToFirestoreImmediately(
   } catch (err) {
     if (isFirestoreQuotaError(err)) {
       markFirestoreQuotaExceeded(err);
+      return false;
     }
+    console.warn(`Firestore photo metadata save failed at ${photoDocPath}:`, err);
     return false;
   }
+}
+
+export async function deletePhotoFromFirestore(
+  photoId: string,
+  workshopId: string = WORKSHOP_CLOUD_CONSTANTS.WORKSHOP_ID
+): Promise<boolean> {
+  const cleanId = (photoId || '').trim();
+  if (!cleanId) return false;
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
+    return false;
+  }
+  const candidateDocIds = Array.from(
+    new Set([
+      toSafeFirestoreId(`op_${cleanId}`, 'op'),
+      toSafeFirestoreId(`wp_${cleanId}`, 'wp'),
+    ])
+  );
+  let deleted = false;
+  for (const docId of candidateDocIds) {
+    try {
+      const ref = doc(db, 'workshops', workshopId, 'photos', docId);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) continue;
+      await deleteDoc(ref);
+      deleted = true;
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaExceeded(err);
+        return deleted;
+      }
+    }
+  }
+  photoMissCache.delete(cleanId);
+  return deleted;
 }
 
 /**

@@ -15,13 +15,14 @@ import {
   UserCog,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
-  FilterChipRow,
   FullScreenPhotoModal,
   LightboxGalleryItem,
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   ShoeQrCodeModal,
@@ -131,8 +132,9 @@ export const TasksScreen: React.FC = () => {
   const [usageNotes, setUsageNotes] = useState('');
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [uploadingPhotoKey, setUploadingPhotoKey] = useState<string | null>(null);
-  const [taskPagination, setTaskPagination] = useState<{ key: string; limit: number }>({ key: '', limit: 20 });
-  const visibleTaskLimit = taskPagination.key === scopeFilter ? taskPagination.limit : 20;
+  const [taskPagination, setTaskPagination] = useState<{ key: string; page: number }>({ key: '', page: 1 });
+  const [taskPageSize, setTaskPageSize] = useState(4);
+  const activeTaskPage = taskPagination.key === scopeFilter ? taskPagination.page : 1;
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -280,24 +282,21 @@ export const TasksScreen: React.FC = () => {
   const waNormalizedPhone = normalizePhoneNumber(waOrder?.customerPhone);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       <SectionHeader
         title={isManager ? 'Monitor Tugas Workshop' : 'Tugas Aktif Saya'}
         subtitle="Kerjakan tahap, unggah foto BEFORE/PROSES/AFTER, lalu kirim ke Quality Control"
       />
 
-      <FilterChipRow
-        options={[
-          { value: 'ACTIVE' as const, label: 'Sedang Dikerjakan', count: myTasks.length },
-          {
-            value: 'REWORK' as const,
-            label: 'Rework',
-            count: reworkCount,
-          },
-          { value: 'ALL' as const, label: 'Semua Riwayat Tugas' },
+      <CompactTabBar
+        ariaLabel="Filter status tugas"
+        activeTab={scopeFilter}
+        onChange={setScopeFilter}
+        tabs={[
+          { id: 'ACTIVE', label: 'Sedang Dikerjakan', count: myTasks.length },
+          { id: 'REWORK', label: 'Rework', count: reworkCount },
+          { id: 'ALL', label: 'Semua Riwayat Tugas' },
         ]}
-        selected={scopeFilter}
-        onSelect={setScopeFilter}
       />
 
       {myTasks.length === 0 ? (
@@ -307,8 +306,13 @@ export const TasksScreen: React.FC = () => {
           subtitle="Ambil tahap pekerjaan dari menu Waiting List untuk mulai mengerjakan sepatu."
         />
       ) : (
-        <div className="space-y-4">
-          {myTasks.slice(0, visibleTaskLimit).map((asg) => {
+        <div className="space-y-3">
+          {(() => {
+            const totalPages = Math.max(1, Math.ceil(myTasks.length / taskPageSize));
+            const safePage = Math.min(Math.max(1, activeTaskPage), totalPages);
+            const start = (safePage - 1) * taskPageSize;
+            return myTasks.slice(start, start + taskPageSize);
+          })().map((asg) => {
             const shoe = shoesById.get(asg.shoeId) ?? null;
             const photos = workPhotosByAssignmentId.get(asg.id) ?? [];
             const shoeOrderPhotos = (orderPhotosByOrderId.get(asg.orderId) ?? []).filter(
@@ -802,22 +806,18 @@ export const TasksScreen: React.FC = () => {
               </ReShoesCard>
             );
           })}
-          {myTasks.length > visibleTaskLimit && (
-            <div className="pt-1 text-center">
-              <button
-                type="button"
-                onClick={() =>
-                  setTaskPagination((prev) => ({
-                    key: scopeFilter,
-                    limit: (prev.key === scopeFilter ? prev.limit : 20) + 20,
-                  }))
-                }
-                className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--primary)]"
-              >
-                Tampilkan 20 Tugas Lagi ({myTasks.length - visibleTaskLimit} tersisa)
-              </button>
-            </div>
-          )}
+          <PaginationBar
+            currentPage={Math.min(Math.max(1, activeTaskPage), Math.max(1, Math.ceil(myTasks.length / taskPageSize)))}
+            totalItems={myTasks.length}
+            pageSize={taskPageSize}
+            onPageChange={(page) => setTaskPagination({ key: scopeFilter, page })}
+            onPageSizeChange={(size) => {
+              setTaskPageSize(size);
+              setTaskPagination({ key: scopeFilter, page: 1 });
+            }}
+            pageSizeOptions={[4, 6, 10, 20]}
+            itemLabel="tugas"
+          />
         </div>
       )}
 

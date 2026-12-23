@@ -374,12 +374,20 @@ export function ResponsiveDataView<T>({
   renderMobileCard,
   emptyState,
   defaultMode = 'table',
+  paginate = true,
+  defaultPageSize = 8,
+  pageSizeOptions = [6, 8, 15, 25],
+  itemLabel = 'data',
 }: {
   data: T[];
   columns: TableColumn<T>[];
   renderMobileCard: (row: T) => React.ReactNode;
   emptyState: React.ReactNode;
   defaultMode?: 'table' | 'cards';
+  paginate?: boolean;
+  defaultPageSize?: number;
+  pageSizeOptions?: number[];
+  itemLabel?: string;
 }) {
   const [mode, setMode] = React.useState<'table' | 'cards'>(() => {
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
@@ -387,12 +395,30 @@ export function ResponsiveDataView<T>({
     }
     return defaultMode;
   });
+  const [currentPage, setCurrentPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(defaultPageSize);
 
   if (data.length === 0) return <>{emptyState}</>;
 
+  const safeSize = Math.max(1, pageSize);
+  const totalPages = Math.max(1, Math.ceil(data.length / safeSize));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
+  const visibleData = paginate
+    ? data.slice((safePage - 1) * safeSize, safePage * safeSize)
+    : data;
+  const minThreshold = Math.min(safeSize, pageSizeOptions[0] ?? 6);
+  const showPagination = paginate && data.length > minThreshold;
+
   return (
     <div className="space-y-2.5">
-      <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {paginate ? (
+          <span className="font-mono-num text-[11px] font-semibold text-[var(--text-muted)]">
+            Total {data.length} {itemLabel}
+          </span>
+        ) : (
+          <span />
+        )}
         <div className="inline-flex rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-0.5">
           <button
             type="button"
@@ -429,7 +455,7 @@ export function ResponsiveDataView<T>({
                 {columns.map((col) => (
                   <th
                     key={col.key}
-                    className={`whitespace-nowrap px-2.5 py-2 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] sm:px-3.5 sm:py-2.5 sm:text-[11px] ${
+                    className={`whitespace-nowrap px-2.5 py-2 text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] sm:px-3.5 sm:py-2 sm:text-[11px] ${
                       col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'
                     }`}
                   >
@@ -439,12 +465,12 @@ export function ResponsiveDataView<T>({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--divider-subtle)]">
-              {data.map((row, idx) => (
+              {visibleData.map((row, idx) => (
                 <tr key={idx} className="hover:bg-[var(--surface-secondary)]/50">
                   {columns.map((col) => (
                     <td
                       key={col.key}
-                      className={`px-2.5 py-2 align-middle sm:px-3.5 sm:py-2.5 ${
+                      className={`px-2.5 py-2 align-middle sm:px-3.5 sm:py-2 ${
                         col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'
                       }`}
                     >
@@ -458,10 +484,25 @@ export function ResponsiveDataView<T>({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-          {data.map((row, idx) => (
+          {visibleData.map((row, idx) => (
             <React.Fragment key={idx}>{renderMobileCard(row)}</React.Fragment>
           ))}
         </div>
+      )}
+
+      {showPagination && (
+        <PaginationBar
+          currentPage={safePage}
+          totalItems={data.length}
+          pageSize={safeSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size);
+            setCurrentPage(1);
+          }}
+          pageSizeOptions={pageSizeOptions}
+          itemLabel={itemLabel}
+        />
       )}
     </div>
   );
@@ -1624,4 +1665,186 @@ export const ResponsiveSvgChart: React.FC<{
     </ReShoesCard>
   );
 };
+
+export interface CompactTabOption<T extends string> {
+  id: T;
+  label: string;
+  count?: number;
+  icon?: React.ReactNode;
+}
+
+export function CompactTabBar<T extends string>({
+  tabs,
+  activeTab,
+  onChange,
+  className = '',
+  ariaLabel = 'Navigasi tab',
+}: {
+  tabs: Array<CompactTabOption<T>>;
+  activeTab: T;
+  onChange: (tabId: T) => void;
+  className?: string;
+  ariaLabel?: string;
+}) {
+  return (
+    <div
+      role="tablist"
+      aria-label={ariaLabel}
+      className={`flex w-full items-center gap-1 overflow-x-auto rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-1 ${className}`}
+    >
+      {tabs.map((tab) => {
+        const isActive = tab.id === activeTab;
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={isActive}
+            onClick={() => onChange(tab.id)}
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)] ${
+              isActive
+                ? 'bg-[var(--primary)] text-[var(--text-inverted)] shadow-sm'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-primary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {tab.icon && <span className="shrink-0">{tab.icon}</span>}
+            <span>{tab.label}</span>
+            {typeof tab.count === 'number' && (
+              <span
+                className={`font-mono-num text-[11px] tabular-nums ${
+                  isActive ? 'opacity-85' : 'text-[var(--text-muted)]'
+                }`}
+              >
+                · {tab.count}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export const PaginationBar: React.FC<{
+  currentPage: number;
+  totalItems: number;
+  pageSize: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange?: (size: number) => void;
+  pageSizeOptions?: number[];
+  itemLabel?: string;
+  className?: string;
+}> = ({
+  currentPage,
+  totalItems,
+  pageSize,
+  onPageChange,
+  onPageSizeChange,
+  pageSizeOptions = [10, 15, 25, 50],
+  itemLabel = 'item',
+  className = '',
+}) => {
+  const safeSize = Math.max(1, pageSize);
+  const totalPages = Math.max(1, Math.ceil(totalItems / safeSize));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
+
+  if (totalItems <= 0) return null;
+
+  const startIdx = (safePage - 1) * safeSize + 1;
+  const endIdx = Math.min(totalItems, safePage * safeSize);
+
+  const pageNumbers: Array<number | 'ellipsis-l' | 'ellipsis-r'> = [];
+  if (totalPages <= 7) {
+    for (let i = 1; i <= totalPages; i += 1) pageNumbers.push(i);
+  } else {
+    pageNumbers.push(1);
+    const left = Math.max(2, safePage - 1);
+    const right = Math.min(totalPages - 1, safePage + 1);
+    if (left > 2) pageNumbers.push('ellipsis-l');
+    for (let i = left; i <= right; i += 1) pageNumbers.push(i);
+    if (right < totalPages - 1) pageNumbers.push('ellipsis-r');
+    pageNumbers.push(totalPages);
+  }
+
+  return (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs ${className}`}
+    >
+      <div className="flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
+        <span className="font-mono-num tabular-nums">
+          <strong className="text-[var(--text-primary)]">
+            {startIdx}–{endIdx}
+          </strong>{' '}
+          dari <strong className="text-[var(--text-primary)]">{totalItems}</strong> {itemLabel}
+        </span>
+        {onPageSizeChange && (
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+            <span>/ hal</span>
+            <select
+              value={safeSize}
+              onChange={(e) => {
+                const next = Number(e.target.value) || safeSize;
+                onPageSizeChange(next);
+                onPageChange(1);
+              }}
+              aria-label={`Jumlah ${itemLabel} per halaman`}
+              className="font-mono-num rounded-md border border-[var(--border-default)] bg-[var(--surface-secondary)] px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-[var(--text-primary)] outline-none focus:border-[var(--primary)]"
+            >
+              {pageSizeOptions.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+
+      <nav aria-label="Pagination" className="flex items-center gap-1">
+        <button
+          type="button"
+          disabled={safePage <= 1}
+          onClick={() => onPageChange(safePage - 1)}
+          aria-label="Halaman sebelumnya"
+          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)] transition-colors hover:border-[var(--primary)] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <ChevronLeft className="h-3.5 w-3.5" />
+        </button>
+
+        {pageNumbers.map((token) =>
+          typeof token === 'number' ? (
+            <button
+              key={token}
+              type="button"
+              onClick={() => onPageChange(token)}
+              aria-current={token === safePage ? 'page' : undefined}
+              className={`font-mono-num inline-flex h-7 min-w-[28px] items-center justify-center rounded-lg px-2 text-[11px] font-bold tabular-nums transition-colors ${
+                token === safePage
+                  ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
+                  : 'border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:border-[var(--primary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {token}
+            </button>
+          ) : (
+            <span key={token} className="px-1 text-[11px] text-[var(--text-muted)]" aria-hidden="true">
+              …
+            </span>
+          )
+        )}
+
+        <button
+          type="button"
+          disabled={safePage >= totalPages}
+          onClick={() => onPageChange(safePage + 1)}
+          aria-label="Halaman berikutnya"
+          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-primary)] transition-colors hover:border-[var(--primary)] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <ChevronRight className="h-3.5 w-3.5" />
+        </button>
+      </nav>
+    </div>
+  );
+};
+
 

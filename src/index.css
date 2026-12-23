@@ -326,6 +326,158 @@
   transform: scale(0.975);
 }
 
+/* ============================================================================
+   Interactive Effects: Centre Menu, BT Pulse, Location Pin, Bell Swing,
+   Check Morph & Animated ERD Flow
+   ============================================================================ */
+@keyframes rnCenterMenuSheet {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 26px, 0) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnCenterMenuItem {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rnBtPulseRing {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.95);
+  }
+}
+
+@keyframes rnPinBounce {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  40% {
+    transform: translate3d(0, -4px, 0) scale(1.06);
+  }
+  65% {
+    transform: translate3d(0, 1px, 0) scale(0.97);
+  }
+}
+
+@keyframes rnPinRadar {
+  0% {
+    opacity: 0.65;
+    transform: scale(0.75);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.05);
+  }
+}
+
+@keyframes rnBellSwing {
+  0% { transform: rotate(0deg); }
+  16% { transform: rotate(15deg); }
+  32% { transform: rotate(-13deg); }
+  48% { transform: rotate(10deg); }
+  64% { transform: rotate(-7deg); }
+  80% { transform: rotate(4deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes rnCheckMorphDraw {
+  0% {
+    stroke-dashoffset: 26;
+    opacity: 0.3;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes rnCheckMorphPop {
+  0% {
+    transform: scale(0.78);
+  }
+  55% {
+    transform: scale(1.14);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes rnErdFlowDash {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.rn-center-sheet-enter {
+  animation: rnCenterMenuSheet 240ms var(--rn-spring-bounce) both;
+  will-change: transform, opacity;
+}
+
+.rn-center-item {
+  animation: rnCenterMenuItem 260ms var(--rn-spring-bounce) both;
+  will-change: transform, opacity;
+}
+
+.rn-bt-pulse-ring {
+  animation: rnBtPulseRing 1.65s cubic-bezier(0.2, 0.8, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.rn-bt-pulse-ring-delayed {
+  animation: rnBtPulseRing 1.65s cubic-bezier(0.2, 0.8, 0.3, 1) 0.72s infinite;
+  will-change: transform, opacity;
+}
+
+.rn-pin-bounce {
+  animation: rnPinBounce 1.45s var(--rn-spring) infinite;
+  will-change: transform;
+}
+
+.rn-pin-radar {
+  animation: rnPinRadar 1.55s cubic-bezier(0.2, 0.8, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.rn-bell-swing {
+  transform-origin: top center;
+  animation: rnBellSwing 760ms var(--rn-spring);
+}
+
+.rn-check-morph-path {
+  stroke-dasharray: 26;
+  stroke-dashoffset: 0;
+  animation: rnCheckMorphDraw 240ms var(--rn-spring) both;
+}
+
+.rn-check-morph-pop {
+  animation: rnCheckMorphPop 260ms var(--rn-spring-bounce) both;
+}
+
+.rn-erd-flow-line {
+  stroke-dasharray: 7 5;
+  animation: rnErdFlowDash 1.2s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .rn-screen-enter,
   .rn-stagger-1,
@@ -337,7 +489,17 @@
   .rn-toast-enter,
   .rn-fab-enter,
   .rn-tab-icon-active,
-  .rn-tab-indicator {
+  .rn-tab-indicator,
+  .rn-center-sheet-enter,
+  .rn-center-item,
+  .rn-bt-pulse-ring,
+  .rn-bt-pulse-ring-delayed,
+  .rn-pin-bounce,
+  .rn-pin-radar,
+  .rn-bell-swing,
+  .rn-check-morph-path,
+  .rn-check-morph-pop,
+  .rn-erd-flow-line {
     animation: none !important;
   }
   button:active:not(:disabled),

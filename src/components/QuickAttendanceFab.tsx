@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  CheckCircle2,
   ExternalLink,
   LogIn,
   LogOut,
-  MapPin,
   Navigation,
   RefreshCw,
   Settings,
@@ -13,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useReShoes } from '../store/ReShoesContext';
 import { ModalDialog, StatusBadge } from './SharedComponents';
+import { CheckMorph, LocationPinPulse } from './InteractiveUiEffects';
 import {
   createDefaultAttendanceSettings,
   evaluateGpsVerification,
@@ -258,7 +257,7 @@ export const QuickAttendanceFab: React.FC = () => {
   return (
     <>
       {/* Static pinned quick attendance trigger on the initial home screen */}
-      <div className="rn-fab-enter no-print fixed bottom-[calc(3.6rem+env(safe-area-inset-bottom))] left-2.5 right-2.5 z-30 lg:bottom-6 lg:left-auto lg:right-6 lg:w-auto">
+      <div className="rn-fab-enter no-print fixed bottom-[calc(4.35rem+env(safe-area-inset-bottom))] left-2.5 right-2.5 z-20 lg:bottom-6 lg:left-auto lg:right-6 lg:w-auto">
         <button
           type="button"
           data-rn-haptic="medium"
@@ -274,27 +273,13 @@ export const QuickAttendanceFab: React.FC = () => {
           }`}
         >
           <div className="flex min-w-0 items-center gap-2.5">
-            <div
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-                isCompletedToday
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : canCheckOutNow
-                    ? 'bg-[#F5C744]/20 text-[#F5C744]'
-                    : gpsReady
-                      ? 'bg-white/20 text-white'
-                      : 'bg-amber-500/20 text-amber-300'
-              }`}
-            >
-              {isCompletedToday ? (
-                <CheckCircle2 className="h-5 w-5" />
-              ) : canCheckOutNow ? (
-                <LogOut className="h-5 w-5" />
-              ) : gpsReady ? (
-                <LogIn className="h-5 w-5" />
-              ) : (
-                <MapPin className="h-5 w-5" />
-              )}
-            </div>
+            {isCompletedToday ? (
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20">
+                <CheckMorph checked size={20} accent="emerald" />
+              </div>
+            ) : (
+              <LocationPinPulse ready={gpsReady} locating={gps.status === 'LOCATING'} size="md" />
+            )}
             <div className="min-w-0">
               <div className="truncate text-xs font-extrabold tracking-tight sm:text-sm">
                 {isCompletedToday

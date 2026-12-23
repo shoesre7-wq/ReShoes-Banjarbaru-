@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { Edit3, Plus, RefreshCw, Settings2, Users } from 'lucide-react';
 import {
+  CompactTabBar,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -22,6 +24,9 @@ import { formatRupiah, generateId } from '../utils/formatters';
 
 export const TechniciansScreen: React.FC = () => {
   const { state, isManager, isOwner, isAdmin, saveTechnician, updateSystemSettings, syncActiveRates, showToast } = useReShoes();
+  const [techTab, setTechTab] = useState<'TEAM' | 'POLICY'>('TEAM');
+  const [techPage, setTechPage] = useState(1);
+  const [techPageSize, setTechPageSize] = useState(6);
   const [editingTech, setEditingTech] = useState<Technician | null>(null);
   const [syncRatesOnTechSave, setSyncRatesOnTechSave] = useState(true);
   const [syncingPolicy, setSyncingPolicy] = useState(false);
@@ -62,11 +67,14 @@ export const TechniciansScreen: React.FC = () => {
     });
   };
 
+  const safeTechPage = Math.min(Math.max(1, techPage), Math.max(1, Math.ceil(state.technicians.length / techPageSize)));
+  const pagedTechs = state.technicians.slice((safeTechPage - 1) * techPageSize, safeTechPage * techPageSize);
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       <SectionHeader
         title="Tim Teknisi & Kebijakan Upah"
-        subtitle="Kelola level teknisi (Junior–Specialist), tarif dasar, kapasitas tugas, dan metode perhitungan upah tanpa double counting"
+        subtitle="Kelola level teknisi (Junior–Specialist), tarif dasar, kapasitas tugas, dan metode upah"
         action={
           isManager ? (
             <button
@@ -81,7 +89,18 @@ export const TechniciansScreen: React.FC = () => {
         }
       />
 
+      <CompactTabBar
+        ariaLabel="Tab tim teknisi"
+        activeTab={techTab}
+        onChange={setTechTab}
+        tabs={[
+          { id: 'TEAM', label: 'Daftar Tim Teknisi', icon: <Users className="h-3.5 w-3.5" />, count: state.technicians.length },
+          { id: 'POLICY', label: 'Kebijakan Penggajian', icon: <Settings2 className="h-3.5 w-3.5" /> },
+        ]}
+      />
+
       {/* Workshop Wage Policy Card */}
+      {techTab === 'POLICY' && (
       <ReShoesCard className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -241,9 +260,12 @@ export const TechniciansScreen: React.FC = () => {
           </div>
         )}
       </ReShoesCard>
+      )}
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {state.technicians.map((tech) => {
+      {techTab === 'TEAM' && (
+      <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+        {pagedTechs.map((tech) => {
           const activeLoad = state.assignments.filter(
             (a) =>
               !a.archived &&
@@ -333,6 +355,20 @@ export const TechniciansScreen: React.FC = () => {
           );
         })}
       </div>
+      <PaginationBar
+        currentPage={safeTechPage}
+        totalItems={state.technicians.length}
+        pageSize={techPageSize}
+        onPageChange={setTechPage}
+        onPageSizeChange={(s) => {
+          setTechPageSize(s);
+          setTechPage(1);
+        }}
+        pageSizeOptions={[6, 10, 16]}
+        itemLabel="teknisi"
+      />
+      </div>
+      )}
 
       <ModalDialog
         open={Boolean(editingTech)}

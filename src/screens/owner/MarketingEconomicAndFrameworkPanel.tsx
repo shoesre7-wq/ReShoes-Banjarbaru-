@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BarChart3,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Download,
   ExternalLink,
@@ -13,7 +15,14 @@ import {
   Target,
   TrendingUp,
 } from 'lucide-react';
-import { EmptyStateCard, ReShoesCard, SectionHeader, StatusBadge } from '../../components/SharedComponents';
+import {
+  CompactTabBar,
+  EmptyStateCard,
+  PaginationBar,
+  ReShoesCard,
+  SectionHeader,
+  StatusBadge,
+} from '../../components/SharedComponents';
 import { useReShoes } from '../../store/ReShoesContext';
 import type {
   AiGeneratedCustomVisual,
@@ -189,6 +198,18 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
   } = useReShoes();
 
   const [sectionTab, setSectionTab] = useState<PanelSectionTab>('EKONOMI');
+  const [ekonomiSubTab, setEkonomiSubTab] = useState<'SUMMARY_CHART' | 'INDICATORS' | 'STRATEGIC_INSIGHTS' | 'SOURCES'>('SUMMARY_CHART');
+  const [frameworkSubTab, setFrameworkSubTab] = useState<'RADAR' | 'DETAILS'>('RADAR');
+  const [stpSubTab, setStpSubTab] = useState<'STP' | 'SWOT_TOWS' | 'AIDA'>('STP');
+  const [visualSubTab, setVisualSubTab] = useState<'FLOW' | 'SCENARIO' | 'INFOGRAPHIC'>('FLOW');
+  const [runnerExpanded, setRunnerExpanded] = useState(false);
+
+  const [indPage, setIndPage] = useState(1);
+  const [strategicInsPage, setStrategicInsPage] = useState(1);
+  const [groundedSrcPage, setGroundedSrcPage] = useState(1);
+  const [pillarDetailPage, setPillarDetailPage] = useState(1);
+  const [aidaPage, setAidaPage] = useState(1);
+
   const [regionFocus, setRegionFocus] = useState(
     state.marketingAgentSettings?.marketRegion || 'Banjarbaru dan Kalimantan Selatan'
   );
@@ -273,6 +294,12 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
       return;
     }
     setSelectedReportId(res.report.id);
+    setIndPage(1);
+    setStrategicInsPage(1);
+    setGroundedSrcPage(1);
+    setPillarDetailPage(1);
+    setAidaPage(1);
+    setRunnerExpanded(false);
     setFetchedReports((prev) => [res.report!, ...prev.filter((r) => r.id !== res.report!.id)]);
   };
 
@@ -292,6 +319,7 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
     }
     setSelectedVisualId(res.visual.id);
     setSectionTab('VISUAL_AI');
+    setVisualSubTab('INFOGRAPHIC');
   };
 
   // Precompute 7P Radar SVG geometry
@@ -346,25 +374,31 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
     return { ordered, cx, cy, maxR, pointAt, actualPolygon: actualPolygon.join(' '), targetPolygon: targetPolygon.join(' ') };
   }, [activeReport]);
 
+  const showRunnerForm = runnerExpanded || !activeReport;
+
   return (
-    <div className="space-y-4">
-      {/* Control & Runner Header */}
+    <div className="space-y-3">
+      {/* Control & Runner Header (Collapsible when report exists) */}
       <ReShoesCard>
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div>
             <SectionHeader
               title="Riset Ekonomi Makro & Framework Marketing 7P Berbasis AI"
-              subtitle="Menghubungkan kondisi ekonomi aktual Kalimantan Selatan dan Indonesia langsung dengan data transaksi bengkel ReShoes untuk melahirkan strategic insight, audit 7P, STP, SWOT/TOWS, AIDA, serta diagram visual AI"
+              subtitle="Hubungkan kondisi ekonomi regional langsung dengan data transaksi bengkel ReShoes, audit 7P, STP, SWOT/TOWS & AIDA"
             />
           </div>
-          {allReports.length > 0 && (
-            <div className="flex items-center gap-2">
-              <label className="text-[11px] font-semibold text-[var(--text-muted)]">Riwayat Laporan:</label>
+          <div className="flex flex-wrap items-center gap-2">
+            {allReports.length > 0 && (
               <select
                 value={activeReport?.id || ''}
                 onChange={(e) => {
                   setSelectedReportId(e.target.value);
                   setSelectedVisualId(null);
+                  setIndPage(1);
+                  setStrategicInsPage(1);
+                  setGroundedSrcPage(1);
+                  setPillarDetailPage(1);
+                  setAidaPage(1);
                 }}
                 className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)]"
               >
@@ -374,91 +408,106 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   </option>
                 ))}
               </select>
-            </div>
-          )}
-        </div>
-
-        {/* Preset Focus Chips */}
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          {ECONOMIC_FOCUS_PRESETS.map((preset) => {
-            const isSelected = economicFocus === preset.focus;
-            return (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={() => setEconomicFocus(preset.focus)}
-                className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
-                  isSelected
-                    ? 'border-[var(--brand-gold)] bg-[var(--brand-gold)]/15 text-[var(--brand-gold)]'
-                    : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {preset.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Inputs Grid */}
-        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div>
-            <label className="mb-1 block text-[11px] font-bold text-[var(--text-secondary)]">
-              Wilayah Fokus Riset Ekonomi
-            </label>
-            <input
-              type="text"
-              value={regionFocus}
-              onChange={(e) => setRegionFocus(e.target.value)}
-              placeholder="Contoh: Banjarbaru dan Kalimantan Selatan"
-              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--brand-gold)] focus:outline-none"
-            />
-          </div>
-          <div className="md:col-span-2">
-            <label className="mb-1 block text-[11px] font-bold text-[var(--text-secondary)]">
-              Fokus Indikator Ekonomi yang Diteliti
-            </label>
-            <input
-              type="text"
-              value={economicFocus}
-              onChange={(e) => setEconomicFocus(e.target.value)}
-              placeholder="Inflasi, daya beli, UMK daerah, biaya bahan baku, tren jasa reparasi sepatu..."
-              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--brand-gold)] focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <div className="mt-3 flex flex-col gap-3 md:flex-row md:items-end">
-          <div className="flex-1">
-            <label className="mb-1 block text-[11px] font-bold text-[var(--text-secondary)]">
-              Arahan Tambahan Owner (Opsional)
-            </label>
-            <input
-              type="text"
-              value={customBrief}
-              onChange={(e) => setCustomBrief(e.target.value)}
-              placeholder="Contoh: Fokus evaluasi paket bundling Reglue + Deep Clean menghadapi musim hujan dan kenaikan harga lem"
-              className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--brand-gold)] focus:outline-none"
-            />
-          </div>
-          <button
-            type="button"
-            disabled={running}
-            onClick={() => void handleRunEconomicResearch()}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--brand-gold)] px-4 py-2.5 text-xs font-extrabold text-[#101C28] shadow-sm transition-opacity hover:opacity-95 disabled:opacity-60"
-          >
-            {running ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                <span>Meneliti Ekonomi & Menyusun 7P...</span>
-              </>
-            ) : (
-              <>
-                <Sparkles className="h-4 w-4" />
-                <span>Jalankan Riset Ekonomi & Framework 7P AI</span>
-              </>
             )}
-          </button>
+            {activeReport && (
+              <button
+                type="button"
+                onClick={() => setRunnerExpanded((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--brand-gold)]/40 bg-[var(--primary-tint)] px-3 py-1.5 text-xs font-bold text-[var(--brand-gold)]"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{showRunnerForm ? 'Tutup Form Riset' : 'Konfigurasi Riset Baru'}</span>
+                {showRunnerForm ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </button>
+            )}
+          </div>
         </div>
+
+        {showRunnerForm && (
+          <div className="mt-3 border-t border-[var(--divider-subtle)] pt-3">
+            {/* Preset Focus Chips */}
+            <div className="flex flex-wrap gap-1.5">
+              {ECONOMIC_FOCUS_PRESETS.map((preset) => {
+                const isSelected = economicFocus === preset.focus;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => setEconomicFocus(preset.focus)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                      isSelected
+                        ? 'border-[var(--brand-gold)] bg-[var(--brand-gold)]/15 text-[var(--brand-gold)]'
+                        : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Inputs Grid */}
+            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] font-bold text-[var(--text-secondary)]">
+                  Wilayah Fokus Riset Ekonomi
+                </label>
+                <input
+                  type="text"
+                  value={regionFocus}
+                  onChange={(e) => setRegionFocus(e.target.value)}
+                  placeholder="Contoh: Banjarbaru dan Kalimantan Selatan"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--brand-gold)] focus:outline-none"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label className="mb-1 block text-[11px] font-bold text-[var(--text-secondary)]">
+                  Fokus Indikator Ekonomi yang Diteliti
+                </label>
+                <input
+                  type="text"
+                  value={economicFocus}
+                  onChange={(e) => setEconomicFocus(e.target.value)}
+                  placeholder="Inflasi, daya beli, UMK daerah, biaya bahan baku, tren jasa reparasi sepatu..."
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--brand-gold)] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="mt-3 flex flex-col gap-3 md:flex-row md:items-end">
+              <div className="flex-1">
+                <label className="mb-1 block text-[11px] font-bold text-[var(--text-secondary)]">
+                  Arahan Tambahan Owner (Opsional)
+                </label>
+                <input
+                  type="text"
+                  value={customBrief}
+                  onChange={(e) => setCustomBrief(e.target.value)}
+                  placeholder="Contoh: Fokus evaluasi paket bundling Reglue + Deep Clean menghadapi musim hujan dan kenaikan harga lem"
+                  className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--brand-gold)] focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => void handleRunEconomicResearch()}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--brand-gold)] px-4 py-2.5 text-xs font-extrabold text-[#101C28] shadow-sm transition-opacity hover:opacity-95 disabled:opacity-60"
+              >
+                {running ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Meneliti Ekonomi & Menyusun 7P...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    <span>Jalankan Riset Ekonomi & Framework 7P AI</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="mt-3 rounded-xl border border-[var(--error)]/40 bg-[var(--error-bg)] px-3 py-2 text-xs font-semibold text-[var(--error)]">
@@ -555,39 +604,54 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
             </div>
 
             {/* 4 Segmented Inner View Tabs */}
-            <div className="mt-4 flex flex-wrap gap-2 border-t border-[var(--divider-subtle)] pt-3">
-              {[
-                { id: 'EKONOMI' as const, label: '1. Riset Ekonomi & Strategic Insight', icon: TrendingUp },
-                { id: 'FRAMEWORK_7P' as const, label: '2. Framework 7P & Radar Chart', icon: Target },
-                { id: 'STP_SWOT_AIDA' as const, label: '3. STP, SWOT/TOWS & AIDA', icon: Layers },
-                { id: 'VISUAL_AI' as const, label: '4. Diagram, Chart & Infografis AI', icon: ImageIcon },
-              ].map((t) => {
-                const Icon = t.icon;
-                const active = sectionTab === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setSectionTab(t.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition-colors ${
-                      active
-                        ? 'bg-[var(--brand-gold)] text-[#101C28]'
-                        : 'border border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{t.label}</span>
-                  </button>
-                );
-              })}
+            <div className="mt-3 border-t border-[var(--divider-subtle)] pt-3">
+              <CompactTabBar
+                ariaLabel="Tab Riset Ekonomi dan Framework 7P"
+                activeTab={sectionTab}
+                onChange={setSectionTab}
+                tabs={[
+                  { id: 'EKONOMI', label: '1. Riset Ekonomi & Insight', icon: <TrendingUp className="h-3.5 w-3.5" /> },
+                  { id: 'FRAMEWORK_7P', label: '2. Framework 7P & Radar', icon: <Target className="h-3.5 w-3.5" /> },
+                  { id: 'STP_SWOT_AIDA', label: '3. STP, SWOT/TOWS & AIDA', icon: <Layers className="h-3.5 w-3.5" /> },
+                  { id: 'VISUAL_AI', label: '4. Diagram & Infografis AI', icon: <ImageIcon className="h-3.5 w-3.5" /> },
+                ]}
+              />
             </div>
           </ReShoesCard>
 
           {/* SECTION 1: RISET EKONOMI & STRATEGIC INSIGHT */}
-          {sectionTab === 'EKONOMI' && (
-            <div className="space-y-4">
+          {sectionTab === 'EKONOMI' && (() => {
+            const indPageSize = 4;
+            const safeIndPage = Math.min(Math.max(1, indPage), Math.max(1, Math.ceil(activeReport.economicIndicators.length / indPageSize)));
+            const pagedIndicators = activeReport.economicIndicators.slice((safeIndPage - 1) * indPageSize, safeIndPage * indPageSize);
+
+            const sortedStrategic = [...activeReport.strategicInsights].sort((a, b) => b.priorityScore - a.priorityScore);
+            const insPageSize = 4;
+            const safeInsPage = Math.min(Math.max(1, strategicInsPage), Math.max(1, Math.ceil(sortedStrategic.length / insPageSize)));
+            const pagedStrategic = sortedStrategic.slice((safeInsPage - 1) * insPageSize, safeInsPage * insPageSize);
+
+            const srcPageSize = 6;
+            const safeSrcPage = Math.min(Math.max(1, groundedSrcPage), Math.max(1, Math.ceil(activeReport.groundedSources.length / srcPageSize)));
+            const pagedSources = activeReport.groundedSources.slice((safeSrcPage - 1) * srcPageSize, safeSrcPage * srcPageSize);
+
+            return (
+            <div className="space-y-3">
+              <CompactTabBar
+                ariaLabel="Subtab Riset Ekonomi"
+                activeTab={ekonomiSubTab}
+                onChange={setEkonomiSubTab}
+                tabs={[
+                  { id: 'SUMMARY_CHART', label: 'Ringkasan & Grafik Korelasi' },
+                  { id: 'INDICATORS', label: 'Indikator Ekonomi', count: activeReport.economicIndicators.length },
+                  { id: 'STRATEGIC_INSIGHTS', label: 'Strategic Insights', count: sortedStrategic.length },
+                  { id: 'SOURCES', label: 'Referensi Web', count: activeReport.groundedSources.length },
+                ]}
+              />
+
+              {ekonomiSubTab === 'SUMMARY_CHART' && (
+              <div className="space-y-3">
               {/* Executive Summary & Linkage */}
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
                 <ReShoesCard>
                   <SectionHeader
                     title="Ringkasan Riset Ekonomi Terkini"
@@ -712,10 +776,14 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   </svg>
                 </div>
               </ReShoesCard>
+              </div>
+              )}
 
               {/* Economic Indicators Detail Grid */}
+              {ekonomiSubTab === 'INDICATORS' && (
+              <div className="space-y-3">
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {activeReport.economicIndicators.map((ind) => {
+                {pagedIndicators.map((ind) => {
                   const meta = directionMeta(ind.direction);
                   return (
                     <ReShoesCard key={ind.id}>
@@ -748,89 +816,136 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   );
                 })}
               </div>
+              <PaginationBar
+                currentPage={safeIndPage}
+                totalItems={activeReport.economicIndicators.length}
+                pageSize={indPageSize}
+                onPageChange={setIndPage}
+                itemLabel="indikator"
+              />
+              </div>
+              )}
 
               {/* Prioritized Strategic Insights */}
+              {ekonomiSubTab === 'STRATEGIC_INSIGHTS' && (
               <ReShoesCard>
                 <SectionHeader
                   title="Rekomendasi Strategic Insight yang Dapat Diambil"
                   subtitle="Keputusan taktis dan strategis yang disusun berdasarkan pemicu ekonomi dan kondisi operasional aktual"
                 />
-                <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
-                  {[...activeReport.strategicInsights]
-                    .sort((a, b) => b.priorityScore - a.priorityScore)
-                    .map((item) => (
-                      <div
-                        key={item.id}
-                        className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3.5"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="rounded-md bg-[var(--brand-gold)]/15 px-2 py-0.5 text-[10px] font-extrabold text-[var(--brand-gold)]">
-                            {item.horizonLabel}
-                          </span>
-                          <span className="font-mono-num text-[11px] font-extrabold text-[var(--success)]">
-                            Skor Prioritas {item.priorityScore}/100
-                          </span>
-                        </div>
-                        <h4 className="mt-2 text-sm font-extrabold text-[var(--text-primary)]">
-                          {item.title}
-                        </h4>
-                        <div className="mt-1 text-[11px] font-semibold text-[var(--info)]">
-                          Pemicu Ekonomi: {item.economicDriver}
-                        </div>
-                        <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                          {item.strategicRationale}
-                        </p>
-                        <div className="mt-2.5 border-t border-[var(--divider-subtle)] pt-2">
-                          <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                            Aksi Nyata
+                <div className="mt-3 space-y-2.5">
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    {pagedStrategic.map((item) => (
+                        <div
+                          key={item.id}
+                          className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="rounded-md bg-[var(--brand-gold)]/15 px-2 py-0.5 text-[10px] font-extrabold text-[var(--brand-gold)]">
+                              {item.horizonLabel}
+                            </span>
+                            <span className="font-mono-num text-[11px] font-extrabold text-[var(--success)]">
+                              Skor Prioritas {item.priorityScore}/100
+                            </span>
                           </div>
-                          <p className="mt-0.5 text-xs font-medium text-[var(--text-primary)]">
-                            {item.concreteAction}
+                          <h4 className="mt-2 text-sm font-extrabold text-[var(--text-primary)]">
+                            {item.title}
+                          </h4>
+                          <div className="mt-1 text-[11px] font-semibold text-[var(--info)]">
+                            Pemicu Ekonomi: {item.economicDriver}
+                          </div>
+                          <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                            {item.strategicRationale}
                           </p>
-                          <div className="mt-1.5 text-[11px] font-bold text-[var(--brand-gold)]">
-                            Target KPI: {item.expectedImpactMetric}
+                          <div className="mt-2.5 border-t border-[var(--divider-subtle)] pt-2">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                              Aksi Nyata
+                            </div>
+                            <p className="mt-0.5 text-xs font-medium text-[var(--text-primary)]">
+                              {item.concreteAction}
+                            </p>
+                            <div className="mt-1.5 text-[11px] font-bold text-[var(--brand-gold)]">
+                              Target KPI: {item.expectedImpactMetric}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      ))}
+                  </div>
+                  <PaginationBar
+                    currentPage={safeInsPage}
+                    totalItems={sortedStrategic.length}
+                    pageSize={insPageSize}
+                    onPageChange={setStrategicInsPage}
+                    itemLabel="insight"
+                  />
                 </div>
               </ReShoesCard>
+              )}
 
               {/* Grounded Web Sources */}
-              {activeReport.groundedSources.length > 0 && (
-                <ReShoesCard>
-                  <SectionHeader
-                    title="Sumber Referensi Riset Ekonomi Terverifikasi (Web Grounding)"
-                    subtitle="Tautan publik yang diakses oleh mesin riset AI untuk memvalidasi konteks ekonomi makro dan regional"
-                  />
-                  <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                    {activeReport.groundedSources.map((src) => (
-                      <a
-                        key={src.url}
-                        href={src.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-start justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs transition-colors hover:border-[var(--brand-gold)]"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-bold text-[var(--text-primary)]">{src.title}</div>
-                          <div className="mt-0.5 flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                            <Globe className="h-3 w-3 shrink-0" />
-                            <span className="truncate">{src.domain}</span>
+              {ekonomiSubTab === 'SOURCES' && (
+              <ReShoesCard>
+                <SectionHeader
+                  title="Sumber Referensi Riset Ekonomi Terverifikasi (Web Grounding)"
+                  subtitle="Tautan publik yang diakses oleh mesin riset AI untuk memvalidasi konteks ekonomi makro dan regional"
+                />
+                {activeReport.groundedSources.length === 0 ? (
+                  <p className="mt-3 text-xs text-[var(--text-muted)]">Tidak ada referensi web tercatat pada laporan ini.</p>
+                ) : (
+                  <div className="mt-2.5 space-y-2.5">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                      {pagedSources.map((src) => (
+                        <a
+                          key={src.url}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-start justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2.5 text-xs transition-colors hover:border-[var(--brand-gold)]"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-bold text-[var(--text-primary)]">{src.title}</div>
+                            <div className="mt-0.5 flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+                              <Globe className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{src.domain}</span>
+                            </div>
                           </div>
-                        </div>
-                        <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[var(--brand-gold)]" />
-                      </a>
-                    ))}
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[var(--brand-gold)]" />
+                        </a>
+                      ))}
+                    </div>
+                    <PaginationBar
+                      currentPage={safeSrcPage}
+                      totalItems={activeReport.groundedSources.length}
+                      pageSize={srcPageSize}
+                      onPageChange={setGroundedSrcPage}
+                      itemLabel="referensi"
+                    />
                   </div>
-                </ReShoesCard>
+                )}
+              </ReShoesCard>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* SECTION 2: FRAMEWORK 7P MARKETING MIX & RADAR CHART */}
-          {sectionTab === 'FRAMEWORK_7P' && (
-            <div className="space-y-4">
+          {sectionTab === 'FRAMEWORK_7P' && (() => {
+            const pPageSize = 4;
+            const safePPage = Math.min(Math.max(1, pillarDetailPage), Math.max(1, Math.ceil(activeReport.marketingMix7P.length / pPageSize)));
+            const pagedPillars = activeReport.marketingMix7P.slice((safePPage - 1) * pPageSize, safePPage * pPageSize);
+            return (
+            <div className="space-y-3">
+              <CompactTabBar
+                ariaLabel="Subtab Framework 7P"
+                activeTab={frameworkSubTab}
+                onChange={setFrameworkSubTab}
+                tabs={[
+                  { id: 'RADAR', label: 'Radar Chart & Scoreboard 7P' },
+                  { id: 'DETAILS', label: 'Diagnosis & Aksi 7 Pilar', count: activeReport.marketingMix7P.length },
+                ]}
+              />
+
+              {frameworkSubTab === 'RADAR' && (
               <ReShoesCard>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <SectionHeader
@@ -1026,10 +1141,13 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   </div>
                 </div>
               </ReShoesCard>
+              )}
 
               {/* Detailed 7P Cards */}
+              {frameworkSubTab === 'DETAILS' && (
+              <div className="space-y-3">
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {activeReport.marketingMix7P.map((item) => (
+                {pagedPillars.map((item) => (
                   <ReShoesCard key={item.pillar}>
                     <div className="flex items-start justify-between gap-2">
                       <div>
@@ -1061,13 +1179,40 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   </ReShoesCard>
                 ))}
               </div>
+              <PaginationBar
+                currentPage={safePPage}
+                totalItems={activeReport.marketingMix7P.length}
+                pageSize={pPageSize}
+                onPageChange={setPillarDetailPage}
+                itemLabel="pilar"
+              />
+              </div>
+              )}
             </div>
-          )}
+            );
+          })()}
 
           {/* SECTION 3: STP, SWOT/TOWS & AIDA */}
-          {sectionTab === 'STP_SWOT_AIDA' && (
-            <div className="space-y-4">
+          {sectionTab === 'STP_SWOT_AIDA' && (() => {
+            const aidaPageSize = 3;
+            const safeAidaPage = Math.min(Math.max(1, aidaPage), Math.max(1, Math.ceil(activeReport.aidaJourney.length / aidaPageSize)));
+            const aidaStartIdx = (safeAidaPage - 1) * aidaPageSize;
+            const pagedAida = activeReport.aidaJourney.slice(aidaStartIdx, aidaStartIdx + aidaPageSize);
+            return (
+            <div className="space-y-3">
+              <CompactTabBar
+                ariaLabel="Subtab STP SWOT AIDA"
+                activeTab={stpSubTab}
+                onChange={setStpSubTab}
+                tabs={[
+                  { id: 'STP', label: 'Framework STP' },
+                  { id: 'SWOT_TOWS', label: 'SWOT & Matriks TOWS' },
+                  { id: 'AIDA', label: 'AIDA Journey', count: activeReport.aidaJourney.length },
+                ]}
+              />
+
               {/* STP Framework */}
+              {stpSubTab === 'STP' && (
               <ReShoesCard>
                 <SectionHeader
                   title="Framework STP (Segmentation, Targeting, Positioning)"
@@ -1094,8 +1239,10 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   ))}
                 </div>
               </ReShoesCard>
+              )}
 
               {/* SWOT & TOWS */}
+              {stpSubTab === 'SWOT_TOWS' && (
               <ReShoesCard>
                 <SectionHeader
                   title="Analisis SWOT & Matriks Aksi TOWS"
@@ -1142,15 +1289,17 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   ))}
                 </div>
               </ReShoesCard>
+              )}
 
               {/* AIDA Customer Journey */}
+              {stpSubTab === 'AIDA' && (
               <ReShoesCard>
                 <SectionHeader
                   title="Framework AIDA Customer Journey & Retention"
                   subtitle="Diagnosa 5 tahap perjalanan pelanggan dari pertama mengenal ReShoes hingga melakukan repeat order"
                 />
                 <div className="mt-3 space-y-2.5">
-                  {activeReport.aidaJourney.map((stage, idx) => (
+                  {pagedAida.map((stage, idx) => (
                     <div
                       key={stage.stage}
                       className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3.5"
@@ -1158,7 +1307,7 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--brand-gold)] text-[11px] font-extrabold text-[#101C28]">
-                            {idx + 1}
+                            {aidaStartIdx + idx + 1}
                           </span>
                           <span className="text-xs font-extrabold text-[var(--text-primary)]">
                             {stage.stage} · {stage.indonesianLabel}
@@ -1190,15 +1339,36 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                       </div>
                     </div>
                   ))}
+                  <PaginationBar
+                    currentPage={safeAidaPage}
+                    totalItems={activeReport.aidaJourney.length}
+                    pageSize={aidaPageSize}
+                    onPageChange={setAidaPage}
+                    itemLabel="tahap"
+                  />
                 </div>
               </ReShoesCard>
+              )}
             </div>
-          )}
+            );
+          })()}
 
           {/* SECTION 4: VISUALISASI, DIAGRAM, CHART & GENERATOR INFOGRAFIS AI */}
           {sectionTab === 'VISUAL_AI' && (
-            <div className="space-y-4">
+            <div className="space-y-3">
+              <CompactTabBar
+                ariaLabel="Subtab Visualisasi dan Infografis AI"
+                activeTab={visualSubTab}
+                onChange={setVisualSubTab}
+                tabs={[
+                  { id: 'FLOW', label: 'Diagram Alur Strategi' },
+                  { id: 'SCENARIO', label: 'Proyeksi 3 Skenario' },
+                  { id: 'INFOGRAPHIC', label: 'Generator Infografis AI', count: (activeReport.customVisuals ?? []).length },
+                ]}
+              />
+
               {/* 1. AI Strategy Flow Diagram SVG */}
+              {visualSubTab === 'FLOW' && (
               <ReShoesCard>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <SectionHeader
@@ -1325,8 +1495,10 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   </div>
                 )}
               </ReShoesCard>
+              )}
 
               {/* 2. 3-Scenario Growth Projection Chart */}
+              {visualSubTab === 'SCENARIO' && (
               <ReShoesCard>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <SectionHeader
@@ -1425,8 +1597,10 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   );
                 })()}
               </ReShoesCard>
+              )}
 
               {/* 3. On-Demand AI Visual Infographic Generator */}
+              {visualSubTab === 'INFOGRAPHIC' && (
               <ReShoesCard>
                 <SectionHeader
                   title="Generator Gambar Infografis & Chart Strategis oleh AI"
@@ -1653,6 +1827,7 @@ export const MarketingEconomicAndFrameworkPanel: React.FC<{
                   </div>
                 )}
               </ReShoesCard>
+              )}
             </div>
           )}
         </>

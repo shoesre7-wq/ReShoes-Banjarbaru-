@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   KpiMetricCard,
   LiveDeadlineBadge,
@@ -237,7 +238,7 @@ export const PartnersScreen: React.FC = () => {
   }, [printDoc, state.shoes, state.partners, state.paymentTransactions, activeMember]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Mitra B2B / Reseller"
         subtitle="Manajemen mitra tanpa batas, kesepakatan harga khusus per katalog, daftar sepatu mitra, serta cetak Invoice, Nota & Kwitansi."
@@ -264,7 +265,7 @@ export const PartnersScreen: React.FC = () => {
         }
       />
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <KpiMetricCard
           title="Mitra Terdaftar"
           value={String(state.partners.length)}
@@ -296,31 +297,20 @@ export const PartnersScreen: React.FC = () => {
         />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-1 text-xs font-bold">
-          {(
-            [
-              { id: 'PARTNERS', label: `Daftar Mitra (${state.partners.length})` },
-              { id: 'ORDERS', label: `Order Mitra (${partnerOrders.length})` },
-              { id: 'SHOES', label: `Daftar Sepatu Mitra (${partnerShoes.length})` },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`rounded-lg px-3 py-1.5 transition-colors ${
-                tab === t.id
-                  ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+      <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+        <CompactTabBar
+          ariaLabel="Tab mitra B2B"
+          activeTab={tab}
+          onChange={setTab}
+          className="lg:w-auto"
+          tabs={[
+            { id: 'PARTNERS', label: 'Daftar Mitra', count: state.partners.length },
+            { id: 'ORDERS', label: 'Order Mitra', count: partnerOrders.length },
+            { id: 'SHOES', label: 'Sepatu Mitra', count: partnerShoes.length },
+          ]}
+        />
 
-        <div className="relative w-full max-w-xs">
+        <div className="relative w-full lg:max-w-xs">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--text-muted)]" />
           <input
             type="text"

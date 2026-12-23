@@ -24,6 +24,7 @@ import {
   EmptyStateCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ResponsiveDataView,
   type BadgeTone,
 } from '../components/SharedComponents';
@@ -120,6 +121,10 @@ export const HrManagementScreen: React.FC = () => {
   } = useReShoes();
 
   const [tab, setTab] = useState<HrTab>('OVERVIEW');
+  const [gpsPage, setGpsPage] = useState(1);
+  const [leavePage, setLeavePage] = useState(1);
+  const [corrPage, setCorrPage] = useState(1);
+  const [penaltyPage, setPenaltyPage] = useState(1);
   const [monthKey, setMonthKey] = useState(() => formatMonthKey(Date.now()));
   const [dailyDate, setDailyDate] = useState(() => formatDateYmd(Date.now()));
   const [busy, setBusy] = useState(false);
@@ -753,7 +758,13 @@ export const HrManagementScreen: React.FC = () => {
               {gpsFlaggedLogs.length === 0 ? (
                 <EmptyStateCard title="Belum ada log GPS bulan ini" subtitle="Log koordinat akan muncul setiap ada absen masuk." />
               ) : (
-                gpsFlaggedLogs.map((rec) => (
+                <>
+                {(() => {
+                  const pageSize = 6;
+                  const safePage = Math.min(Math.max(1, gpsPage), Math.max(1, Math.ceil(gpsFlaggedLogs.length / pageSize)));
+                  return (
+                    <>
+                      {gpsFlaggedLogs.slice((safePage - 1) * pageSize, safePage * pageSize).map((rec) => (
                   <div
                     key={rec.id}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] p-3 text-xs"
@@ -809,7 +820,18 @@ export const HrManagementScreen: React.FC = () => {
                       )}
                     </div>
                   </div>
-                ))
+                      ))}
+                      <PaginationBar
+                        currentPage={safePage}
+                        totalItems={gpsFlaggedLogs.length}
+                        pageSize={pageSize}
+                        onPageChange={setGpsPage}
+                        itemLabel="log GPS"
+                      />
+                    </>
+                  );
+                })()}
+                </>
               )}
             </div>
           </ReShoesCard>
@@ -1035,8 +1057,13 @@ export const HrManagementScreen: React.FC = () => {
             {(state.attendanceLeaves || []).length === 0 ? (
               <EmptyStateCard title="Belum ada pengajuan izin" subtitle="Semua pengajuan izin/sakit/cuti tim akan tampil di sini." />
             ) : (
+              (() => {
+                const leaves = state.attendanceLeaves || [];
+                const pageSize = 5;
+                const safePage = Math.min(Math.max(1, leavePage), Math.max(1, Math.ceil(leaves.length / pageSize)));
+                return (
               <div className="space-y-2">
-                {(state.attendanceLeaves || []).map((lv) => (
+                {leaves.slice((safePage - 1) * pageSize, safePage * pageSize).map((lv) => (
                   <div key={lv.id} className="rounded-xl border border-[var(--border-default)] p-3 text-xs space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold">
@@ -1071,7 +1098,16 @@ export const HrManagementScreen: React.FC = () => {
                     )}
                   </div>
                 ))}
+                <PaginationBar
+                  currentPage={safePage}
+                  totalItems={leaves.length}
+                  pageSize={pageSize}
+                  onPageChange={setLeavePage}
+                  itemLabel="izin"
+                />
               </div>
+                );
+              })()
             )}
           </ReShoesCard>
 
@@ -1080,8 +1116,13 @@ export const HrManagementScreen: React.FC = () => {
             {(state.attendanceCorrections || []).length === 0 ? (
               <EmptyStateCard title="Belum ada koreksi absensi" subtitle="Pengajuan koreksi staf akan muncul di sini." />
             ) : (
+              (() => {
+                const corrections = state.attendanceCorrections || [];
+                const pageSize = 5;
+                const safePage = Math.min(Math.max(1, corrPage), Math.max(1, Math.ceil(corrections.length / pageSize)));
+                return (
               <div className="space-y-2">
-                {(state.attendanceCorrections || []).map((c) => (
+                {corrections.slice((safePage - 1) * pageSize, safePage * pageSize).map((c) => (
                   <div key={c.id} className="rounded-xl border border-[var(--border-default)] p-3 text-xs space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold">
@@ -1116,7 +1157,16 @@ export const HrManagementScreen: React.FC = () => {
                     )}
                   </div>
                 ))}
+                <PaginationBar
+                  currentPage={safePage}
+                  totalItems={corrections.length}
+                  pageSize={pageSize}
+                  onPageChange={setCorrPage}
+                  itemLabel="koreksi"
+                />
               </div>
+                );
+              })()
             )}
           </ReShoesCard>
         </div>
@@ -1132,8 +1182,13 @@ export const HrManagementScreen: React.FC = () => {
           {(state.attendancePenalties || []).length === 0 ? (
             <EmptyStateCard title="Belum ada denda tercatat" subtitle="Denda keterlambatan atau alpa akan muncul di sini." />
           ) : (
+            (() => {
+              const penalties = state.attendancePenalties || [];
+              const pageSize = 6;
+              const safePage = Math.min(Math.max(1, penaltyPage), Math.max(1, Math.ceil(penalties.length / pageSize)));
+              return (
             <div className="space-y-2">
-              {(state.attendancePenalties || []).map((p) => (
+              {penalties.slice((safePage - 1) * pageSize, safePage * pageSize).map((p) => (
                 <div
                   key={p.id}
                   className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] p-3 text-xs"
@@ -1197,7 +1252,16 @@ export const HrManagementScreen: React.FC = () => {
                   </div>
                 </div>
               ))}
+              <PaginationBar
+                currentPage={safePage}
+                totalItems={penalties.length}
+                pageSize={pageSize}
+                onPageChange={setPenaltyPage}
+                itemLabel="denda"
+              />
             </div>
+              );
+            })()
           )}
         </ReShoesCard>
       )}

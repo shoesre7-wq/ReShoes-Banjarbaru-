@@ -1166,3 +1166,89 @@ test('computeHydratedUpdateDigest aligns with updateFields and hasLegacySchemaDr
   const { createdByUid: _omitted, ...missingCreator } = hydratedDoc;
   assert.equal(hasLegacySchemaDrift(missingCreator, fullMember), true);
 });
+
+test('PhotoRecord Firebase Storage download URLs + metadata match blueprint and reassemble losslessly', () => {
+  const blueprint = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'firebase-blueprint.json'), 'utf8')
+  ) as {
+    entities: {
+      PhotoRecord: { properties: Record<string, unknown> };
+    };
+  };
+  const allowedKeys = new Set(Object.keys(blueprint.entities.PhotoRecord.properties));
+
+  const thumbUrl =
+    'https://firebasestorage.googleapis.com/v0/b/serene-academy-zdrm3.firebasestorage.app/o/workshops%2Freshoes-banjarbaru%2Fphotos%2Fwph_1%2Fthumbnail.webp?alt=media&token=t1';
+  const medUrl =
+    'https://firebasestorage.googleapis.com/v0/b/serene-academy-zdrm3.firebasestorage.app/o/workshops%2Freshoes-banjarbaru%2Fphotos%2Fwph_1%2Fmedium.webp?alt=media&token=t2';
+  const origUrl =
+    'https://firebasestorage.googleapis.com/v0/b/serene-academy-zdrm3.firebasestorage.app/o/workshops%2Freshoes-banjarbaru%2Fphotos%2Fwph_1%2Foriginal.webp?alt=media&token=t3';
+
+  const photoFields = buildPhotoRecordFields(
+    {
+      kind: 'WORK',
+      item: {
+        id: 'wph_1',
+        photoId: 'wph_1',
+        assignmentId: 'asg_1',
+        shoeId: 'shoe_1',
+        shoeCode: 'WO-0001',
+        photoType: 'AFTER',
+        imageDataUrl: medUrl,
+        thumbnailUrl: thumbUrl,
+        mediumUrl: medUrl,
+        originalUrl: origUrl,
+        thumbnailPath: 'workshops/reshoes-banjarbaru/photos/wph_1/thumbnail.webp',
+        mediumPath: 'workshops/reshoes-banjarbaru/photos/wph_1/medium.webp',
+        originalPath: 'workshops/reshoes-banjarbaru/photos/wph_1/original.webp',
+        storageProvider: 'FIREBASE_STORAGE',
+        storageBucket: 'serene-academy-zdrm3.firebasestorage.app',
+        checksumSha256: 'abc123sha256',
+        mimeType: 'image/webp',
+        imageWidth: 1600,
+        imageHeight: 1200,
+        sourcePlatform: 'ANDROID_APK',
+        verifiedAt: 1765000005000,
+        caption: 'Hasil selesai cuci premium',
+        uploadedById: 'acc_tech_1',
+        uploadedByName: 'Budi',
+        fileSizeBytes: 245000,
+        createdAt: 1765000000000,
+      },
+    },
+    'reshoes_main',
+    'uid_tech_1'
+  );
+
+  assert.ok(photoFields);
+  for (const key of Object.keys(photoFields)) {
+    assert.ok(allowedKeys.has(key), `Unexpected PhotoRecord field not in blueprint: ${key}`);
+  }
+  assert.equal(photoFields.storageProvider, 'FIREBASE_STORAGE');
+  assert.equal(photoFields.storageBucket, 'serene-academy-zdrm3.firebasestorage.app');
+  assert.equal(photoFields.imageDataUrl, medUrl);
+  assert.equal(photoFields.thumbnailUrl, thumbUrl);
+  assert.equal(photoFields.mediumUrl, medUrl);
+  assert.equal(photoFields.originalUrl, origUrl);
+  assert.equal(photoFields.checksumSha256, 'abc123sha256');
+  assert.equal(photoFields.sourcePlatform, 'ANDROID_APK');
+
+  const reassembled = reassemblePhotoShards([photoFields]);
+  assert.equal(reassembled.workPhotos.length, 1);
+  assert.equal(reassembled.workPhotos[0].storageProvider, 'FIREBASE_STORAGE');
+  assert.equal(reassembled.workPhotos[0].storageBucket, 'serene-academy-zdrm3.firebasestorage.app');
+  assert.equal(reassembled.workPhotos[0].thumbnailUrl, thumbUrl);
+  assert.equal(reassembled.workPhotos[0].mediumUrl, medUrl);
+  assert.equal(reassembled.workPhotos[0].originalUrl, origUrl);
+  assert.equal(reassembled.workPhotos[0].thumbnailPath, 'workshops/reshoes-banjarbaru/photos/wph_1/thumbnail.webp');
+  assert.equal(reassembled.workPhotos[0].mimeType, 'image/webp');
+  assert.equal(reassembled.workPhotos[0].imageWidth, 1600);
+  assert.equal(reassembled.workPhotos[0].imageHeight, 1200);
+  assert.equal(reassembled.workPhotos[0].sourcePlatform, 'ANDROID_APK');
+  assert.equal(reassembled.workPhotos[0].verifiedAt, 1765000005000);
+
+  const storageRulesText = fs.readFileSync(path.join(REPO_ROOT, 'storage.rules'), 'utf8');
+  assert.ok(storageRulesText.includes('.data.active == true'), 'storage.rules must enforce active staffAccess');
+  assert.ok(storageRulesText.includes('workshops/{workshopId}/photos/{photoId}/{fileName}'));
+});
+

@@ -30,6 +30,7 @@ import {
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   ShoeQrCodeModal,
@@ -187,8 +188,9 @@ export const ProductionQueueScreen: React.FC = () => {
   const [serviceFilter, setServiceFilter] = useState<'ALL' | ServiceCode>('ALL');
   const [search, setSearch] = useState('');
   const queueFilterKey = `${scope}|${serviceFilter}|${search}`;
-  const [shoePagination, setShoePagination] = useState<{ key: string; limit: number }>({ key: '', limit: 25 });
-  const visibleShoeLimit = shoePagination.key === queueFilterKey ? shoePagination.limit : 25;
+  const [shoePagination, setShoePagination] = useState<{ key: string; page: number }>({ key: '', page: 1 });
+  const [shoePageSize, setShoePageSize] = useState(4);
+  const activeShoePage = shoePagination.key === queueFilterKey ? shoePagination.page : 1;
   const [busyAssignmentId, setBusyAssignmentId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -721,7 +723,12 @@ export const ProductionQueueScreen: React.FC = () => {
         />
       ) : (
         <div className="space-y-3">
-          {filteredShoes.slice(0, visibleShoeLimit).map((shoe) => {
+          {(() => {
+            const totalPages = Math.max(1, Math.ceil(filteredShoes.length / shoePageSize));
+            const safePage = Math.min(Math.max(1, activeShoePage), totalPages);
+            const start = (safePage - 1) * shoePageSize;
+            return filteredShoes.slice(start, start + shoePageSize);
+          })().map((shoe) => {
             const order = ordersById.get(shoe.orderId);
             const tasks = assignmentsByShoe.get(shoe.id) ?? [];
             const shoePhotos = (orderPhotosByOrderId.get(shoe.orderId) ?? []).filter(
@@ -1373,22 +1380,18 @@ export const ProductionQueueScreen: React.FC = () => {
               </ReShoesCard>
             );
           })}
-          {filteredShoes.length > visibleShoeLimit && (
-            <div className="pt-1 text-center">
-              <button
-                type="button"
-                onClick={() =>
-                  setShoePagination((prev) => ({
-                    key: queueFilterKey,
-                    limit: (prev.key === queueFilterKey ? prev.limit : 25) + 25,
-                  }))
-                }
-                className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-5 py-2 text-xs font-bold text-[var(--text-primary)] hover:border-[var(--primary)]"
-              >
-                Tampilkan 25 Sepatu Lagi ({filteredShoes.length - visibleShoeLimit} tersisa)
-              </button>
-            </div>
-          )}
+          <PaginationBar
+            currentPage={Math.min(Math.max(1, activeShoePage), Math.max(1, Math.ceil(filteredShoes.length / shoePageSize)))}
+            totalItems={filteredShoes.length}
+            pageSize={shoePageSize}
+            onPageChange={(page) => setShoePagination({ key: queueFilterKey, page })}
+            onPageSizeChange={(size) => {
+              setShoePageSize(size);
+              setShoePagination({ key: queueFilterKey, page: 1 });
+            }}
+            pageSizeOptions={[4, 6, 10, 15, 25]}
+            itemLabel="sepatu"
+          />
         </div>
       )}
 

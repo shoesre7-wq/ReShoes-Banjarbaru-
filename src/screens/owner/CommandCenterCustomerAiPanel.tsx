@@ -13,10 +13,12 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   KpiMetricCard,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   StatusBadge,
 } from '../../components/SharedComponents';
@@ -141,6 +143,12 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
 }) => {
   const [customerTab, setCustomerTab] = useState<'LOYALTY' | 'CLV' | 'FEEDBACK' | 'REFERRAL'>('LOYALTY');
   const [aiTab, setAiTab] = useState<'COPILOT' | 'DEMAND' | 'VISION' | 'EXEC_REPORT'>('COPILOT');
+  const [memberPage, setMemberPage] = useState(1);
+  const [loyaltyTxPage, setLoyaltyTxPage] = useState(1);
+  const [clvPage, setClvPage] = useState(1);
+  const [feedbackPage, setFeedbackPage] = useState(1);
+  const [referralPage, setReferralPage] = useState(1);
+  const [visionPage, setVisionPage] = useState(1);
 
   // Loyalty Point Modal
   const [ptsModalOpen, setPtsModalOpen] = useState(false);
@@ -176,41 +184,49 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
   const [visionBusy, setVisionBusy] = useState(false);
   const [reviewCheckById, setReviewCheckById] = useState<Record<string, { humanVerified: boolean; pricingApproved: boolean; notes: string }>>({});
 
+  const paginateRows = <T,>(items: T[], page: number, size: number) => {
+    const safePage = Math.min(Math.max(1, page), Math.max(1, Math.ceil(items.length / size)));
+    return {
+      safePage,
+      rows: items.slice((safePage - 1) * size, safePage * size),
+    };
+  };
+
   if (section === 'CUSTOMER') {
+    const pagedMemberships = paginateRows(memberships, memberPage, 6);
+    const pagedLoyaltyTx = paginateRows(loyaltyTransactions, loyaltyTxPage, 6);
+    const pagedClv = paginateRows(clvSummary.topCustomers, clvPage, 8);
+    const pagedFeedback = paginateRows(feedbackList, feedbackPage, 5);
+    const pagedReferrals = paginateRows(referrals, referralPage, 6);
+
     return (
-      <div className="space-y-5">
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              { id: 'LOYALTY', label: 'Loyalty & Tier' },
-              { id: 'CLV', label: 'Customer Lifetime Value (CLV)' },
-              { id: 'FEEDBACK', label: 'Feedback & Keluhan', badge: feedbackSummary.negativeAlertsCount },
-              { id: 'REFERRAL', label: 'Referral Program' },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setCustomerTab(t.id)}
-              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors ${
-                customerTab === t.id
-                  ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
-                  : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
-              }`}
-            >
-              <span>{t.label}</span>
-              {'badge' in t && t.badge !== undefined && t.badge > 0 && (
-                <span className="font-mono-num rounded bg-[var(--error-bg)] px-1.5 py-px text-[10px] font-extrabold text-[var(--error)]">
-                  {t.badge}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
+      <div className="space-y-3">
+        <CompactTabBar
+          tabs={[
+            { id: 'LOYALTY', label: 'Loyalty & Tier' },
+            { id: 'CLV', label: 'Customer Lifetime Value (CLV)' },
+            {
+              id: 'FEEDBACK',
+              label: 'Feedback & Keluhan',
+              count: feedbackSummary.negativeAlertsCount > 0 ? feedbackSummary.negativeAlertsCount : undefined,
+            },
+            { id: 'REFERRAL', label: 'Referral Program' },
+          ]}
+          activeTab={customerTab}
+          onChange={(next) => {
+            setCustomerTab(next);
+            setMemberPage(1);
+            setLoyaltyTxPage(1);
+            setClvPage(1);
+            setFeedbackPage(1);
+            setReferralPage(1);
+          }}
+          ariaLabel="Sub-menu customer & loyalty"
+        />
 
         {/* LOYALTY */}
         {customerTab === 'LOYALTY' && (
-          <div className="space-y-4">
+          <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="grid flex-1 grid-cols-2 gap-3 lg:grid-cols-4">
                 <KpiMetricCard title="Total Member" value={`${loyaltySummary.totalMembers}`} subtitle={`VIP ${loyaltySummary.tierDistribution.VIP} • Gold ${loyaltySummary.tierDistribution.GOLD}`} accent="purple" icon={<Award className="h-4 w-4" />} />
@@ -237,8 +253,8 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                 {memberships.length === 0 ? (
                   <p className="text-[var(--text-muted)]">Belum ada member loyalty. Poin bertambah otomatis saat pembayaran POS order lunas/terbayar.</p>
                 ) : (
-                  <div className="max-h-72 space-y-2 overflow-y-auto">
-                    {memberships.map((m) => (
+                  <div className="space-y-2">
+                    {pagedMemberships.rows.map((m) => (
                       <div key={m.customerId} className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2">
                         <div>
                           <div className="flex items-center gap-1.5">
@@ -254,6 +270,15 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                         </div>
                       </div>
                     ))}
+                    {memberships.length > 6 && (
+                      <PaginationBar
+                        currentPage={pagedMemberships.safePage}
+                        totalItems={memberships.length}
+                        pageSize={6}
+                        onPageChange={setMemberPage}
+                        itemLabel="member"
+                      />
+                    )}
                   </div>
                 )}
               </ReShoesCard>
@@ -263,8 +288,8 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                 {loyaltyTransactions.length === 0 ? (
                   <p className="text-[var(--text-muted)]">Belum ada mutasi poin loyalty.</p>
                 ) : (
-                  <div className="max-h-72 space-y-2 overflow-y-auto">
-                    {loyaltyTransactions.slice(0, 25).map((tx) => (
+                  <div className="space-y-2">
+                    {pagedLoyaltyTx.rows.map((tx) => (
                       <div key={tx.id} className="flex items-center justify-between rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2">
                         <div>
                           <div className="font-bold">{tx.notes}</div>
@@ -275,6 +300,15 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                         </span>
                       </div>
                     ))}
+                    {loyaltyTransactions.length > 6 && (
+                      <PaginationBar
+                        currentPage={pagedLoyaltyTx.safePage}
+                        totalItems={loyaltyTransactions.length}
+                        pageSize={6}
+                        onPageChange={setLoyaltyTxPage}
+                        itemLabel="mutasi"
+                      />
+                    )}
                   </div>
                 )}
               </ReShoesCard>
@@ -297,35 +331,46 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
               {clvSummary.topCustomers.length === 0 ? (
                 <p className="text-[var(--text-muted)]">Belum ada data pelanggan tercatat.</p>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-[var(--border-default)] text-left text-[11px] text-[var(--text-muted)]">
-                        <th className="py-2">Pelanggan</th>
-                        <th className="py-2 text-right">Order Lunas</th>
-                        <th className="py-2 text-right">Revenue Hist.</th>
-                        <th className="py-2 text-right">CLV Kontribusi</th>
-                        <th className="py-2 text-right">Retensi</th>
-                        <th className="py-2 text-right">Prediksi 12B</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--divider-subtle)]">
-                      {clvSummary.topCustomers.slice(0, 30).map((row) => (
-                        <tr key={row.customerId}>
-                          <td className="py-2">
-                            <div className="font-bold">{row.customerName}</div>
-                            <div className="text-[10px] text-[var(--text-muted)]">{row.customerCode} • Terakhir {row.daysSinceLastOrder} hr lalu</div>
-                          </td>
-                          <td className="font-mono-num py-2 text-right">{row.paidOrdersCount}</td>
-                          <td className="font-mono-num py-2 text-right">{formatRupiah(row.historicalRevenueRp)}</td>
-                          <td className="font-mono-num py-2 text-right font-bold">{formatRupiah(row.historicalContributionClvRp)}</td>
-                          <td className="font-mono-num py-2 text-right">{row.retentionProbabilityPct}%</td>
-                          <td className="font-mono-num py-2 text-right font-extrabold text-[var(--success)]">{formatRupiah(row.predicted12mClvRp)}</td>
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--border-default)] text-left text-[11px] text-[var(--text-muted)]">
+                          <th className="py-2">Pelanggan</th>
+                          <th className="py-2 text-right">Order Lunas</th>
+                          <th className="py-2 text-right">Revenue Hist.</th>
+                          <th className="py-2 text-right">CLV Kontribusi</th>
+                          <th className="py-2 text-right">Retensi</th>
+                          <th className="py-2 text-right">Prediksi 12B</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--divider-subtle)]">
+                        {pagedClv.rows.map((row) => (
+                          <tr key={row.customerId}>
+                            <td className="py-2">
+                              <div className="font-bold">{row.customerName}</div>
+                              <div className="text-[10px] text-[var(--text-muted)]">{row.customerCode} • Terakhir {row.daysSinceLastOrder} hr lalu</div>
+                            </td>
+                            <td className="font-mono-num py-2 text-right">{row.paidOrdersCount}</td>
+                            <td className="font-mono-num py-2 text-right">{formatRupiah(row.historicalRevenueRp)}</td>
+                            <td className="font-mono-num py-2 text-right font-bold">{formatRupiah(row.historicalContributionClvRp)}</td>
+                            <td className="font-mono-num py-2 text-right">{row.retentionProbabilityPct}%</td>
+                            <td className="font-mono-num py-2 text-right font-extrabold text-[var(--success)]">{formatRupiah(row.predicted12mClvRp)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {clvSummary.topCustomers.length > 8 && (
+                    <PaginationBar
+                      currentPage={pagedClv.safePage}
+                      totalItems={clvSummary.topCustomers.length}
+                      pageSize={8}
+                      onPageChange={setClvPage}
+                      itemLabel="pelanggan"
+                    />
+                  )}
+                </>
               )}
             </ReShoesCard>
           </div>
@@ -358,7 +403,7 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
               <EmptyStateCard icon={<MessageSquare className="h-6 w-6" />} title="Belum Ada Ulasan Pelanggan" subtitle="Catat rating dan keluhan pelanggan pasca order untuk moderasi cepat." />
             ) : (
               <div className="space-y-2.5">
-                {feedbackList.map((fb) => (
+                {pagedFeedback.rows.map((fb) => (
                   <ReShoesCard key={fb.id} className="space-y-2 text-xs">
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
@@ -395,6 +440,15 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                     </div>
                   </ReShoesCard>
                 ))}
+                {feedbackList.length > 5 && (
+                  <PaginationBar
+                    currentPage={pagedFeedback.safePage}
+                    totalItems={feedbackList.length}
+                    pageSize={5}
+                    onPageChange={setFeedbackPage}
+                    itemLabel="ulasan"
+                  />
+                )}
               </div>
             )}
           </div>
@@ -427,7 +481,7 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
               <EmptyStateCard icon={<Gift className="h-6 w-6" />} title="Belum Ada Data Referral" subtitle="Buat kode referral unik pelanggan; sistem menolak self-referral dan mencairkan reward hanya setelah order lunas." />
             ) : (
               <div className="space-y-2.5">
-                {referrals.map((r) => (
+                {pagedReferrals.rows.map((r) => (
                   <ReShoesCard key={r.id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div>
                       <div className="flex items-center gap-1.5">
@@ -463,6 +517,15 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                     </div>
                   </ReShoesCard>
                 ))}
+                {referrals.length > 6 && (
+                  <PaginationBar
+                    currentPage={pagedReferrals.safePage}
+                    totalItems={referrals.length}
+                    pageSize={6}
+                    onPageChange={setReferralPage}
+                    itemLabel="referral"
+                  />
+                )}
               </div>
             )}
           </div>
@@ -635,35 +698,28 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
   }
 
   // SECTION: AI INTELLIGENCE
+  const pagedAssessments = paginateRows(aiAssessments, visionPage, 4);
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap gap-1.5">
-        {(
-          [
-            { id: 'COPILOT', label: 'AI Business Copilot' },
-            { id: 'DEMAND', label: 'AI Demand Forecasting' },
-            { id: 'VISION', label: 'AI Shoe Assessment (Human-Verified)' },
-            { id: 'EXEC_REPORT', label: 'Narasi Eksekutif 8-Bagian' },
-          ] as const
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setAiTab(t.id)}
-            className={`whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors ${
-              aiTab === t.id
-                ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
-                : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+    <div className="space-y-3">
+      <CompactTabBar
+        tabs={[
+          { id: 'COPILOT', label: 'AI Business Copilot' },
+          { id: 'DEMAND', label: 'AI Demand Forecasting' },
+          { id: 'VISION', label: 'AI Shoe Assessment (Human-Verified)' },
+          { id: 'EXEC_REPORT', label: 'Narasi Eksekutif 8-Bagian' },
+        ]}
+        activeTab={aiTab}
+        onChange={(next) => {
+          setAiTab(next);
+          setVisionPage(1);
+        }}
+        ariaLabel="Sub-menu intelijen AI"
+      />
 
       {/* AI COPILOT */}
       {aiTab === 'COPILOT' && (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <ReShoesCard className="space-y-3 text-xs">
             <div className="flex items-center gap-2">
               <BrainCircuit className="h-4 w-4 text-[var(--brand-gold)]" />
@@ -853,7 +909,7 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
             <EmptyStateCard icon={<Camera className="h-6 w-6" />} title="Belum Ada Riwayat Analisa Foto AI" subtitle="Unggah foto kondisi sepatu di atas untuk membuat draf assessment yang dapat diverifikasi." />
           ) : (
             <div className="space-y-3">
-              {aiAssessments.map((asmt) => {
+              {pagedAssessments.rows.map((asmt) => {
                 const draft = reviewCheckById[asmt.id] ?? {
                   humanVerified: asmt.humanVerified,
                   pricingApproved: asmt.pricingApproved,
@@ -941,6 +997,15 @@ export const CommandCenterCustomerAiPanel: React.FC<CustomerAiPanelProps> = ({
                   </ReShoesCard>
                 );
               })}
+              {aiAssessments.length > 4 && (
+                <PaginationBar
+                  currentPage={pagedAssessments.safePage}
+                  totalItems={aiAssessments.length}
+                  pageSize={4}
+                  onPageChange={setVisionPage}
+                  itemLabel="analisa"
+                />
+              )}
             </div>
           )}
         </div>

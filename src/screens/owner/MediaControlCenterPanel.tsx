@@ -11,8 +11,10 @@ import {
   Wrench,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   KpiMetricCard,
   ModalDialog,
+  PaginationBar,
   ReShoesCard,
   ResponsiveSvgChart,
   StatusBadge,
@@ -57,6 +59,11 @@ export const MediaControlCenterPanel: React.FC = () => {
   const [confirmMigrateOpen, setConfirmMigrateOpen] = useState(false);
   const [latestRecon, setLatestRecon] = useState<MediaReconciliationReport | null>(null);
   const [latestMigration, setLatestMigration] = useState<MediaMigrationReport | null>(null);
+  const [innerTab, setInnerTab] = useState<'CHARTS' | 'FAILURES'>('CHARTS');
+  const [failedPage, setFailedPage] = useState(1);
+  const [failedPageSize, setFailedPageSize] = useState(6);
+  const [reconPage, setReconPage] = useState(1);
+  const [migrationPage, setMigrationPage] = useState(1);
 
   const apiUrl = useCallback(
     (path: string) => {
@@ -398,54 +405,112 @@ export const MediaControlCenterPanel: React.FC = () => {
         </div>
       </ReShoesCard>
 
-      {/* Analytics Charts */}
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-        <ReShoesCard className="space-y-2">
-          <ResponsiveSvgChart title="Upload Harian (7 Hari)" data={dailyChartData} type="bar" />
-        </ReShoesCard>
-        <ReShoesCard className="space-y-2">
-          <ResponsiveSvgChart title="Distribusi Ukuran File" data={sizeChartData} type="bar" />
-        </ReShoesCard>
-        <ReShoesCard className="space-y-2">
-          <ResponsiveSvgChart title="Status Upload" data={statusChartData} type="bar" />
-        </ReShoesCard>
-        <ReShoesCard className="space-y-2">
-          <ResponsiveSvgChart title="Sumber Upload (Android APK vs Web)" data={platformChartData} type="bar" />
-        </ReShoesCard>
-      </div>
+      <CompactTabBar
+        ariaLabel="Tab pusat kontrol media"
+        activeTab={innerTab}
+        onChange={setInnerTab}
+        tabs={[
+          { id: 'CHARTS', label: 'Grafik Analitik' },
+          { id: 'FAILURES', label: 'Gagal & Integritas', count: data.recentFailures.length },
+        ]}
+      />
 
-      {/* Failed Uploads with Selective Retry */}
-      {data.recentFailures.length > 0 && (
-        <ReShoesCard className="space-y-2">
-          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--error)]">
-            Daftar Upload Gagal ({data.recentFailures.length})
-          </h4>
-          <div className="space-y-1.5 text-xs">
-            {data.recentFailures.map((f) => (
-              <label
-                key={f.photoId}
-                className="flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--error)]/30 bg-[var(--error-bg)]/40 px-3 py-2"
-              >
-                <div className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={selectedFailedIds.includes(f.photoId)}
-                    onChange={() => toggleSelectFailed(f.photoId)}
-                  />
-                  <div>
-                    <div className="font-mono-num font-bold text-[var(--text-primary)]">
-                      {f.photoId} · {f.stageType} ({f.sourcePlatform})
-                    </div>
-                    <div className="text-[11px] text-[var(--error)]">{f.lastError || 'Gagal tanpa pesan'}</div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <StatusBadge label={f.status} tone={statusTone(f.status)} />
-                  <span className="font-mono-num text-[11px] text-[var(--text-muted)]">Retry {f.retryCount}x</span>
-                </div>
-              </label>
-            ))}
+      {/* Analytics Charts */}
+      {innerTab === 'CHARTS' && (
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <ReShoesCard className="space-y-2 p-3">
+            <ResponsiveSvgChart title="Upload Harian (7 Hari)" data={dailyChartData} type="bar" />
+          </ReShoesCard>
+          <ReShoesCard className="space-y-2 p-3">
+            <ResponsiveSvgChart title="Distribusi Ukuran File" data={sizeChartData} type="bar" />
+          </ReShoesCard>
+          <ReShoesCard className="space-y-2 p-3">
+            <ResponsiveSvgChart title="Status Upload" data={statusChartData} type="bar" />
+          </ReShoesCard>
+          <ReShoesCard className="space-y-2 p-3">
+            <ResponsiveSvgChart title="Sumber Upload (Android APK vs Web)" data={platformChartData} type="bar" />
+          </ReShoesCard>
+        </div>
+      )}
+
+      {/* Failed Uploads with Selective Retry & Pagination */}
+      {innerTab === 'FAILURES' && (
+        <ReShoesCard className="space-y-2.5 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+              Daftar Upload Gagal ({data.recentFailures.length})
+            </h4>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              {latestRecon && (
+                <button
+                  type="button"
+                  onClick={() => setReconModalOpen(true)}
+                  className="font-semibold text-[var(--primary)] hover:underline"
+                >
+                  Lihat Hasil Rekonsiliasi ({latestRecon.issues.length})
+                </button>
+              )}
+              {latestMigration && (
+                <button
+                  type="button"
+                  onClick={() => setMigrationModalOpen(true)}
+                  className="font-semibold text-[var(--primary)] hover:underline"
+                >
+                  Lihat Laporan Migrasi
+                </button>
+              )}
+            </div>
           </div>
+          {data.recentFailures.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-default)] py-6 text-xs text-[var(--success)]">
+              <CheckCircle2 className="h-4 w-4" />
+              Tidak ada upload foto yang gagal saat ini.
+            </div>
+          ) : (() => {
+            const safeTotalPages = Math.max(1, Math.ceil(data.recentFailures.length / failedPageSize));
+            const safePage = Math.min(Math.max(1, failedPage), safeTotalPages);
+            const start = (safePage - 1) * failedPageSize;
+            const visibleFailures = data.recentFailures.slice(start, start + failedPageSize);
+            return (
+              <div className="space-y-2">
+                <div className="space-y-1.5 text-xs">
+                  {visibleFailures.map((f) => (
+                    <label
+                      key={f.photoId}
+                      className="flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--error)]/30 bg-[var(--error-bg)]/40 px-3 py-1.5"
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={selectedFailedIds.includes(f.photoId)}
+                          onChange={() => toggleSelectFailed(f.photoId)}
+                        />
+                        <div>
+                          <div className="font-mono-num font-bold text-[var(--text-primary)]">
+                            {f.photoId} · {f.stageType} ({f.sourcePlatform})
+                          </div>
+                          <div className="text-[11px] text-[var(--error)]">{f.lastError || 'Gagal tanpa pesan'}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <StatusBadge label={f.status} tone={statusTone(f.status)} />
+                        <span className="font-mono-num text-[11px] text-[var(--text-muted)]">Retry {f.retryCount}x</span>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+                <PaginationBar
+                  currentPage={safePage}
+                  totalItems={data.recentFailures.length}
+                  pageSize={failedPageSize}
+                  onPageChange={setFailedPage}
+                  onPageSizeChange={setFailedPageSize}
+                  pageSizeOptions={[6, 10, 20]}
+                  itemLabel="gagal"
+                />
+              </div>
+            );
+          })()}
         </ReShoesCard>
       )}
 
@@ -483,24 +548,42 @@ export const MediaControlCenterPanel: React.FC = () => {
                 Tidak ada masalah integritas media ditemukan.
               </div>
             ) : (
-              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
-                {latestRecon.issues.slice(0, 60).map((issue, idx) => (
-                  <div
-                    key={`${issue.issueType}_${issue.photoId}_${idx}`}
-                    className="rounded-lg border border-[var(--divider-subtle)] p-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono-num font-bold text-[var(--text-primary)]">{issue.photoId}</span>
-                      <StatusBadge
-                        label={issue.issueType}
-                        tone={issue.severity === 'HIGH' ? 'error' : issue.severity === 'MEDIUM' ? 'warning' : 'neutral'}
-                      />
+              (() => {
+                const pageSize = 6;
+                const safeReconPage = Math.min(Math.max(1, reconPage), Math.max(1, Math.ceil(latestRecon.issues.length / pageSize)));
+                const visibleIssues = latestRecon.issues.slice((safeReconPage - 1) * pageSize, safeReconPage * pageSize);
+                return (
+                  <div className="space-y-2">
+                    <div className="space-y-1.5">
+                      {visibleIssues.map((issue, idx) => (
+                        <div
+                          key={`${issue.issueType}_${issue.photoId}_${idx}`}
+                          className="rounded-lg border border-[var(--divider-subtle)] p-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono-num font-bold text-[var(--text-primary)]">{issue.photoId}</span>
+                            <StatusBadge
+                              label={issue.issueType}
+                              tone={issue.severity === 'HIGH' ? 'error' : issue.severity === 'MEDIUM' ? 'warning' : 'neutral'}
+                            />
+                          </div>
+                          <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{issue.detail}</p>
+                          <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">Saran: {issue.recommendedAction}</p>
+                        </div>
+                      ))}
                     </div>
-                    <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{issue.detail}</p>
-                    <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">Saran: {issue.recommendedAction}</p>
+                    {latestRecon.issues.length > pageSize && (
+                      <PaginationBar
+                        currentPage={safeReconPage}
+                        totalItems={latestRecon.issues.length}
+                        pageSize={pageSize}
+                        onPageChange={setReconPage}
+                        itemLabel="temuan"
+                      />
+                    )}
                   </div>
-                ))}
-              </div>
+                );
+              })()
             )}
           </div>
         )}
@@ -534,29 +617,47 @@ export const MediaControlCenterPanel: React.FC = () => {
                 <div className="font-mono-num text-sm font-bold text-[var(--error)]">{latestMigration.missingSourceCount}</div>
               </div>
             </div>
-            <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
-              {latestMigration.items.slice(0, 60).map((item) => (
-                <div
-                  key={`${item.entityKind}_${item.photoId}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--divider-subtle)] px-2.5 py-1.5"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono-num truncate font-semibold text-[var(--text-primary)]">{item.photoId}</div>
-                    <div className="text-[10px] text-[var(--text-muted)]">{item.reason}</div>
+            {(() => {
+              const pageSize = 6;
+              const safeMigPage = Math.min(Math.max(1, migrationPage), Math.max(1, Math.ceil(latestMigration.items.length / pageSize)));
+              const visibleItems = latestMigration.items.slice((safeMigPage - 1) * pageSize, safeMigPage * pageSize);
+              return (
+                <div className="space-y-2">
+                  <div className="space-y-1">
+                    {visibleItems.map((item) => (
+                      <div
+                        key={`${item.entityKind}_${item.photoId}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--divider-subtle)] px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono-num truncate font-semibold text-[var(--text-primary)]">{item.photoId}</div>
+                          <div className="text-[10px] text-[var(--text-muted)]">{item.reason}</div>
+                        </div>
+                        <StatusBadge
+                          label={item.status}
+                          tone={
+                            item.status === 'MIGRATED'
+                              ? 'success'
+                              : item.status === 'MISSING_SOURCE' || item.status === 'FAILED'
+                                ? 'error'
+                                : 'warning'
+                          }
+                        />
+                      </div>
+                    ))}
                   </div>
-                  <StatusBadge
-                    label={item.status}
-                    tone={
-                      item.status === 'MIGRATED'
-                        ? 'success'
-                        : item.status === 'MISSING_SOURCE' || item.status === 'FAILED'
-                          ? 'error'
-                          : 'warning'
-                    }
-                  />
+                  {latestMigration.items.length > pageSize && (
+                    <PaginationBar
+                      currentPage={safeMigPage}
+                      totalItems={latestMigration.items.length}
+                      pageSize={pageSize}
+                      onPageChange={setMigrationPage}
+                      itemLabel="aset"
+                    />
+                  )}
                 </div>
-              ))}
-            </div>
+              );
+            })()}
             {latestMigration.dryRun && latestMigration.pendingCount > 0 && (
               <div className="flex justify-end gap-2">
                 <button

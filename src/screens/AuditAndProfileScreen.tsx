@@ -21,9 +21,11 @@ import {
   UserPlus,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   FilterChipRow,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   ResponsiveDataView,
   SectionHeader,
@@ -109,6 +111,10 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
   const [testingConn, setTestingConn] = useState(false);
   const [connTestResult, setConnTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [activeTab, setActiveTab] = useState<'PROFILE' | 'ACCOUNTS' | 'SYNC_BACKUP' | 'AUDIT'>('PROFILE');
+  const [syncSubTab, setSyncSubTab] = useState<'BACKUP' | 'CLOUD' | 'PHOTOS' | 'SUPABASE'>('BACKUP');
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditPageSize, setAuditPageSize] = useState(8);
 
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -909,13 +915,28 @@ export const AuditAndProfileScreen: React.FC = () => {
   ];
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Akun, Tampilan & Jejak Audit"
-        subtitle={`Kelola profil sesi aktif, tema ReShoes Banjarbaru, slot akun email (maks. ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS}), kebijakan SLA, & jejak audit permanen.`}
+        subtitle={`Kelola profil sesi aktif, tema ReShoes Banjarbaru, slot akun email (maks. ${WORKSHOP_CLOUD_CONSTANTS.MAX_ACTIVE_ACCOUNTS}), sinkronisasi, & jejak audit.`}
+      />
+
+      <CompactTabBar
+        ariaLabel="Tab akun dan audit"
+        activeTab={activeTab}
+        onChange={setActiveTab}
+        tabs={[
+          { id: 'PROFILE', label: 'Profil & Tema', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+          ...(isManager
+            ? [{ id: 'ACCOUNTS' as const, label: 'Akun & Setelan', count: activeAccountCount, icon: <Settings className="h-3.5 w-3.5" /> }]
+            : []),
+          { id: 'SYNC_BACKUP', label: 'Server & Backup', icon: <Database className="h-3.5 w-3.5" /> },
+          { id: 'AUDIT', label: 'Log Audit', count: filteredAuditLogs.length, icon: <History className="h-3.5 w-3.5" /> },
+        ]}
       />
 
       {/* Profile + Appearance */}
+      {activeTab === 'PROFILE' && (
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <ReShoesCard className="flex flex-col justify-between gap-4">
           <div className="flex items-start justify-between gap-3">
@@ -984,9 +1005,10 @@ export const AuditAndProfileScreen: React.FC = () => {
           </div>
         </ReShoesCard>
       </div>
+      )}
 
       {/* Owner 6-Slot Workshop Members + Settings */}
-      {isManager && (
+      {activeTab === 'ACCOUNTS' && isManager && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <ReShoesCard className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1274,7 +1296,25 @@ export const AuditAndProfileScreen: React.FC = () => {
         </div>
       )}
 
-      {/* About App Card */}
+      {activeTab === 'SYNC_BACKUP' && (
+        <div className="space-y-3">
+          <CompactTabBar
+            ariaLabel="Sub-tab sinkronisasi dan backup"
+            activeTab={syncSubTab}
+            onChange={setSyncSubTab}
+            tabs={[
+              { id: 'BACKUP', label: 'Backup & Restore' },
+              { id: 'CLOUD', label: 'Cloud, Drive & APK' },
+              {
+                id: 'PHOTOS',
+                label: 'Inventaris Foto',
+                count: dbInfo?.photoInventory?.totalPhotosCount,
+              },
+              { id: 'SUPABASE', label: 'Supabase & Reset' },
+            ]}
+          />
+
+      {syncSubTab === 'BACKUP' && (
       <ReShoesCard className="flex flex-wrap items-center justify-between gap-3 text-xs">
         <div>
           <div className="text-sm font-extrabold">Tentang Aplikasi — ReShoes Banjarbaru</div>
@@ -1297,8 +1337,9 @@ export const AuditAndProfileScreen: React.FC = () => {
           </div>
         </div>
       </ReShoesCard>
+      )}
 
-      {(() => {
+      {syncSubTab === 'CLOUD' && (() => {
         const canonicalServer = defaultApkServerUrl.replace(/\/+$/, '');
         const activeHost = (
           serverUrl || (typeof window !== 'undefined' ? window.location.origin : '')
@@ -1377,7 +1418,7 @@ export const AuditAndProfileScreen: React.FC = () => {
         );
       })()}
 
-      {isStandaloneApp && (
+      {syncSubTab === 'CLOUD' && isStandaloneApp && (
         <ReShoesCard className="space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1489,7 +1530,8 @@ export const AuditAndProfileScreen: React.FC = () => {
       )}
 
       {/* Database Persistence, Synchronization, Backup & Restore (All Roles) */}
-      <div className="space-y-4">
+      {(syncSubTab === 'BACKUP' || syncSubTab === 'PHOTOS') && (
+      <div className="space-y-3">
         <ReShoesCard className="space-y-3 text-xs">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -1520,7 +1562,7 @@ export const AuditAndProfileScreen: React.FC = () => {
               </button>
             </div>
 
-            {dbInfo && (
+            {syncSubTab === 'BACKUP' && dbInfo && (
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                 <div className="rounded-xl bg-[var(--surface-secondary)] p-2.5">
                   <div className="text-[10px] text-[var(--text-muted)]">Order Tersimpan</div>
@@ -1550,6 +1592,7 @@ export const AuditAndProfileScreen: React.FC = () => {
             )}
 
             {/* 1-Klik Backup Semua Data, Foto, Settingan & Preferensi */}
+            {syncSubTab === 'BACKUP' && (
             <div className="space-y-3 rounded-2xl border border-[var(--primary)]/25 bg-[var(--primary-tint)]/35 p-3.5 dark:bg-[var(--surface-secondary)]">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="space-y-0.5">
@@ -1633,8 +1676,10 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </button>
               </div>
             </div>
+            )}
 
             {/* Settingan Backup & Semua Foto (Tanpa Terkecuali) */}
+            {syncSubTab === 'PHOTOS' && (
             <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
               <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1853,8 +1898,16 @@ export const AuditAndProfileScreen: React.FC = () => {
                 </div>
               </div>
             </div>
+            )}
 
-            <div className="space-y-3 border-t border-[var(--divider-subtle)] pt-3">
+          </ReShoesCard>
+      </div>
+      )}
+
+      {(syncSubTab === 'CLOUD' || syncSubTab === 'BACKUP' || syncSubTab === 'SUPABASE') && (
+        <ReShoesCard className="space-y-3 text-xs">
+            {syncSubTab === 'CLOUD' && (
+            <div className="space-y-3">
               {/* Local IndexedDB Temporary Staging -> Push to Google Drive -> Sync Pipeline */}
               <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1987,7 +2040,7 @@ export const AuditAndProfileScreen: React.FC = () => {
 
                 {isNativeApkWebView() && !driveStagingStatus.driveConnected && (
                   <div className="rounded-lg border border-[var(--success)]/35 bg-[var(--success-bg)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
-                    <strong className="text-[var(--success)]">Sinkronisasi APK sudah otomatis tanpa klik:</strong> setiap order, sepatu, dan foto otomatis tersimpan ke <strong>Server Utama &amp; Cloud Firestore</strong> di latar belakang. Otorisasi Google Drive hanya dibutuhkan <em>opsional</em> untuk backup file langsung ke akun Drive pribadi (Google melarang otorisasi tersembunyi di dalam WebView APK).
+                    <strong className="text-[var(--success)]">Sinkronisasi APK sudah otomatis tanpa klik:</strong> setiap file foto otomatis diunggah ke <strong>Cloud Storage for Firebase</strong>, lalu URL unduhan &amp; metadatanya disimpan di <strong>Cloud Firestore</strong> bersama data order dan sepatu. Otorisasi Google Drive hanya dibutuhkan <em>opsional</em> untuk backup arsip manual.
                   </div>
                 )}
 
@@ -2171,8 +2224,10 @@ export const AuditAndProfileScreen: React.FC = () => {
                     </div>
                   </div>
                 </div>
+            </div>
+            )}
 
-                {/* Supabase Pre-Update Cloud Backup Block */}
+            {syncSubTab === 'SUPABASE' && (
                 <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="space-y-0.5">
@@ -2313,19 +2368,14 @@ export const AuditAndProfileScreen: React.FC = () => {
                     ))}
                   </div>
                 </div>
+            )}
 
+            {syncSubTab === 'BACKUP' && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-[var(--text-muted)]">
                     Opsi cadangan lokal &amp; Google Drive: checkpoint server, unduh `.json`, atau simpan ke Drive.
                   </span>
                   <div className="flex flex-wrap gap-2">
-                    <input
-                      ref={restoreInputRef}
-                      type="file"
-                      accept="application/json,.json"
-                      onChange={(e) => void handleSelectRestoreFile(e)}
-                      className="hidden"
-                    />
                     <button
                       type="button"
                       onClick={() => void handleCreateCheckpoint()}
@@ -2369,10 +2419,20 @@ export const AuditAndProfileScreen: React.FC = () => {
                     </button>
                   </div>
                 </div>
-              </div>
-          </ReShoesCard>
+            )}
+        </ReShoesCard>
+      )}
 
-          {isOwner && (
+      {/* Always-mounted hidden restore file input so both 1-klik Backup and Opsi Lokal work cleanly */}
+      <input
+        ref={restoreInputRef}
+        type="file"
+        accept="application/json,.json"
+        onChange={(e) => void handleSelectRestoreFile(e)}
+        className="hidden"
+      />
+
+          {syncSubTab === 'SUPABASE' && isOwner && (
             <ReShoesCard className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-start gap-3">
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--error-bg)] text-[var(--error)]">
@@ -2397,11 +2457,13 @@ export const AuditAndProfileScreen: React.FC = () => {
               </div>
             </ReShoesCard>
           )}
-      </div>
+        </div>
+      )}
 
-      {/* Audit Log Feed */}
+      {/* Audit Log Feed (Compact + Paginated) */}
+      {activeTab === 'AUDIT' && (
       <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <History className="h-4 w-4 text-[var(--text-muted)]" />
             <h3 className="text-sm font-extrabold">Jejak Audit Sistem ({filteredAuditLogs.length})</h3>
@@ -2409,7 +2471,10 @@ export const AuditAndProfileScreen: React.FC = () => {
           <input
             type="text"
             value={auditQuery}
-            onChange={(e) => setAuditQuery(e.target.value)}
+            onChange={(e) => {
+              setAuditQuery(e.target.value);
+              setAuditPage(1);
+            }}
             placeholder="Cari aktor, aksi, detail..."
             className="w-64 max-w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs"
           />
@@ -2424,31 +2489,55 @@ export const AuditAndProfileScreen: React.FC = () => {
             { value: 'SYSTEM', label: 'Akun & Arsip' },
           ]}
           selected={auditFilter}
-          onSelect={setAuditFilter}
+          onSelect={(val) => {
+            setAuditFilter(val);
+            setAuditPage(1);
+          }}
         />
 
-        <ResponsiveDataView
-          data={filteredAuditLogs.slice(0, 120)}
-          columns={auditColumns}
-          emptyState={
-            <ReShoesCard>
-              <p className="text-center text-xs text-[var(--text-muted)]">Belum ada aktivitas audit yang tercatat.</p>
-            </ReShoesCard>
-          }
-          renderMobileCard={(r) => (
-            <ReShoesCard className="space-y-1.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <StatusBadge label={r.action} tone="info" />
-                <span className="font-mono-num text-[11px] text-[var(--text-muted)]">{formatDateTime(r.createdAt)}</span>
-              </div>
-              <div className="font-bold">
-                {r.actorName} ({APP_ROLE_LABELS[r.actorRole]})
-              </div>
-              <p className="text-[var(--text-secondary)]">{r.details}</p>
-            </ReShoesCard>
-          )}
-        />
+        {(() => {
+          const totalPages = Math.max(1, Math.ceil(filteredAuditLogs.length / auditPageSize));
+          const safePage = Math.min(Math.max(1, auditPage), totalPages);
+          const start = (safePage - 1) * auditPageSize;
+          const pageRows = filteredAuditLogs.slice(start, start + auditPageSize);
+          return (
+            <div className="space-y-2.5">
+              <ResponsiveDataView
+                data={pageRows}
+                columns={auditColumns}
+                paginate={false}
+                emptyState={
+                  <ReShoesCard>
+                    <p className="text-center text-xs text-[var(--text-muted)]">Belum ada aktivitas audit yang tercatat.</p>
+                  </ReShoesCard>
+                }
+                renderMobileCard={(r) => (
+                  <ReShoesCard className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <StatusBadge label={r.action} tone="info" />
+                      <span className="font-mono-num text-[11px] text-[var(--text-muted)]">{formatDateTime(r.createdAt)}</span>
+                    </div>
+                    <div className="font-bold">
+                      {r.actorName} ({APP_ROLE_LABELS[r.actorRole]})
+                    </div>
+                    <p className="text-[var(--text-secondary)]">{r.details}</p>
+                  </ReShoesCard>
+                )}
+              />
+              <PaginationBar
+                currentPage={safePage}
+                totalItems={filteredAuditLogs.length}
+                pageSize={auditPageSize}
+                onPageChange={setAuditPage}
+                onPageSizeChange={setAuditPageSize}
+                pageSizeOptions={[6, 8, 15, 30]}
+                itemLabel="log audit"
+              />
+            </div>
+          );
+        })()}
       </div>
+      )}
 
       {/* Invite Member via Email Modal */}
       <ModalDialog

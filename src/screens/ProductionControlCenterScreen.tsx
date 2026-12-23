@@ -20,11 +20,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  CompactTabBar,
   EmptyStateCard,
   KpiMetricCard,
   LiveDeadlineBadge,
   ModalDialog,
   NumericInput,
+  PaginationBar,
   ReShoesCard,
   SectionHeader,
   StatusBadge,
@@ -100,6 +102,13 @@ export const ProductionControlCenterScreen: React.FC = () => {
 
   const [subSection, setSubSection] = useState<SubSection>('QUEUE');
   const [activeTab, setActiveTab] = useState<ControlTab>('ALL_ORDERS');
+  const [showKpiDetails, setShowKpiDetails] = useState(false);
+  const [orderPage, setOrderPage] = useState(1);
+  const [stagePage, setStagePage] = useState(1);
+  const [techPage, setTechPage] = useState(1);
+  const [overridePage, setOverridePage] = useState(1);
+  const [auditLogPage, setAuditLogPage] = useState(1);
+  const [techHistoryPage, setTechHistoryPage] = useState(1);
   const [dateFilter, setDateFilter] = useState<string>('');
   const [serviceFilter, setServiceFilter] = useState<'ALL' | ServiceCode>('ALL');
   const [techFilter, setTechFilter] = useState<string>('ALL');
@@ -373,94 +382,151 @@ export const ProductionControlCenterScreen: React.FC = () => {
 
   const canApproveHold = isOwner || isAdmin;
 
+  const orderPageSize = 3;
+  const orderTotalPages = Math.max(1, Math.ceil(allOrderShoesFiltered.length / orderPageSize));
+  const safeOrderPage = Math.min(Math.max(1, orderPage), orderTotalPages);
+  const pagedAllOrderShoes = allOrderShoesFiltered.slice(
+    (safeOrderPage - 1) * orderPageSize,
+    safeOrderPage * orderPageSize
+  );
+
+  const stagePageSize = 4;
+  const stageTotalPages = Math.max(1, Math.ceil(stageTabRows.length / stagePageSize));
+  const safeStagePage = Math.min(Math.max(1, stagePage), stageTotalPages);
+  const pagedStageTabRows = stageTabRows.slice(
+    (safeStagePage - 1) * stagePageSize,
+    safeStagePage * stagePageSize
+  );
+
+  const techPageSize = 4;
+  const techTotalPages = Math.max(1, Math.ceil(technicianStats.length / techPageSize));
+  const safeTechPage = Math.min(Math.max(1, techPage), techTotalPages);
+  const pagedTechnicianStats = technicianStats.slice(
+    (safeTechPage - 1) * techPageSize,
+    safeTechPage * techPageSize
+  );
+
+  const overridePageSize = 4;
+  const overrideTotalPages = Math.max(1, Math.ceil(state.queueOverrides.length / overridePageSize));
+  const safeOverridePage = Math.min(Math.max(1, overridePage), overrideTotalPages);
+  const pagedOverrides = state.queueOverrides.slice(
+    (safeOverridePage - 1) * overridePageSize,
+    safeOverridePage * overridePageSize
+  );
+
+  const auditLogPageSize = 4;
+  const auditLogTotalPages = Math.max(1, Math.ceil(state.productionAuditLogs.length / auditLogPageSize));
+  const safeAuditLogPage = Math.min(Math.max(1, auditLogPage), auditLogTotalPages);
+  const pagedProductionAuditLogs = state.productionAuditLogs.slice(
+    (safeAuditLogPage - 1) * auditLogPageSize,
+    safeAuditLogPage * auditLogPageSize
+  );
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SectionHeader
         title="Production Control Center"
-        subtitle="Pusat kendali antrean (batas 5 pasang terbuka per tahap), warna urgensi deadline, override supervisor & audit log"
+        subtitle="Kendali antrean FIFO (5 pasang per tahap), SLA, override supervisor & audit log"
         action={
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowKpiDetails((v) => !v)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
+            >
+              <Bell className="h-3.5 w-3.5 text-[var(--primary)]" />
+              {showKpiDetails ? 'Tutup KPI & Waiting' : 'Detail KPI & Waiting'}
+            </button>
             <button
               type="button"
               onClick={() => void scanOverdueAlerts()}
               className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
             >
               <Clock className="h-3.5 w-3.5" />
-              Pindai Overdue & Pengingat
+              Pindai Overdue
             </button>
-            <div className="inline-flex rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] p-0.5">
-              {(
-                [
-                  { id: 'QUEUE', label: 'Monitor Antrean', icon: <Layers className="h-3.5 w-3.5" /> },
-                  { id: 'TECHNICIANS', label: 'Monitor Teknisi', icon: <Users className="h-3.5 w-3.5" /> },
-                  { id: 'AUDIT', label: 'Audit & Override', icon: <History className="h-3.5 w-3.5" /> },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSubSection(item.id)}
-                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-bold ${
-                    subSection === item.id
-                      ? 'bg-[var(--primary)] text-[var(--text-inverted)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
-                </button>
-              ))}
-            </div>
           </div>
         }
       />
 
-      {/* 8 Summary KPIs */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <KpiMetricCard title="Order Masuk" value={String(kpi.totalOrdersIn)} subtitle="Order aktif workshop" accent="neutral" />
-        <KpiMetricCard title="Antrean Aktif" value={String(kpi.totalActiveShoes)} subtitle="WO belum selesai" accent="info" />
-        <KpiMetricCard title="Waiting" value={String(kpi.totalWaiting)} subtitle="Menunggu giliran tahap" accent="purple" />
-        <KpiMetricCard title="In Progress / QC" value={String(kpi.totalInProgress)} subtitle="Sedang dikerjakan & QC" accent="warning" />
-        <KpiMetricCard title="Completed" value={String(kpi.totalCompleted)} subtitle="Work Order tuntas" accent="success" />
-        <KpiMetricCard title="Blocked / Hold" value={String(kpi.totalBlocked)} subtitle="Order ditahan supervisor" accent="error" />
-        <KpiMetricCard title="Rework" value={String(kpi.totalRework)} subtitle="Perlu perbaikan ulang" accent="error" />
-        <KpiMetricCard title="Overdue" value={String(kpi.totalOverdue)} subtitle="Melewati estimasi deadline" accent={kpi.totalOverdue > 0 ? 'error' : 'neutral'} />
+      {/* Compact Live KPI Summary Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge label={`Order: ${kpi.totalOrdersIn}`} tone="neutral" />
+          <StatusBadge label={`Aktif: ${kpi.totalActiveShoes}`} tone="info" />
+          <StatusBadge label={`Waiting: ${kpi.totalWaiting}`} tone="purple" />
+          <StatusBadge label={`Proses/QC: ${kpi.totalInProgress}`} tone="warning" />
+          <StatusBadge label={`Selesai: ${kpi.totalCompleted}`} tone="success" />
+          {kpi.totalBlocked > 0 && <StatusBadge label={`Hold: ${kpi.totalBlocked}`} tone="error" />}
+          {kpi.totalRework > 0 && <StatusBadge label={`Rework: ${kpi.totalRework}`} tone="error" />}
+          {kpi.totalOverdue > 0 && <StatusBadge label={`Overdue: ${kpi.totalOverdue}`} tone="error" />}
+        </div>
+        <StatusBadge
+          label={state.settings.slaIncludeHoldTime ? 'SLA: Hold Dihitung' : 'SLA: Hold Dijeda'}
+          tone={state.settings.slaIncludeHoldTime ? 'warning' : 'info'}
+        />
       </div>
 
-      {/* SLA Hold Policy + Waiting Bubbles */}
-      <ReShoesCard className="space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-bold">
-            <Bell className="h-4 w-4 text-[var(--primary)]" />
-            <span>Bubble Waiting List per Tahap</span>
+      <CompactTabBar
+        ariaLabel="Mode monitoring produksi"
+        tabs={[
+          { id: 'QUEUE', label: 'Monitor Antrean', icon: <Layers className="h-3.5 w-3.5" /> },
+          { id: 'TECHNICIANS', label: 'Monitor Teknisi', count: technicianStats.length, icon: <Users className="h-3.5 w-3.5" /> },
+          { id: 'AUDIT', label: 'Audit & Override', count: state.productionAuditLogs.length, icon: <History className="h-3.5 w-3.5" /> },
+        ]}
+        activeTab={subSection}
+        onChange={setSubSection}
+      />
+
+      {/* Collapsible 8 Summary KPIs + Waiting Bubbles */}
+      {showKpiDetails && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <KpiMetricCard title="Order Masuk" value={String(kpi.totalOrdersIn)} subtitle="Order aktif workshop" accent="neutral" />
+            <KpiMetricCard title="Antrean Aktif" value={String(kpi.totalActiveShoes)} subtitle="WO belum selesai" accent="info" />
+            <KpiMetricCard title="Waiting" value={String(kpi.totalWaiting)} subtitle="Menunggu giliran tahap" accent="purple" />
+            <KpiMetricCard title="In Progress / QC" value={String(kpi.totalInProgress)} subtitle="Sedang dikerjakan & QC" accent="warning" />
+            <KpiMetricCard title="Completed" value={String(kpi.totalCompleted)} subtitle="Work Order tuntas" accent="success" />
+            <KpiMetricCard title="Blocked / Hold" value={String(kpi.totalBlocked)} subtitle="Order ditahan supervisor" accent="error" />
+            <KpiMetricCard title="Rework" value={String(kpi.totalRework)} subtitle="Perlu perbaikan ulang" accent="error" />
+            <KpiMetricCard title="Overdue" value={String(kpi.totalOverdue)} subtitle="Melewati estimasi deadline" accent={kpi.totalOverdue > 0 ? 'error' : 'neutral'} />
           </div>
-          <StatusBadge
-            label={
-              state.settings.slaIncludeHoldTime
-                ? 'Kebijakan SLA: Waktu Hold Tetap Dihitung'
-                : 'Kebijakan SLA: Waktu Hold Dijeda (Excluded)'
-            }
-            tone={state.settings.slaIncludeHoldTime ? 'warning' : 'info'}
-          />
+
+          <ReShoesCard className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold">
+                <Bell className="h-4 w-4 text-[var(--primary)]" />
+                <span>Bubble Waiting List per Tahap</span>
+              </div>
+              <StatusBadge
+                label={
+                  state.settings.slaIncludeHoldTime
+                    ? 'Kebijakan SLA: Waktu Hold Tetap Dihitung'
+                    : 'Kebijakan SLA: Waktu Hold Dijeda (Excluded)'
+                }
+                tone={state.settings.slaIncludeHoldTime ? 'warning' : 'info'}
+              />
+            </div>
+            {stageBubbles.length === 0 ? (
+              <div className="text-xs text-[var(--text-muted)]">Tidak ada antrean stage yang menunggu saat ini.</div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {stageBubbles.map(([name, cnt]) => (
+                  <span
+                    key={name}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1 text-xs font-bold"
+                  >
+                    <span>{name}</span>
+                    <span className="font-mono-num rounded bg-[var(--primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-inverted)]">
+                      {cnt}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </ReShoesCard>
         </div>
-        {stageBubbles.length === 0 ? (
-          <div className="text-xs text-[var(--text-muted)]">Tidak ada antrean stage yang menunggu saat ini.</div>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {stageBubbles.map(([name, cnt]) => (
-              <span
-                key={name}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-1 text-xs font-bold"
-              >
-                <span>{name}</span>
-                <span className="font-mono-num rounded bg-[var(--primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-inverted)]">
-                  {cnt}
-                </span>
-              </span>
-            ))}
-          </div>
-        )}
-      </ReShoesCard>
+      )}
 
       {/* Pending Hold Requests Review (Owner / Admin Only) */}
       {pendingHoldRequests.length > 0 && (
@@ -544,46 +610,42 @@ export const ProductionControlCenterScreen: React.FC = () => {
       )}
 
       {subSection === 'QUEUE' && (
-        <div className="space-y-4">
+        <div className="space-y-3">
           {/* 5 Stage Tabs */}
-          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-default)] pb-3">
-            {(
-              [
-                { id: 'ALL_ORDERS', label: 'ALL ORDERS' },
-                { id: 'BUFFING', label: 'TAB BUFFING' },
-                { id: 'BONDING', label: 'TAB BONDING' },
-                { id: 'ASSEMBLING', label: 'TAB ASSEMBLING' },
-                { id: 'QC', label: 'TAB QC' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`whitespace-nowrap rounded-xl border px-3.5 py-2 text-xs font-extrabold transition-colors ${
-                  activeTab === tab.id
-                    ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--text-inverted)]'
-                    : 'border-[var(--border-default)] bg-[var(--surface-primary)] text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+          <CompactTabBar
+            ariaLabel="Filter tahapan antrean"
+            tabs={[
+              { id: 'ALL_ORDERS', label: 'ALL ORDERS' },
+              { id: 'BUFFING', label: 'BUFFING' },
+              { id: 'BONDING', label: 'BONDING' },
+              { id: 'ASSEMBLING', label: 'ASSEMBLING' },
+              { id: 'QC', label: 'QC' },
+            ]}
+            activeTab={activeTab}
+            onChange={(id) => {
+              setActiveTab(id);
+              setOrderPage(1);
+              setStagePage(1);
+            }}
+          />
 
           {/* 5 Filters: Date, Service, Technician, Status, WO Code */}
-          <ReShoesCard className="space-y-3">
+          <ReShoesCard className="space-y-2.5">
             <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-secondary)]">
               <Filter className="h-3.5 w-3.5" />
               Filter Antrean Produksi
             </div>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
                 <input
                   type="text"
                   value={woSearch}
-                  onChange={(e) => setWoSearch(e.target.value)}
+                  onChange={(e) => {
+                    setWoSearch(e.target.value);
+                    setOrderPage(1);
+                    setStagePage(1);
+                  }}
                   placeholder="Nomor WO (SH-...)"
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] py-2 pl-8 pr-3 text-xs outline-none focus:border-[var(--primary)]"
                 />
@@ -592,14 +654,22 @@ export const ProductionControlCenterScreen: React.FC = () => {
               <input
                 type="date"
                 value={dateFilter}
-                onChange={(e) => setDateFilter(e.target.value)}
+                onChange={(e) => {
+                  setDateFilter(e.target.value);
+                  setOrderPage(1);
+                  setStagePage(1);
+                }}
                 aria-label="Filter tanggal masuk"
                 className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
               />
 
               <select
                 value={serviceFilter}
-                onChange={(e) => setServiceFilter(e.target.value as 'ALL' | ServiceCode)}
+                onChange={(e) => {
+                  setServiceFilter(e.target.value as 'ALL' | ServiceCode);
+                  setOrderPage(1);
+                  setStagePage(1);
+                }}
                 className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
               >
                 <option value="ALL">Semua Layanan</option>
@@ -612,7 +682,11 @@ export const ProductionControlCenterScreen: React.FC = () => {
 
               <select
                 value={techFilter}
-                onChange={(e) => setTechFilter(e.target.value)}
+                onChange={(e) => {
+                  setTechFilter(e.target.value);
+                  setOrderPage(1);
+                  setStagePage(1);
+                }}
                 className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
               >
                 <option value="ALL">Semua Teknisi</option>
@@ -625,7 +699,11 @@ export const ProductionControlCenterScreen: React.FC = () => {
 
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setOrderPage(1);
+                  setStagePage(1);
+                }}
                 className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs outline-none focus:border-[var(--primary)]"
               >
                 <option value="ALL">Semua Status</option>
@@ -651,7 +729,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
               />
             ) : (
               <div className="space-y-3">
-                {allOrderShoesFiltered.map((shoe) => {
+                {pagedAllOrderShoes.map((shoe) => {
                   const tasks = activeAssignments
                     .filter((a) => a.shoeId === shoe.id)
                     .sort((a, b) => a.stageOrder - b.stageOrder);
@@ -875,6 +953,13 @@ export const ProductionControlCenterScreen: React.FC = () => {
                     </ReShoesCard>
                   );
                 })}
+                <PaginationBar
+                  currentPage={safeOrderPage}
+                  totalItems={allOrderShoesFiltered.length}
+                  pageSize={orderPageSize}
+                  onPageChange={setOrderPage}
+                  itemLabel="work order"
+                />
               </div>
             )
           ) : stageTabRows.length === 0 ? (
@@ -885,7 +970,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
             />
           ) : (
             <div className="space-y-3">
-              {stageTabRows.map((asg) => {
+              {pagedStageTabRows.map((asg) => {
                 const shoe = activeShoes.find((s) => s.id === asg.shoeId);
                 const queueStat = shoe?.queueStatus ?? 'ACTIVE';
                 const isHeld = queueStat === 'HOLD' || queueStat === 'BLOCKED';
@@ -1004,6 +1089,13 @@ export const ProductionControlCenterScreen: React.FC = () => {
                   </ReShoesCard>
                 );
               })}
+              <PaginationBar
+                currentPage={safeStagePage}
+                totalItems={stageTabRows.length}
+                pageSize={stagePageSize}
+                onPageChange={setStagePage}
+                itemLabel="tahap"
+              />
             </div>
           )}
         </div>
@@ -1011,14 +1103,14 @@ export const ProductionControlCenterScreen: React.FC = () => {
 
       {/* SECTION 10: TECHNICIAN MONITORING */}
       {subSection === 'TECHNICIANS' && (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <SectionHeader
             title="Monitoring Performa Teknisi"
             subtitle="Pantau tanggung jawab tahapan, beban kerja aktif, rata-rata waktu selesai, rework, dan histori aktivitas"
           />
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {technicianStats.map((row) => (
-              <ReShoesCard key={row.tech.id} className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {pagedTechnicianStats.map((row) => (
+              <ReShoesCard key={row.tech.id} className="space-y-2.5">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="text-sm font-extrabold">{row.tech.name}</div>
@@ -1034,7 +1126,7 @@ export const ProductionControlCenterScreen: React.FC = () => {
                   />
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--surface-secondary)] p-3 text-center text-xs">
+                <div className="grid grid-cols-3 gap-2 rounded-xl bg-[var(--surface-secondary)] p-2.5 text-center text-xs">
                   <div>
                     <div className="text-[10px] font-semibold uppercase text-[var(--text-muted)]">Selesai</div>
                     <div className="font-mono-num mt-0.5 text-base font-extrabold text-[var(--success)]">
@@ -1067,10 +1159,13 @@ export const ProductionControlCenterScreen: React.FC = () => {
                   </span>
                 </div>
 
-                <div className="flex justify-end border-t border-[var(--divider-subtle)] pt-2.5">
+                <div className="flex justify-end border-t border-[var(--divider-subtle)] pt-2">
                   <button
                     type="button"
-                    onClick={() => setTechHistoryTarget(row.tech)}
+                    onClick={() => {
+                      setTechHistoryPage(1);
+                      setTechHistoryTarget(row.tech);
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--surface-secondary)]"
                   >
                     <Activity className="h-3.5 w-3.5" />
@@ -1080,13 +1175,20 @@ export const ProductionControlCenterScreen: React.FC = () => {
               </ReShoesCard>
             ))}
           </div>
+          <PaginationBar
+            currentPage={safeTechPage}
+            totalItems={technicianStats.length}
+            pageSize={techPageSize}
+            onPageChange={setTechPage}
+            itemLabel="teknisi"
+          />
         </div>
       )}
 
       {/* SECTION 11: OVERRIDE & PRODUCTION AUDIT LOG */}
       {subSection === 'AUDIT' && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <div className="space-y-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="space-y-2.5">
             <SectionHeader
               title="Histori Override Antrean Supervisor"
               subtitle="Setiap perubahan urutan FIFO wajib mencatat identitas supervisor dan alasan"
@@ -1098,8 +1200,8 @@ export const ProductionControlCenterScreen: React.FC = () => {
                 subtitle="Semua antrean berjalan sesuai urutan FIFO murni."
               />
             ) : (
-              <div className="space-y-2.5">
-                {state.queueOverrides.map((ov) => (
+              <div className="space-y-2">
+                {pagedOverrides.map((ov) => (
                   <ReShoesCard key={ov.id} className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono-num text-xs font-extrabold">{ov.shoeCode} · {ov.stageName}</span>
@@ -1111,11 +1213,18 @@ export const ProductionControlCenterScreen: React.FC = () => {
                     </div>
                   </ReShoesCard>
                 ))}
+                <PaginationBar
+                  currentPage={safeOverridePage}
+                  totalItems={state.queueOverrides.length}
+                  pageSize={overridePageSize}
+                  onPageChange={setOverridePage}
+                  itemLabel="override"
+                />
               </div>
             )}
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             <SectionHeader
               title="Log Audit Produksi"
               subtitle="Rekam jejak seluruh perubahan status, hold, pengalihan PIC, QC & rework"
@@ -1127,8 +1236,8 @@ export const ProductionControlCenterScreen: React.FC = () => {
                 subtitle="Aktivitas produksi akan terekam otomatis di sini."
               />
             ) : (
-              <div className="space-y-2.5">
-                {state.productionAuditLogs.slice(0, 40).map((log) => (
+              <div className="space-y-2">
+                {pagedProductionAuditLogs.map((log) => (
                   <ReShoesCard key={log.id} className="space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-extrabold">{log.action}</span>
@@ -1144,6 +1253,13 @@ export const ProductionControlCenterScreen: React.FC = () => {
                     </div>
                   </ReShoesCard>
                 ))}
+                <PaginationBar
+                  currentPage={safeAuditLogPage}
+                  totalItems={state.productionAuditLogs.length}
+                  pageSize={auditLogPageSize}
+                  onPageChange={setAuditLogPage}
+                  itemLabel="log audit"
+                />
               </div>
             )}
           </div>
@@ -1423,36 +1539,52 @@ export const ProductionControlCenterScreen: React.FC = () => {
         onClose={() => setTechHistoryTarget(null)}
         title={`Histori Aktivitas · ${techHistoryTarget?.name ?? ''}`}
       >
-        {techHistoryTarget && (
+        {techHistoryTarget && (() => {
+          const allTechHistory = state.assignments
+            .filter((a) => a.technicianId === techHistoryTarget.id)
+            .sort((a, b) => b.updatedAt - a.updatedAt);
+          const thPageSize = 5;
+          const thTotalPages = Math.max(1, Math.ceil(allTechHistory.length / thPageSize));
+          const safeThPage = Math.min(Math.max(1, techHistoryPage), thTotalPages);
+          const pagedTechHistory = allTechHistory.slice(
+            (safeThPage - 1) * thPageSize,
+            safeThPage * thPageSize
+          );
+          return (
           <div className="space-y-2.5">
-            {state.assignments
-              .filter((a) => a.technicianId === techHistoryTarget.id)
-              .sort((a, b) => b.updatedAt - a.updatedAt)
-              .slice(0, 25)
-              .map((a) => {
-                const badge = getStatusToneAndLabel(a.status);
-                return (
-                  <div
-                    key={a.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 px-3 py-2 text-xs"
-                  >
-                    <div>
-                      <div className="font-bold">
-                        {a.shoeCode} · {a.stageName}
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
-                        {a.serviceName} · Update: {formatDateTime(a.updatedAt)}
-                      </div>
+            {pagedTechHistory.map((a) => {
+              const badge = getStatusToneAndLabel(a.status);
+              return (
+                <div
+                  key={a.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)]/50 px-3 py-2 text-xs"
+                >
+                  <div>
+                    <div className="font-bold">
+                      {a.shoeCode} · {a.stageName}
                     </div>
-                    <StatusBadge label={badge.label} tone={badge.tone} />
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {a.serviceName} · Update: {formatDateTime(a.updatedAt)}
+                    </div>
                   </div>
-                );
-              })}
-            {state.assignments.filter((a) => a.technicianId === techHistoryTarget.id).length === 0 && (
+                  <StatusBadge label={badge.label} tone={badge.tone} />
+                </div>
+              );
+            })}
+            {allTechHistory.length === 0 ? (
               <div className="py-6 text-center text-xs text-[var(--text-muted)]">Belum ada histori tugas untuk teknisi ini.</div>
+            ) : (
+              <PaginationBar
+                currentPage={safeThPage}
+                totalItems={allTechHistory.length}
+                pageSize={thPageSize}
+                onPageChange={setTechHistoryPage}
+                itemLabel="tugas"
+              />
             )}
           </div>
-        )}
+          );
+        })()}
       </ModalDialog>
 
       {/* MODAL: Edit Deadline Pasang (Day-Based) */}

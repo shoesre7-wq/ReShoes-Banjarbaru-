@@ -756,11 +756,15 @@ export interface WorkPhoto {
   mediumUrl?: string | null;
   originalUrl?: string | null;
   storageProvider?: MediaStorageProvider | null;
+  storageBucket?: string | null;
   sourcePlatform?: MediaSourcePlatform | null;
   deviceId?: string | null;
   uploadStatus?: MediaUploadStatus;
   driveFileId?: string | null;
   checksumSha256?: string | null;
+  mimeType?: string | null;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
   verifiedAt?: number | null;
   caption?: string | null;
   uploadedById: string;
@@ -788,11 +792,15 @@ export interface OrderPhoto {
   mediumUrl?: string | null;
   originalUrl?: string | null;
   storageProvider?: MediaStorageProvider | null;
+  storageBucket?: string | null;
   sourcePlatform?: MediaSourcePlatform | null;
   deviceId?: string | null;
   uploadStatus?: MediaUploadStatus;
   driveFileId?: string | null;
   checksumSha256?: string | null;
+  mimeType?: string | null;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
   verifiedAt?: number | null;
   isPrimary: boolean;
   caption?: string | null;
@@ -2714,6 +2722,7 @@ export interface MediaAsset {
   imageHeight: number;
   uploadStatus: MediaUploadStatus;
   storageProvider?: MediaStorageProvider | null;
+  storageBucket?: string | null;
   sourcePlatform?: MediaSourcePlatform | null;
   deviceId?: string | null;
   migrationStatus?: MediaMigrationStatus | null;
@@ -3031,6 +3040,7 @@ export interface MediaUploadQueueItem {
   mediumUrl?: string | null;
   originalUrl?: string | null;
   storageProvider?: MediaStorageProvider | null;
+  storageBucket?: string | null;
   sourcePlatform?: MediaSourcePlatform | null;
   deviceId?: string | null;
   checksumThumbSha256?: string | null;

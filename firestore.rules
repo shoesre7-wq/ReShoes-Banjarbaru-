@@ -440,14 +440,18 @@ service cloud.firestore {
           'recordCreatedAt', 'createdByUid', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'workshopId', 'kind', 'assignmentId', 'orderId', 'shoeId',
+          'id', 'workshopId', 'photoId', 'kind', 'assignmentId', 'orderId', 'shoeId',
           'shoeCode', 'photoType', 'docType', 'isPrimary', 'imageDataUrl',
+          'storageProvider', 'storageBucket', 'thumbnailPath', 'mediumPath', 'originalPath',
+          'thumbnailUrl', 'mediumUrl', 'originalUrl', 'checksumSha256', 'mimeType',
+          'imageWidth', 'imageHeight', 'sourcePlatform', 'verifiedAt',
           'caption', 'uploadedById', 'uploadedByName', 'fileSizeBytes',
           'recordCreatedAt', 'createdByUid', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.id == photoId &&
         data.workshopId == workshopId &&
+        (!('photoId' in data) || isOptStr(data.photoId, 128)) &&
         data.kind in ['WORK', 'ORDER'] &&
         isOptStr(data.assignmentId, 128) &&
         isOptStr(data.orderId, 128) &&
@@ -457,6 +461,22 @@ service cloud.firestore {
         isOptStr(data.docType, 40) &&
         data.isPrimary is bool &&
         isReqStr(data.imageDataUrl, 1, 850000) &&
+        (!('storageProvider' in data) || data.storageProvider == null ||
+          data.storageProvider in ['FIREBASE_STORAGE', 'SERVER_DURABLE', 'GOOGLE_DRIVE', 'LEGACY_INLINE', 'MISSING']) &&
+        (!('storageBucket' in data) || isOptStr(data.storageBucket, 200)) &&
+        (!('thumbnailPath' in data) || isOptStr(data.thumbnailPath, 500)) &&
+        (!('mediumPath' in data) || isOptStr(data.mediumPath, 500)) &&
+        (!('originalPath' in data) || isOptStr(data.originalPath, 500)) &&
+        (!('thumbnailUrl' in data) || isOptStr(data.thumbnailUrl, 2048)) &&
+        (!('mediumUrl' in data) || isOptStr(data.mediumUrl, 2048)) &&
+        (!('originalUrl' in data) || isOptStr(data.originalUrl, 2048)) &&
+        (!('checksumSha256' in data) || isOptStr(data.checksumSha256, 128)) &&
+        (!('mimeType' in data) || isOptStr(data.mimeType, 80)) &&
+        (!('imageWidth' in data) || isOptNum(data.imageWidth)) &&
+        (!('imageHeight' in data) || isOptNum(data.imageHeight)) &&
+        (!('sourcePlatform' in data) || data.sourcePlatform == null ||
+          data.sourcePlatform in ['ANDROID_APK', 'WEB', 'SERVER']) &&
+        (!('verifiedAt' in data) || isOptNum(data.verifiedAt)) &&
         isOptStr(data.caption, 500) &&
         isReqStr(data.uploadedById, 1, 128) &&
         isReqStr(data.uploadedByName, 1, 160) &&
@@ -903,13 +923,26 @@ service cloud.firestore {
           incoming().workshopId == existing().workshopId &&
           incoming().createdByUid == existing().createdByUid &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'caption', 'isPrimary', 'updatedAt'
-          ]) &&
-          isWorkshopOwner(workshopId);
+          incoming().updatedAt == request.time && (
+            (isWorkshopOwner(workshopId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'photoId', 'caption', 'isPrimary', 'imageDataUrl',
+                'storageProvider', 'storageBucket', 'thumbnailPath', 'mediumPath', 'originalPath',
+                'thumbnailUrl', 'mediumUrl', 'originalUrl', 'checksumSha256', 'mimeType',
+                'imageWidth', 'imageHeight', 'sourcePlatform', 'verifiedAt', 'fileSizeBytes', 'updatedAt'
+              ])) ||
+            (isWorkshopStaff(workshopId) &&
+              existing().createdByUid == request.auth.uid &&
+              incoming().imageDataUrl.matches('^https://firebasestorage\\.googleapis\\.com/.*') &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'photoId', 'imageDataUrl',
+                'storageProvider', 'storageBucket', 'thumbnailPath', 'mediumPath', 'originalPath',
+                'thumbnailUrl', 'mediumUrl', 'originalUrl', 'checksumSha256', 'mimeType',
+                'imageWidth', 'imageHeight', 'sourcePlatform', 'verifiedAt', 'fileSizeBytes', 'updatedAt'
+              ]))
+          );
         allow delete: if isVerifiedUser() && isValidId(workshopId) && isValidId(photoId) &&
-          isWorkshopOwner(workshopId);
+          (isWorkshopOwner(workshopId) || isWorkshopAdmin(workshopId));
       }
 
       match /configDocs/{docId} {

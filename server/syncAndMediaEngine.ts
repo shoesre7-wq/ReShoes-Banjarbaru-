@@ -39,9 +39,12 @@ export interface SaveMediaInput {
   mimeType?: string;
   imageWidth?: number;
   imageHeight?: number;
-  originalDataUrl: string;
+  originalDataUrl?: string;
   thumbnailDataUrl?: string;
   mediumDataUrl?: string;
+  fileSize?: number;
+  thumbnailSize?: number;
+  mediumSize?: number;
   checksumSha256?: string;
   idempotencyKey?: string;
   originalFileId?: string | null;
@@ -49,15 +52,20 @@ export interface SaveMediaInput {
   mediumFileId?: string | null;
   driveWebViewLink?: string | null;
   workshopId?: string | null;
+  storageBucket?: string | null;
   thumbnailPath?: string | null;
   mediumPath?: string | null;
   originalPath?: string | null;
+  thumbnailUrl?: string | null;
+  mediumUrl?: string | null;
+  originalUrl?: string | null;
   checksumThumbSha256?: string | null;
   checksumMediumSha256?: string | null;
   storageProvider?: MediaAsset['storageProvider'];
   sourcePlatform?: MediaAsset['sourcePlatform'];
   deviceId?: string | null;
   uploadDurationMs?: number | null;
+  verifiedAt?: number | null;
   uploadStatus?: MediaUploadStatus;
 }
 
@@ -362,6 +370,10 @@ export class EnterpriseSyncMediaEngine {
     this.ensureColumnExists('media_assets', 'upload_duration_ms', 'INTEGER DEFAULT 0');
     this.ensureColumnExists('media_assets', 'verified_at', 'INTEGER');
     this.ensureColumnExists('media_assets', 'version', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumnExists('media_assets', 'storage_bucket', 'TEXT');
+    this.ensureColumnExists('media_assets', 'thumbnail_url', 'TEXT');
+    this.ensureColumnExists('media_assets', 'medium_url', 'TEXT');
+    this.ensureColumnExists('media_assets', 'original_url', 'TEXT');
   }
 
   private resolveSafeMediaPath(relPath: string): string | null {
@@ -984,6 +996,7 @@ export class EnterpriseSyncMediaEngine {
       imageHeight: Number(r.image_height ?? 0),
       uploadStatus: (r.upload_status as MediaUploadStatus) ?? 'COMPLETED',
       storageProvider: (r.storage_provider as MediaAsset['storageProvider']) ?? 'SERVER_DURABLE',
+      storageBucket: (r.storage_bucket as string | null) ?? null,
       sourcePlatform: (r.source_platform as MediaAsset['sourcePlatform']) ?? 'WEB',
       deviceId: (r.device_id as string | null) ?? null,
       migrationStatus: (r.migration_status as MediaAsset['migrationStatus']) ?? 'NOT_NEEDED',
@@ -991,9 +1004,18 @@ export class EnterpriseSyncMediaEngine {
       idempotencyKey: (r.idempotency_key as string | null) ?? null,
       retryCount: Number(r.retry_count ?? 0),
       lastError: (r.last_error as string | null) ?? null,
-      thumbnailUrl: `/api/media/${encodeURIComponent(photoId)}/thumbnail`,
-      mediumUrl: `/api/media/${encodeURIComponent(photoId)}/medium`,
-      originalUrl: `/api/media/${encodeURIComponent(photoId)}/original`,
+      thumbnailUrl:
+        typeof r.thumbnail_url === 'string' && /^https:\/\//i.test(r.thumbnail_url)
+          ? r.thumbnail_url
+          : `/api/media/${encodeURIComponent(photoId)}/thumbnail`,
+      mediumUrl:
+        typeof r.medium_url === 'string' && /^https:\/\//i.test(r.medium_url)
+          ? r.medium_url
+          : `/api/media/${encodeURIComponent(photoId)}/medium`,
+      originalUrl:
+        typeof r.original_url === 'string' && /^https:\/\//i.test(r.original_url)
+          ? r.original_url
+          : `/api/media/${encodeURIComponent(photoId)}/original`,
       driveWebViewLink: (r.drive_web_view_link as string | null) ?? null,
       verifiedAt: r.verified_at ? Number(r.verified_at) : null,
       version: Math.max(1, Number(r.version ?? 1)),
@@ -1039,7 +1061,175 @@ export class EnterpriseSyncMediaEngine {
     const now = Date.now();
     const idempotencyKey = input.idempotencyKey?.trim() || null;
 
-    const originalDecoded = decodeImagePayloadToBuffer(input.originalDataUrl);
+    const hasInlineOriginal = Boolean(input.originalDataUrl && input.originalDataUrl.startsWith('data:image/'));
+    const hasCloudUrls = Boolean(
+      (input.originalUrl && /^https:\/\//i.test(input.originalUrl)) ||
+        (input.mediumUrl && /^https:\/\//i.test(input.mediumUrl))
+    );
+
+    if (!hasInlineOriginal && !hasCloudUrls) {
+      throw new Error('Wajib menyertakan originalDataUrl atau URL HTTPS Cloud Storage for Firebase.');
+    }
+
+    // Cloud-URL-only metadata commit (photo binary lives exclusively in Cloud Storage for Firebase)
+    if (!hasInlineOriginal && hasCloudUrls) {
+      const photoId = input.photoId?.trim() || generateId('img');
+      const mimeType = input.mimeType?.trim() || 'image/webp';
+      const ext = mimeType.includes('webp') ? 'webp' : mimeType.includes('png') ? 'png' : 'jpg';
+      const checksumSha256 = (input.checksumSha256 || '').trim().toLowerCase() || `cloud_${photoId}`;
+      const fileName =
+        input.fileName?.trim() ||
+        buildCanonicalDrivePhotoFileName({
+          transactionId: input.transactionId,
+          photoId,
+          stageType: input.stageType,
+          timestamp: now,
+          ext,
+        });
+      const resolvedThumbUrl = input.thumbnailUrl?.trim() || input.mediumUrl?.trim() || input.originalUrl?.trim() || null;
+      const resolvedMedUrl = input.mediumUrl?.trim() || input.originalUrl?.trim() || input.thumbnailUrl?.trim() || null;
+      const resolvedOrigUrl = input.originalUrl?.trim() || input.mediumUrl?.trim() || input.thumbnailUrl?.trim() || null;
+      const verifiedAt = input.verifiedAt ?? now;
+      const fileSize = Math.max(0, Number(input.fileSize ?? 0) || 0);
+      const thumbSize = Math.max(0, Number(input.thumbnailSize ?? 0) || 0);
+      const medSize = Math.max(0, Number(input.mediumSize ?? 0) || 0);
+      const resolvedProvider: MediaAsset['storageProvider'] = input.storageProvider || 'FIREBASE_STORAGE';
+
+      const existingRow = this.db
+        .prepare('SELECT * FROM media_assets WHERE photo_id = ? AND deleted_at IS NULL')
+        .get(photoId) as Record<string, unknown> | undefined;
+
+      if (existingRow) {
+        this.db
+          .prepare(
+            `UPDATE media_assets
+             SET storage_provider = ?, storage_bucket = ?,
+                 thumbnail_path = ?, medium_path = ?, original_path = ?,
+                 thumbnail_url = ?, medium_url = ?, original_url = ?,
+                 checksum_sha256 = ?, checksum_thumb_sha256 = ?, checksum_medium_sha256 = ?,
+                 mime_type = ?, image_width = ?, image_height = ?,
+                 upload_status = 'COMPLETED', verified_at = ?, last_error = NULL,
+                 version = version + 1, updated_at = ?
+             WHERE photo_id = ?`
+          )
+          .run(
+            resolvedProvider,
+            input.storageBucket ?? null,
+            input.thumbnailPath ?? null,
+            input.mediumPath ?? null,
+            input.originalPath ?? null,
+            resolvedThumbUrl,
+            resolvedMedUrl,
+            resolvedOrigUrl,
+            checksumSha256,
+            input.checksumThumbSha256 ?? null,
+            input.checksumMediumSha256 ?? null,
+            mimeType,
+            Math.max(0, Number(input.imageWidth ?? existingRow.image_width ?? 0) || 0),
+            Math.max(0, Number(input.imageHeight ?? existingRow.image_height ?? 0) || 0),
+            verifiedAt,
+            now,
+            photoId
+          );
+        const updatedRow = this.db.prepare('SELECT * FROM media_assets WHERE photo_id = ?').get(photoId) as Record<
+          string,
+          unknown
+        >;
+        return {
+          asset: this.rowToMediaAsset(updatedRow),
+          deduplicated: true,
+          dedupReason: 'IDEMPOTENCY_KEY',
+          reusedStorageFromPhotoId: photoId,
+          serverVerified: true,
+          variantsPresent: { thumbnail: Boolean(resolvedThumbUrl), medium: Boolean(resolvedMedUrl), original: Boolean(resolvedOrigUrl) },
+        };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO media_assets (
+            photo_id, workshop_id, transaction_id, order_id, shoe_id, assignment_id, entity_kind, stage_type,
+            owner_id, owner_name, file_name, checksum_sha256, checksum_thumb_sha256, checksum_medium_sha256,
+            original_file_id, thumbnail_file_id, medium_file_id,
+            local_original_path, local_thumbnail_path, local_medium_path,
+            thumbnail_path, medium_path, original_path,
+            storage_bucket, thumbnail_url, medium_url, original_url,
+            mime_type, file_size, thumbnail_size, medium_size, image_width, image_height,
+            upload_status, storage_provider, source_platform, device_id, migration_status, upload_duration_ms,
+            idempotency_key, retry_count, last_error, drive_web_view_link,
+            verified_at, version, created_by, created_at, updated_at, deleted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, 1, ?, ?, ?, NULL)`
+        )
+        .run(
+          photoId,
+          input.workshopId || 'reshoes-banjarbaru',
+          input.transactionId,
+          input.orderId,
+          input.shoeId ?? null,
+          input.assignmentId ?? null,
+          input.entityKind ?? 'WORK_PHOTO',
+          input.stageType,
+          input.ownerId || input.actor.id,
+          input.ownerName || input.actor.displayName,
+          fileName,
+          checksumSha256,
+          input.checksumThumbSha256 ?? null,
+          input.checksumMediumSha256 ?? null,
+          null,
+          null,
+          null,
+          input.thumbnailPath ?? null,
+          input.mediumPath ?? null,
+          input.originalPath ?? null,
+          input.storageBucket ?? null,
+          resolvedThumbUrl,
+          resolvedMedUrl,
+          resolvedOrigUrl,
+          mimeType,
+          fileSize,
+          thumbSize,
+          medSize,
+          Math.max(0, Number(input.imageWidth ?? 0) || 0),
+          Math.max(0, Number(input.imageHeight ?? 0) || 0),
+          input.uploadStatus ?? 'COMPLETED',
+          resolvedProvider,
+          input.sourcePlatform || 'WEB',
+          input.deviceId ?? null,
+          'NOT_NEEDED',
+          Math.max(0, Number(input.uploadDurationMs ?? 0) || 0),
+          idempotencyKey,
+          verifiedAt,
+          input.actor.id,
+          now,
+          now
+        );
+
+      const savedCloudRow = this.db.prepare('SELECT * FROM media_assets WHERE photo_id = ?').get(photoId) as Record<
+        string,
+        unknown
+      >;
+      const cloudAsset = this.rowToMediaAsset(savedCloudRow);
+      this.recordSyncChange({
+        entityType: 'MEDIA_ASSET',
+        recordId: photoId,
+        operation: 'INSERT',
+        version: 1,
+        updatedBy: input.actor.id,
+        actorName: input.actor.displayName,
+        payload: cloudAsset as unknown as Record<string, unknown>,
+        createdAt: now,
+      });
+      return {
+        asset: cloudAsset,
+        deduplicated: false,
+        dedupReason: null,
+        reusedStorageFromPhotoId: null,
+        serverVerified: true,
+        variantsPresent: { thumbnail: Boolean(resolvedThumbUrl), medium: Boolean(resolvedMedUrl), original: Boolean(resolvedOrigUrl) },
+      };
+    }
+
+    const originalDecoded = decodeImagePayloadToBuffer(input.originalDataUrl!);
     const thumbDecoded = input.thumbnailDataUrl
       ? decodeImagePayloadToBuffer(input.thumbnailDataUrl)
       : originalDecoded;
@@ -1195,11 +1385,12 @@ export class EnterpriseSyncMediaEngine {
           original_file_id, thumbnail_file_id, medium_file_id,
           local_original_path, local_thumbnail_path, local_medium_path,
           thumbnail_path, medium_path, original_path,
+          storage_bucket, thumbnail_url, medium_url, original_url,
           mime_type, file_size, thumbnail_size, medium_size, image_width, image_height,
           upload_status, storage_provider, source_platform, device_id, migration_status, upload_duration_ms,
           idempotency_key, retry_count, last_error, drive_web_view_link,
           verified_at, version, created_by, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
       )
       .run(
         photoId,
@@ -1225,6 +1416,10 @@ export class EnterpriseSyncMediaEngine {
         input.thumbnailPath ?? null,
         input.mediumPath ?? null,
         input.originalPath ?? null,
+        input.storageBucket ?? null,
+        input.thumbnailUrl ?? null,
+        input.mediumUrl ?? null,
+        input.originalUrl ?? null,
         originalDecoded.mimeType,
         originalDecoded.buffer.length,
         thumbDecoded.buffer.length,

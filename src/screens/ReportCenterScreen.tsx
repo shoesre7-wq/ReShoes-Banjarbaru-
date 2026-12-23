@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { FileSpreadsheet, FileText, Download, Users, MapPin, Coins, Wallet, ShieldCheck, Layers } from 'lucide-react';
 import { useReShoes } from '../store/ReShoesContext';
-import { ReShoesCard, SectionHeader, KpiMetricCard, EmptyStateCard } from '../components/SharedComponents';
+import { ReShoesCard, SectionHeader, KpiMetricCard, EmptyStateCard, PaginationBar } from '../components/SharedComponents';
 import { ATTENDANCE_STATUS_LABELS, GPS_STATUS_LABELS, KAS_DAPUR_TXN_TYPE_LABELS, PENALTY_STATUS_LABELS } from '../types/models';
 import { buildHrisAnalytics, formatMonthKey } from '../domain/hrisAttendanceEngine';
 import { computeKasDapurLedgerState } from '../domain/kasDapurEngine';
@@ -18,6 +18,7 @@ import { formatDateTime, formatRupiah } from '../utils/formatters';
 export const ReportCenterScreen: React.FC = () => {
   const { state, activeMember, isManager } = useReShoes();
   const [monthKey, setMonthKey] = useState(() => formatMonthKey(Date.now()));
+  const [packagePage, setPackagePage] = useState(1);
 
   const hrisAnalytics = useMemo(
     () =>
@@ -67,8 +68,9 @@ export const ReportCenterScreen: React.FC = () => {
         shoes: state.shoes || [],
         assignments: state.assignments || [],
         qcInspections: state.qcInspections || [],
+        earnings: state.earnings || [],
       }),
-    [monthKey, state.orders, state.shoes, state.assignments, state.qcInspections],
+    [monthKey, state.orders, state.shoes, state.assignments, state.qcInspections, state.earnings],
   );
 
   if (!isManager) {
@@ -328,6 +330,7 @@ export const ReportCenterScreen: React.FC = () => {
           shoes: state.shoes || [],
           assignments: state.assignments || [],
           qcInspections: state.qcInspections || [],
+          earnings: state.earnings || [],
           shopName: state.settings.shopName || 'ReShoes Banjarbaru',
           generatedBy: activeMember?.displayName || 'Owner / Admin',
         });
@@ -340,6 +343,7 @@ export const ReportCenterScreen: React.FC = () => {
           shoes: state.shoes || [],
           assignments: state.assignments || [],
           qcInspections: state.qcInspections || [],
+          earnings: state.earnings || [],
         });
         return;
       }
@@ -355,6 +359,8 @@ export const ReportCenterScreen: React.FC = () => {
           stageName: st.stageName,
           requiredSkill: st.requiredSkill,
           technicianName: st.technicianName,
+          wageRp: st.wageRp,
+          wageStatusLabel: st.wageStatusLabel,
           statusLabel: st.statusLabel,
           activityLabel: st.activityLabel,
           qcNote: st.qcNote,
@@ -373,6 +379,8 @@ export const ReportCenterScreen: React.FC = () => {
           { header: 'Nama Tahapan', key: 'stageName', width: 24 },
           { header: 'Skill', key: 'requiredSkill', width: 14 },
           { header: 'Teknisi Tahap', key: 'technicianName', width: 20 },
+          { header: 'Upah Tahap (Rp)', key: 'wageRp', width: 16 },
+          { header: 'Status Upah', key: 'wageStatusLabel', width: 12 },
           { header: 'Status Tahap', key: 'statusLabel', width: 18 },
           { header: 'Waktu Aktivitas', key: 'activityLabel', width: 18 },
           { header: 'QC / Keterangan', key: 'qcNote', width: 20 },
@@ -432,8 +440,16 @@ export const ReportCenterScreen: React.FC = () => {
     },
   ];
 
+  const packagePageSize = 4;
+  const packageTotalPages = Math.max(1, Math.ceil(packages.length / packagePageSize));
+  const safePackagePage = Math.min(Math.max(1, packagePage), packageTotalPages);
+  const pagedPackages = packages.slice(
+    (safePackagePage - 1) * packagePageSize,
+    safePackagePage * packagePageSize
+  );
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SectionHeader
           title="Pusat Ekspor Laporan (PDF, Excel & CSV)"
@@ -442,7 +458,10 @@ export const ReportCenterScreen: React.FC = () => {
         <input
           type="month"
           value={monthKey}
-          onChange={(e) => setMonthKey(e.target.value)}
+          onChange={(e) => {
+            setMonthKey(e.target.value);
+            setPackagePage(1);
+          }}
           className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-primary)] px-3 py-1.5 text-xs font-semibold"
         />
       </div>
@@ -475,8 +494,8 @@ export const ReportCenterScreen: React.FC = () => {
       </div>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {packages.map((pkg) => (
-          <ReShoesCard key={pkg.id} className="flex flex-col justify-between gap-3">
+        {pagedPackages.map((pkg) => (
+          <ReShoesCard key={pkg.id} className="flex flex-col justify-between gap-2.5">
             <div className="flex items-start gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-secondary)]">
                 {pkg.icon}
@@ -489,7 +508,7 @@ export const ReportCenterScreen: React.FC = () => {
                 <p className="mt-1 text-xs text-[var(--text-secondary)]">{pkg.subtitle}</p>
               </div>
             </div>
-            <div className="flex flex-wrap gap-2 border-t border-[var(--border-default)] pt-2.5">
+            <div className="flex flex-wrap gap-2 border-t border-[var(--border-default)] pt-2">
               <button
                 type="button"
                 onClick={() => pkg.onExport('PDF')}
@@ -515,6 +534,14 @@ export const ReportCenterScreen: React.FC = () => {
           </ReShoesCard>
         ))}
       </div>
+
+      <PaginationBar
+        currentPage={safePackagePage}
+        totalItems={packages.length}
+        pageSize={packagePageSize}
+        onPageChange={setPackagePage}
+        itemLabel="paket ekspor"
+      />
     </div>
   );
 };

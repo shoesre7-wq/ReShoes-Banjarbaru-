@@ -6,7 +6,14 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothSocket;
+import android.bluetooth.BluetoothStatusCodes;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -53,11 +60,14 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends AppCompatActivity {
     private static final String ASSET_HOST = "appassets.androidplatform.net";
@@ -70,18 +80,66 @@ public class MainActivity extends AppCompatActivity {
     private GeolocationPermissions.Callback pendingGeoCallback;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
     private ActivityResultLauncher<Intent> googleAccountPickerLauncher;
+    private ActivityResultLauncher<Intent> bluetoothEnableLauncher;
     private ActivityResultLauncher<String[]> permissionLauncher;
 
     private final Object thermalLock = new Object();
     private BluetoothSocket activeThermalSocket = null;
     private OutputStream activeThermalOutput = null;
+    private BluetoothGatt activeThermalGatt = null;
+    private BluetoothGattCharacteristic activeThermalBleChar = null;
+    private boolean activeThermalIsBle = false;
+    private CountDownLatch bleWriteLatch = null;
+    private volatile boolean bleWriteSuccess = false;
     private String activeThermalName = "";
     private String activeThermalAddress = "";
     private String lastThermalError = "";
 
+    private static final String[] BLE_WRITE_CHAR_UUIDS = new String[] {
+        "00002af1-0000-1000-8000-00805f9b34fb",
+        "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f",
+        "49535343-8841-43f4-a8d4-ecbe34729bb3",
+        "0000ff02-0000-1000-8000-00805f9b34fb",
+        "0000ffe1-0000-1000-8000-00805f9b34fb",
+        "0000ae01-0000-1000-8000-00805f9b34fb",
+        "0000fff2-0000-1000-8000-00805f9b34fb"
+    };
+
+    private BluetoothAdapter getBluetoothAdapter() {
+        try {
+            BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+            if (bm != null && bm.getAdapter() != null) {
+                return bm.getAdapter();
+            }
+        } catch (Exception ignored) {
+        }
+        return BluetoothAdapter.getDefaultAdapter();
+    }
+
+    private void emitWindowEvent(String eventName, JSONObject detail) {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        final String safeDetail = JSONObject.quote(detail != null ? detail.toString() : "{}");
+        final String safeEvent = JSONObject.quote(eventName);
+        runOnUiThread(() -> {
+            if (webView == null || isFinishing() || isDestroyed()) return;
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent(" + safeEvent + ", { detail: JSON.parse(" + safeDetail + ") }));",
+                null
+            );
+        });
+    }
+
     private boolean hasBluetoothConnectPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
+
+    private boolean hasBluetoothScanPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
                 == PackageManager.PERMISSION_GRANTED;
         }
         return true;
@@ -100,7 +158,15 @@ public class MainActivity extends AppCompatActivity {
             }
             if (!missing.isEmpty()) {
                 runOnUiThread(() -> permissionLauncher.launch(missing.toArray(new String[0])));
+                return;
             }
+        }
+        try {
+            JSONObject detail = new JSONObject();
+            detail.put("granted", hasBluetoothConnectPermission());
+            detail.put("scanGranted", hasBluetoothScanPermission());
+            emitWindowEvent("reshoes:android-bluetooth-permission", detail);
+        } catch (Exception ignored) {
         }
     }
 
@@ -260,6 +326,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private void closeThermalSocketLocked() {
         try {
             if (activeThermalOutput != null) {
@@ -273,8 +340,19 @@ public class MainActivity extends AppCompatActivity {
             }
         } catch (Exception ignored) {
         }
+        try {
+            if (activeThermalGatt != null) {
+                activeThermalGatt.disconnect();
+                activeThermalGatt.close();
+            }
+        } catch (Exception ignored) {
+        }
         activeThermalOutput = null;
         activeThermalSocket = null;
+        activeThermalGatt = null;
+        activeThermalBleChar = null;
+        activeThermalIsBle = false;
+        bleWriteLatch = null;
         activeThermalName = "";
         activeThermalAddress = "";
     }
@@ -284,6 +362,7 @@ public class MainActivity extends AppCompatActivity {
         String lower = name.toLowerCase(Locale.ROOT);
         return lower.contains("rpp")
             || lower.contains("mpt")
+            || lower.contains("mtp")
             || lower.contains("eppos")
             || lower.contains("panda")
             || lower.contains("xprinter")
@@ -293,15 +372,271 @@ public class MainActivity extends AppCompatActivity {
             || lower.contains("vsc")
             || lower.contains("kassen")
             || lower.contains("blueprint")
+            || lower.contains("iware")
+            || lower.contains("goojprt")
+            || lower.contains("bixolon")
+            || lower.contains("sewoo")
+            || lower.contains("sunmi")
+            || lower.contains("innerprinter")
+            || lower.contains("epson")
+            || lower.contains("bt-")
+            || lower.contains("pt-")
+            || lower.contains("qs-")
+            || lower.contains("mini")
+            || lower.contains("58")
+            || lower.contains("80")
             || lower.contains("printer")
             || lower.contains("thermal")
             || lower.contains("pos");
     }
 
+    private static String describeDeviceType(int devType) {
+        if (devType == BluetoothDevice.DEVICE_TYPE_CLASSIC) return "CLASSIC";
+        if (devType == BluetoothDevice.DEVICE_TYPE_LE) return "BLE";
+        if (devType == BluetoothDevice.DEVICE_TYPE_DUAL) return "DUAL";
+        return "UNKNOWN";
+    }
+
+    private static void safeCloseSocket(BluetoothSocket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private BluetoothSocket tryConnectRfcommWithFallbacks(BluetoothDevice chosen) throws Exception {
+        Exception lastErr = null;
+
+        // Tier 1: Standard Secure SPP RFCOMM
+        BluetoothSocket secure = null;
+        try {
+            secure = chosen.createRfcommSocketToServiceRecord(SPP_UUID);
+            secure.connect();
+            return secure;
+        } catch (Exception e) {
+            lastErr = e;
+            safeCloseSocket(secure);
+        }
+
+        try {
+            Thread.sleep(150);
+        } catch (InterruptedException ignored) {
+        }
+
+        // Tier 2: Insecure SPP RFCOMM (common on MPT-II / Eppos / RPP02N / ZJiang / Xprinter)
+        BluetoothSocket insecure = null;
+        try {
+            insecure = chosen.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
+            insecure.connect();
+            return insecure;
+        } catch (Exception e) {
+            lastErr = e;
+            safeCloseSocket(insecure);
+        }
+
+        try {
+            Thread.sleep(150);
+        } catch (InterruptedException ignored) {
+        }
+
+        // Tier 3: Reflection RFCOMM Port 1 fallback (Android 10-15 OEM Bluetooth stack workaround)
+        BluetoothSocket reflected = null;
+        try {
+            reflected = (BluetoothSocket) chosen.getClass()
+                .getMethod("createRfcommSocket", int.class)
+                .invoke(chosen, 1);
+            if (reflected != null) {
+                reflected.connect();
+                return reflected;
+            }
+        } catch (Exception e) {
+            lastErr = e;
+            safeCloseSocket(reflected);
+        }
+
+        if (lastErr != null) throw lastErr;
+        throw new IllegalStateException("Gagal membuat koneksi RFCOMM SPP ke printer.");
+    }
+
+    private static BluetoothGattCharacteristic findWritableBleCharacteristic(List<BluetoothGattService> services) {
+        if (services == null) return null;
+        for (String targetUuid : BLE_WRITE_CHAR_UUIDS) {
+            for (BluetoothGattService svc : services) {
+                for (BluetoothGattCharacteristic ch : svc.getCharacteristics()) {
+                    if (ch.getUuid() != null && targetUuid.equalsIgnoreCase(ch.getUuid().toString())) {
+                        int props = ch.getProperties();
+                        if ((props & (BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
+                            | BluetoothGattCharacteristic.PROPERTY_WRITE)) != 0) {
+                            return ch;
+                        }
+                    }
+                }
+            }
+        }
+        for (BluetoothGattService svc : services) {
+            for (BluetoothGattCharacteristic ch : svc.getCharacteristics()) {
+                int props = ch.getProperties();
+                if ((props & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                    return ch;
+                }
+            }
+        }
+        for (BluetoothGattService svc : services) {
+            for (BluetoothGattCharacteristic ch : svc.getCharacteristics()) {
+                int props = ch.getProperties();
+                if ((props & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+                    return ch;
+                }
+            }
+        }
+        return null;
+    }
+
+    @SuppressLint("MissingPermission")
+    private boolean connectBlePrinterGattLocked(BluetoothDevice chosen) throws Exception {
+        final CountDownLatch readyLatch = new CountDownLatch(1);
+        final BluetoothGatt[] gattHolder = new BluetoothGatt[1];
+        final BluetoothGattCharacteristic[] charHolder = new BluetoothGattCharacteristic[1];
+        final String[] bleErrHolder = new String[1];
+
+        BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
+            @Override
+            public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
+                if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
+                    bleErrHolder[0] = "Koneksi BLE gagal (status " + status + ").";
+                    synchronized (thermalLock) {
+                        if (activeThermalGatt == gatt) {
+                            closeThermalSocketLocked();
+                        }
+                    }
+                    readyLatch.countDown();
+                    return;
+                }
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    gatt.discoverServices();
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    synchronized (thermalLock) {
+                        if (activeThermalGatt == gatt) {
+                            closeThermalSocketLocked();
+                        }
+                    }
+                    CountDownLatch writeL = bleWriteLatch;
+                    if (writeL != null) {
+                        bleWriteSuccess = false;
+                        writeL.countDown();
+                    }
+                    readyLatch.countDown();
+                }
+            }
+
+            @Override
+            public void onServicesDiscovered(BluetoothGatt gatt, int status) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    BluetoothGattCharacteristic found = findWritableBleCharacteristic(gatt.getServices());
+                    if (found != null) {
+                        charHolder[0] = found;
+                    } else {
+                        bleErrHolder[0] = "Characteristic tulis ESC/POS BLE tidak ditemukan di printer.";
+                    }
+                } else {
+                    bleErrHolder[0] = "Gagal membaca service BLE printer (status " + status + ").";
+                }
+                readyLatch.countDown();
+            }
+
+            @Override
+            public void onCharacteristicWrite(
+                BluetoothGatt gatt,
+                BluetoothGattCharacteristic characteristic,
+                int status
+            ) {
+                bleWriteSuccess = (status == BluetoothGatt.GATT_SUCCESS);
+                CountDownLatch writeL = bleWriteLatch;
+                if (writeL != null) {
+                    writeL.countDown();
+                }
+            }
+        };
+
+        gattHolder[0] = chosen.connectGatt(MainActivity.this, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
+        if (gattHolder[0] == null) {
+            throw new IllegalStateException("Gagal menginisialisasi koneksi Bluetooth BLE ke printer.");
+        }
+
+        boolean completed = readyLatch.await(10, TimeUnit.SECONDS);
+        if (!completed || charHolder[0] == null) {
+            try {
+                gattHolder[0].disconnect();
+                gattHolder[0].close();
+            } catch (Exception ignored) {
+            }
+            throw new IllegalStateException(
+                bleErrHolder[0] != null ? bleErrHolder[0] : "Timeout menghubungkan printer BLE."
+            );
+        }
+
+        activeThermalGatt = gattHolder[0];
+        activeThermalBleChar = charHolder[0];
+        activeThermalIsBle = true;
+        return true;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void writeBleChunk(BluetoothGatt gatt, BluetoothGattCharacteristic ch, byte[] chunk) throws Exception {
+        int props = ch.getProperties();
+        boolean noResponse = (props & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0;
+        int writeType = noResponse
+            ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            : BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+
+        bleWriteLatch = new CountDownLatch(1);
+        bleWriteSuccess = false;
+
+        boolean queued;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            int code = gatt.writeCharacteristic(ch, chunk, writeType);
+            queued = (code == BluetoothStatusCodes.SUCCESS);
+        } else {
+            ch.setWriteType(writeType);
+            ch.setValue(chunk);
+            queued = gatt.writeCharacteristic(ch);
+        }
+
+        if (!queued) {
+            bleWriteLatch = null;
+            throw new IllegalStateException("Gagal mengirim paket data BLE ke printer.");
+        }
+
+        bleWriteLatch.await(3, TimeUnit.SECONDS);
+        bleWriteLatch = null;
+        if (!noResponse && !bleWriteSuccess) {
+            throw new IllegalStateException("Printer BLE menolak penulisan data ESC/POS.");
+        }
+        Thread.sleep(noResponse ? 18 : 10);
+    }
+
+    private boolean isThermalCurrentlyConnectedLocked() {
+        if (activeThermalIsBle) {
+            return activeThermalGatt != null && activeThermalBleChar != null;
+        }
+        return activeThermalSocket != null
+            && activeThermalSocket.isConnected()
+            && activeThermalOutput != null;
+    }
+
     private class AndroidThermalBridge {
         @JavascriptInterface
         public boolean isSupported() {
-            return BluetoothAdapter.getDefaultAdapter() != null;
+            return getBluetoothAdapter() != null;
+        }
+
+        @JavascriptInterface
+        public boolean isBluetoothEnabled() {
+            BluetoothAdapter adapter = getBluetoothAdapter();
+            return adapter != null && adapter.isEnabled();
         }
 
         @JavascriptInterface
@@ -315,18 +650,61 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void requestEnableBluetooth() {
+            runOnUiThread(() -> {
+                try {
+                    BluetoothAdapter adapter = getBluetoothAdapter();
+                    if (adapter != null && adapter.isEnabled()) {
+                        JSONObject detail = new JSONObject();
+                        detail.put("enabled", true);
+                        emitWindowEvent("reshoes:android-bluetooth-enabled", detail);
+                        return;
+                    }
+                    if (!hasBluetoothConnectPermission()) {
+                        requestBluetoothPermissionsIfNeeded();
+                        return;
+                    }
+                    Intent enableIntent = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+                    if (bluetoothEnableLauncher != null) {
+                        bluetoothEnableLauncher.launch(enableIntent);
+                    } else {
+                        startActivity(enableIntent);
+                    }
+                } catch (Exception e) {
+                    openBluetoothSettings();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openBluetoothSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                    } catch (Exception ignored2) {
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
         public String getStatus() {
             synchronized (thermalLock) {
                 JSONObject out = new JSONObject();
                 try {
-                    boolean connected = activeThermalSocket != null
-                        && activeThermalSocket.isConnected()
-                        && activeThermalOutput != null;
+                    BluetoothAdapter adapter = getBluetoothAdapter();
+                    boolean connected = isThermalCurrentlyConnectedLocked();
                     out.put("connected", connected);
+                    out.put("transport", connected ? (activeThermalIsBle ? "ANDROID_BLE" : "ANDROID_SPP") : "NONE");
                     out.put("deviceName", connected ? activeThermalName : "");
                     out.put("deviceAddress", connected ? activeThermalAddress : "");
                     out.put("lastError", lastThermalError);
                     out.put("hasPermission", hasBluetoothConnectPermission());
+                    out.put("bluetoothEnabled", adapter != null && adapter.isEnabled());
                 } catch (Exception ignored) {
                 }
                 return out.toString();
@@ -339,23 +717,29 @@ public class MainActivity extends AppCompatActivity {
             JSONObject out = new JSONObject();
             JSONArray list = new JSONArray();
             try {
-                BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                BluetoothAdapter adapter = getBluetoothAdapter();
                 if (adapter == null) {
                     out.put("ok", false);
                     out.put("error", "Perangkat Android ini tidak memiliki adapter Bluetooth.");
                     out.put("printers", list);
                     return out.toString();
                 }
-                if (!adapter.isEnabled()) {
+                boolean btEnabled = adapter.isEnabled();
+                boolean hasPerm = hasBluetoothConnectPermission();
+                out.put("bluetoothEnabled", btEnabled);
+                out.put("hasPermission", hasPerm);
+
+                if (!hasPerm) {
                     out.put("ok", false);
-                    out.put("error", "Bluetooth belum aktif. Nyalakan Bluetooth Android terlebih dahulu.");
+                    out.put("needsPermission", true);
+                    out.put("error", "Izin Bluetooth belum aktif. Tekan tombol Izinkan Bluetooth di atas untuk menyetujui akses.");
                     out.put("printers", list);
                     return out.toString();
                 }
-                if (!hasBluetoothConnectPermission()) {
-                    requestBluetoothPermissionsIfNeeded();
+                if (!btEnabled) {
                     out.put("ok", false);
-                    out.put("error", "Izin Bluetooth Android diperlukan. Setujui dialog izin lalu tekan tombol lagi.");
+                    out.put("needsBluetoothEnable", true);
+                    out.put("error", "Bluetooth HP masih mati. Tekan Nyalakan Bluetooth terlebih dahulu.");
                     out.put("printers", list);
                     return out.toString();
                 }
@@ -379,6 +763,7 @@ public class MainActivity extends AppCompatActivity {
                     item.put("name", name);
                     item.put("address", dev.getAddress());
                     item.put("isPrinterLikely", looksLikeThermalPrinter(name));
+                    item.put("deviceType", describeDeviceType(dev.getType()));
                     list.put(item);
                 }
                 out.put("ok", true);
@@ -400,16 +785,22 @@ public class MainActivity extends AppCompatActivity {
             synchronized (thermalLock) {
                 JSONObject out = new JSONObject();
                 try {
-                    BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                    BluetoothAdapter adapter = getBluetoothAdapter();
                     if (adapter == null) {
                         throw new IllegalStateException("Adapter Bluetooth tidak tersedia.");
                     }
-                    if (!adapter.isEnabled()) {
-                        throw new IllegalStateException("Bluetooth belum aktif. Aktifkan Bluetooth terlebih dahulu.");
-                    }
                     if (!hasBluetoothConnectPermission()) {
                         requestBluetoothPermissionsIfNeeded();
-                        throw new SecurityException("Izin Bluetooth diperlukan. Izinkan akses Bluetooth lalu coba lagi.");
+                        out.put("ok", false);
+                        out.put("needsPermission", true);
+                        out.put("error", "Izin Bluetooth diperlukan. Setujui dialog izin pada HP Anda.");
+                        return out.toString();
+                    }
+                    if (!adapter.isEnabled()) {
+                        out.put("ok", false);
+                        out.put("needsBluetoothEnable", true);
+                        out.put("error", "Bluetooth HP masih mati. Aktifkan Bluetooth terlebih dahulu.");
+                        return out.toString();
                     }
 
                     String addr = targetAddress != null ? targetAddress.trim() : "";
@@ -438,16 +829,15 @@ public class MainActivity extends AppCompatActivity {
                     if (chosen == null) {
                         throw new IllegalStateException(
                             addr.isEmpty()
-                                ? "Tidak ditemukan printer thermal ter-pair otomatis. Pair printer di Pengaturan Bluetooth Android lalu pilih perangkatnya."
+                                ? "Printer thermal belum ter-pair di HP. Pair printer di Pengaturan Bluetooth HP lalu muat ulang."
                                 : "Printer dengan alamat " + addr + " belum ter-pair di Android."
                         );
                     }
 
-                    if (activeThermalSocket != null
-                        && activeThermalSocket.isConnected()
-                        && chosen.getAddress().equalsIgnoreCase(activeThermalAddress)
-                        && activeThermalOutput != null) {
+                    if (isThermalCurrentlyConnectedLocked()
+                        && chosen.getAddress().equalsIgnoreCase(activeThermalAddress)) {
                         out.put("ok", true);
+                        out.put("transport", activeThermalIsBle ? "ANDROID_BLE" : "ANDROID_SPP");
                         out.put("deviceName", activeThermalName);
                         out.put("deviceAddress", activeThermalAddress);
                         return out.toString();
@@ -455,16 +845,48 @@ public class MainActivity extends AppCompatActivity {
 
                     closeThermalSocketLocked();
                     try {
-                        adapter.cancelDiscovery();
+                        if (adapter.isDiscovering()) {
+                            adapter.cancelDiscovery();
+                        }
                     } catch (Exception ignored) {
                     }
 
-                    BluetoothSocket socket = chosen.createRfcommSocketToServiceRecord(SPP_UUID);
-                    socket.connect();
-                    OutputStream os = socket.getOutputStream();
+                    int devType = chosen.getType();
+                    boolean connectedOk = false;
+                    Exception rfcommError = null;
 
-                    activeThermalSocket = socket;
-                    activeThermalOutput = os;
+                    if (devType != BluetoothDevice.DEVICE_TYPE_LE) {
+                        try {
+                            BluetoothSocket socket = tryConnectRfcommWithFallbacks(chosen);
+                            OutputStream os = socket.getOutputStream();
+                            activeThermalSocket = socket;
+                            activeThermalOutput = os;
+                            activeThermalIsBle = false;
+                            connectedOk = true;
+                        } catch (Exception e) {
+                            rfcommError = e;
+                        }
+                    }
+
+                    if (!connectedOk && (devType == BluetoothDevice.DEVICE_TYPE_LE
+                        || devType == BluetoothDevice.DEVICE_TYPE_DUAL
+                        || devType == BluetoothDevice.DEVICE_TYPE_UNKNOWN)) {
+                        try {
+                            connectedOk = connectBlePrinterGattLocked(chosen);
+                        } catch (Exception bleErr) {
+                            if (rfcommError != null) {
+                                throw new IllegalStateException(
+                                    "Gagal konek SPP maupun BLE ke printer (" + rfcommError.getMessage() + "). Pastikan printer menyala & berada dekat HP."
+                                );
+                            }
+                            throw bleErr;
+                        }
+                    }
+
+                    if (!connectedOk && rfcommError != null) {
+                        throw rfcommError;
+                    }
+
                     activeThermalName = chosen.getName() != null && !chosen.getName().trim().isEmpty()
                         ? chosen.getName().trim()
                         : chosen.getAddress();
@@ -472,6 +894,7 @@ public class MainActivity extends AppCompatActivity {
                     lastThermalError = "";
 
                     out.put("ok", true);
+                    out.put("transport", activeThermalIsBle ? "ANDROID_BLE" : "ANDROID_SPP");
                     out.put("deviceName", activeThermalName);
                     out.put("deviceAddress", activeThermalAddress);
                 } catch (Exception e) {
@@ -503,9 +926,7 @@ public class MainActivity extends AppCompatActivity {
                 JSONObject out = new JSONObject();
                 try {
                     String preferredAddr = addressOrEmpty != null ? addressOrEmpty.trim() : "";
-                    boolean needReconnect = activeThermalSocket == null
-                        || !activeThermalSocket.isConnected()
-                        || activeThermalOutput == null
+                    boolean needReconnect = !isThermalCurrentlyConnectedLocked()
                         || (!preferredAddr.isEmpty() && !preferredAddr.equalsIgnoreCase(activeThermalAddress));
 
                     if (needReconnect) {
@@ -519,17 +940,27 @@ public class MainActivity extends AppCompatActivity {
                     }
 
                     byte[] bytes = Base64.decode(base64Payload, Base64.DEFAULT);
-                    int chunkSize = 512;
-                    for (int offset = 0; offset < bytes.length; offset += chunkSize) {
-                        int len = Math.min(chunkSize, bytes.length - offset);
-                        activeThermalOutput.write(bytes, offset, len);
-                        activeThermalOutput.flush();
-                        if (offset + len < bytes.length) {
-                            Thread.sleep(15);
+                    if (activeThermalIsBle && activeThermalGatt != null && activeThermalBleChar != null) {
+                        int bleChunk = 20;
+                        for (int offset = 0; offset < bytes.length; offset += bleChunk) {
+                            int end = Math.min(bytes.length, offset + bleChunk);
+                            byte[] slice = Arrays.copyOfRange(bytes, offset, end);
+                            writeBleChunk(activeThermalGatt, activeThermalBleChar, slice);
+                        }
+                    } else {
+                        int chunkSize = 512;
+                        for (int offset = 0; offset < bytes.length; offset += chunkSize) {
+                            int len = Math.min(chunkSize, bytes.length - offset);
+                            activeThermalOutput.write(bytes, offset, len);
+                            activeThermalOutput.flush();
+                            if (offset + len < bytes.length) {
+                                Thread.sleep(15);
+                            }
                         }
                     }
                     lastThermalError = "";
                     out.put("ok", true);
+                    out.put("transport", activeThermalIsBle ? "ANDROID_BLE" : "ANDROID_SPP");
                     out.put("deviceName", activeThermalName);
                     out.put("deviceAddress", activeThermalAddress);
                 } catch (Exception e) {
@@ -750,6 +1181,29 @@ public class MainActivity extends AppCompatActivity {
                     pendingGeoCallback = null;
                     pendingGeoOrigin = null;
                     cb.invoke(orig, granted, false);
+                }
+                if (results != null && (results.containsKey(Manifest.permission.BLUETOOTH_CONNECT)
+                    || results.containsKey(Manifest.permission.BLUETOOTH_SCAN))) {
+                    try {
+                        JSONObject detail = new JSONObject();
+                        detail.put("granted", hasBluetoothConnectPermission());
+                        detail.put("scanGranted", hasBluetoothScanPermission());
+                        emitWindowEvent("reshoes:android-bluetooth-permission", detail);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        );
+
+        bluetoothEnableLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                try {
+                    BluetoothAdapter adapter = getBluetoothAdapter();
+                    JSONObject detail = new JSONObject();
+                    detail.put("enabled", adapter != null && adapter.isEnabled());
+                    emitWindowEvent("reshoes:android-bluetooth-enabled", detail);
+                } catch (Exception ignored) {
                 }
             }
         );
