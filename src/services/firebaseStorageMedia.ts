@@ -27,8 +27,13 @@ export function isFirebaseStorageDownloadUrl(url?: string | null): boolean {
 let storageInstance: FirebaseStorage | null = null;
 let storageBlockedReason: string | null = null;
 let storageBlockedUntil = 0;
+let storageLastHttpStatus: number | null = null;
+let storageLastCheckedAt: number | null = null;
+let bucketHealthProbePromise: Promise<{ available: boolean; status: number | null; reason: string | null }> | null = null;
 
-const STORAGE_BLOCK_COOLDOWN_MS = 10 * 60_000;
+const STORAGE_BLOCK_COOLDOWN_MS = 5 * 60_000;
+const UPLOAD_STEP_TIMEOUT_MS = 15_000;
+const BUCKET_PROBE_TIMEOUT_MS = 3_500;
 const downloadUrlCache = new Map<string, { url: string; expiresAt: number }>();
 const URL_CACHE_TTL_MS = 45 * 60_000;
 
@@ -40,6 +45,15 @@ function getFirebaseStorage(): FirebaseStorage | null {
   return storageInstance;
 }
 
+export interface FirebaseStorageDiagnostic {
+  bucket: string | null;
+  blocked: boolean;
+  reason: string | null;
+  blockedUntil: number;
+  lastHttpStatus: number | null;
+  lastCheckedAt: number | null;
+}
+
 export function isFirebaseStorageTemporarilyBlocked(): { blocked: boolean; reason: string | null } {
   if (storageBlockedReason && Date.now() < storageBlockedUntil) {
     return { blocked: true, reason: storageBlockedReason };
@@ -47,9 +61,24 @@ export function isFirebaseStorageTemporarilyBlocked(): { blocked: boolean; reaso
   return { blocked: false, reason: null };
 }
 
+export function getFirebaseStorageDiagnostic(): FirebaseStorageDiagnostic {
+  const blocked = isFirebaseStorageTemporarilyBlocked();
+  return {
+    bucket: getConfiguredStorageBucket(),
+    blocked: blocked.blocked,
+    reason: blocked.blocked ? blocked.reason : null,
+    blockedUntil: blocked.blocked ? storageBlockedUntil : 0,
+    lastHttpStatus: storageLastHttpStatus,
+    lastCheckedAt: storageLastCheckedAt,
+  };
+}
+
 export function clearFirebaseStorageBlock(): void {
   storageBlockedReason = null;
   storageBlockedUntil = 0;
+  storageLastHttpStatus = null;
+  storageLastCheckedAt = null;
+  bucketHealthProbePromise = null;
 }
 
 function sanitizeToken(raw: string, fallback: string): string {
@@ -80,36 +109,169 @@ export function buildWorkshopPhotoStoragePaths(params: {
   };
 }
 
-function classifyStorageError(err: unknown): { code: string; message: string; blockTemporarily: boolean } {
+function extractServerResponseText(err: unknown): { serverResponse: string; httpStatus: number | null } {
+  const e = err as {
+    status_?: number;
+    customData?: { serverResponse?: unknown };
+  } | null;
+  const rawResp = e?.customData?.serverResponse;
+  const serverResponse =
+    typeof rawResp === 'string'
+      ? rawResp
+      : rawResp && typeof rawResp === 'object'
+        ? JSON.stringify(rawResp)
+        : '';
+  let httpStatus = typeof e?.status_ === 'number' && e.status_ > 0 ? e.status_ : null;
+  if (!httpStatus && serverResponse) {
+    const m = serverResponse.match(/"code"\s*:\s*(\d{3})/);
+    if (m?.[1]) httpStatus = Number(m[1]);
+  }
+  return { serverResponse, httpStatus };
+}
+
+function classifyStorageError(err: unknown): {
+  code: string;
+  message: string;
+  blockTemporarily: boolean;
+  shouldFailover: boolean;
+  httpStatus: number | null;
+} {
   const e = err as { code?: string; message?: string } | null;
-  const code = String(e?.code || 'storage/unknown');
+  const code = String(e?.code || (e?.message === 'storage/timeout' ? 'storage/timeout' : 'storage/unknown'));
   const msg = String(e?.message || 'Firebase Storage tidak dapat diakses.');
+  const { serverResponse, httpStatus } = extractServerResponseText(err);
+  const combined = `${msg} ${serverResponse}`;
+  const bucket = getConfiguredStorageBucket() || '(bucket)';
+
   if (
     code === 'storage/bucket-not-found' ||
     code === 'storage/project-not-found' ||
-    /not found|does not exist/i.test(msg)
+    httpStatus === 404 ||
+    /not found|does not exist|no such bucket/i.test(combined)
   ) {
     return {
-      code,
-      message: 'Bucket Firebase Storage belum aktif atau belum ditemukan di Firebase Console.',
+      code: 'storage/bucket-not-found',
+      message: `Bucket Firebase Storage (${bucket}) belum aktif di Firebase Console (HTTP 404).`,
       blockTemporarily: true,
+      shouldFailover: true,
+      httpStatus: httpStatus ?? 404,
     };
   }
-  if (code === 'storage/unauthorized' || code === 'storage/unauthenticated') {
+  if (httpStatus === 412 || /precondition|service account/i.test(combined)) {
     return {
-      code,
+      code: 'storage/precondition-failed',
+      message: `Bucket Firebase Storage (${bucket}) belum terhubung service account (HTTP 412).`,
+      blockTemporarily: true,
+      shouldFailover: true,
+      httpStatus: 412,
+    };
+  }
+  if (code === 'storage/unauthorized' || code === 'storage/unauthenticated' || httpStatus === 401 || httpStatus === 403) {
+    return {
+      code: code === 'storage/unknown' ? 'storage/unauthorized' : code,
       message: 'Izin Firebase Storage ditolak (perlu deploy storage.rules & login Google terverifikasi).',
       blockTemporarily: true,
+      shouldFailover: true,
+      httpStatus: httpStatus ?? 403,
     };
   }
-  if (/cors|preflight/i.test(msg)) {
+  if (/cors|preflight|network|failed to fetch/i.test(combined)) {
     return {
       code: 'storage/cors',
-      message: 'CORS Firebase Storage belum dikonfigurasi untuk domain aplikasi.',
+      message: `Akses CORS Firebase Storage (${bucket}) ditolak untuk domain ini.`,
       blockTemporarily: true,
+      shouldFailover: true,
+      httpStatus,
     };
   }
-  return { code, message: msg, blockTemporarily: false };
+  if (code === 'storage/timeout' || /timeout/i.test(msg)) {
+    return {
+      code: 'storage/timeout',
+      message: 'Koneksi ke Firebase Storage timeout (>15 detik).',
+      blockTemporarily: false,
+      shouldFailover: true,
+      httpStatus,
+    };
+  }
+  if (code === 'storage/unknown') {
+    const cleanSnippet = serverResponse.replace(/\s+/g, ' ').trim().slice(0, 140);
+    return {
+      code: 'storage/unknown',
+      message: cleanSnippet
+        ? `Firebase Storage error (${httpStatus ? `HTTP ${httpStatus}` : 'server'}): ${cleanSnippet}`
+        : `Bucket Firebase Storage (${bucket}) gagal merespons (storage/unknown).`,
+      blockTemporarily: true,
+      shouldFailover: true,
+      httpStatus,
+    };
+  }
+  return { code, message: msg, blockTemporarily: false, shouldFailover: true, httpStatus };
+}
+
+export async function probeFirebaseStorageBucketHealth(
+  force = false
+): Promise<{ available: boolean; status: number | null; reason: string | null }> {
+  const bucket = getConfiguredStorageBucket();
+  if (!bucket) {
+    storageBlockedReason = 'Bucket Firebase Storage belum dikonfigurasi.';
+    storageBlockedUntil = Date.now() + STORAGE_BLOCK_COOLDOWN_MS;
+    storageLastHttpStatus = null;
+    storageLastCheckedAt = Date.now();
+    return { available: false, status: null, reason: storageBlockedReason };
+  }
+
+  if (!force) {
+    const blocked = isFirebaseStorageTemporarilyBlocked();
+    if (blocked.blocked) {
+      return { available: false, status: storageLastHttpStatus, reason: blocked.reason };
+    }
+    if (storageLastCheckedAt && Date.now() - storageLastCheckedAt < STORAGE_BLOCK_COOLDOWN_MS && storageLastHttpStatus !== 404) {
+      return { available: true, status: storageLastHttpStatus, reason: null };
+    }
+  } else {
+    clearFirebaseStorageBlock();
+  }
+
+  if (bucketHealthProbePromise) {
+    return bucketHealthProbePromise;
+  }
+
+  bucketHealthProbePromise = (async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), BUCKET_PROBE_TIMEOUT_MS) : null;
+    try {
+      const res = await fetch(
+        `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?maxResults=1`,
+        {
+          method: 'GET',
+          signal: controller?.signal,
+          cache: 'no-store',
+        }
+      );
+      storageLastCheckedAt = Date.now();
+      storageLastHttpStatus = res.status;
+      if (res.status === 404) {
+        storageBlockedReason = `Bucket Firebase Storage (${bucket}) belum aktif di Firebase Console (HTTP 404).`;
+        storageBlockedUntil = Date.now() + STORAGE_BLOCK_COOLDOWN_MS;
+        return { available: false, status: 404, reason: storageBlockedReason };
+      }
+      if (res.status === 412) {
+        storageBlockedReason = `Bucket Firebase Storage (${bucket}) belum terhubung service account (HTTP 412).`;
+        storageBlockedUntil = Date.now() + STORAGE_BLOCK_COOLDOWN_MS;
+        return { available: false, status: 412, reason: storageBlockedReason };
+      }
+      return { available: true, status: res.status, reason: null };
+    } catch {
+      storageLastCheckedAt = Date.now();
+      // Do not hard-block on CORS error from the unauthenticated GET probe alone; uploadBytes uses authorized request.
+      return { available: true, status: null, reason: null };
+    } finally {
+      if (timer) clearTimeout(timer);
+      bucketHealthProbePromise = null;
+    }
+  })();
+
+  return bucketHealthProbePromise;
 }
 
 export interface FirebaseStorageUploadResult {
@@ -130,6 +292,7 @@ export interface FirebaseStorageUploadResult {
   errorCode: string | null;
   errorMessage: string | null;
   skippedReason: string | null;
+  shouldFailoverToDurableServer?: boolean;
 }
 
 export async function uploadThreeTierToFirebaseStorage(params: {
@@ -164,6 +327,7 @@ export async function uploadThreeTierToFirebaseStorage(params: {
     errorCode: null,
     errorMessage: null,
     skippedReason: null,
+    shouldFailoverToDurableServer: false,
   };
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -172,17 +336,46 @@ export async function uploadThreeTierToFirebaseStorage(params: {
 
   const blocked = isFirebaseStorageTemporarilyBlocked();
   if (blocked.blocked) {
-    return { ...baseEmpty, skippedReason: blocked.reason || 'STORAGE_BLOCKED' };
+    return {
+      ...baseEmpty,
+      skippedReason: 'STORAGE_BLOCKED',
+      errorCode: storageLastHttpStatus === 404 ? 'storage/bucket-not-found' : 'storage/blocked',
+      errorMessage: blocked.reason || 'Firebase Storage sedang tidak tersedia.',
+      shouldFailoverToDurableServer: true,
+    };
   }
 
   const user = firebaseAuth.currentUser;
   if (!user || !user.emailVerified) {
-    return { ...baseEmpty, skippedReason: 'FIREBASE_AUTH_REQUIRED' };
+    return {
+      ...baseEmpty,
+      skippedReason: 'FIREBASE_AUTH_REQUIRED',
+      errorCode: 'storage/unauthenticated',
+      errorMessage: 'Login Google terverifikasi belum aktif pada perangkat ini.',
+      shouldFailoverToDurableServer: true,
+    };
   }
 
   const storage = getFirebaseStorage();
   if (!storage) {
-    return { ...baseEmpty, skippedReason: 'NO_STORAGE_BUCKET' };
+    return {
+      ...baseEmpty,
+      skippedReason: 'NO_STORAGE_BUCKET',
+      errorCode: 'storage/bucket-not-found',
+      errorMessage: 'Bucket Firebase Storage belum dikonfigurasi.',
+      shouldFailoverToDurableServer: true,
+    };
+  }
+
+  const probe = await probeFirebaseStorageBucketHealth(false);
+  if (!probe.available) {
+    return {
+      ...baseEmpty,
+      skippedReason: 'STORAGE_BUCKET_UNAVAILABLE',
+      errorCode: probe.status === 412 ? 'storage/precondition-failed' : 'storage/bucket-not-found',
+      errorMessage: probe.reason || `Bucket Firebase Storage (${storageBucket}) belum aktif (HTTP ${probe.status ?? 404}).`,
+      shouldFailoverToDurableServer: true,
+    };
   }
 
   const variants: Array<{
@@ -218,37 +411,40 @@ export async function uploadThreeTierToFirebaseStorage(params: {
       ORIGINAL: null,
     };
 
-    for (const v of variants) {
-      const storageRef = ref(storage, v.path);
-      const contentType = v.blob.type || params.mimeType || 'image/webp';
-      await uploadBytes(storageRef, v.blob, {
-        contentType,
-        cacheControl: 'private, max-age=31536000, immutable',
-        customMetadata: {
-          photoId,
-          workshopId,
-          orderId: sanitizeToken(params.orderId, 'order'),
-          variant: v.variant,
-          checksumSha256: v.checksum,
-          uploadedByUid: user.uid,
-          sourcePlatform: params.sourcePlatform || 'WEB',
-        },
-      });
+    const uploadedPairs = await Promise.all(
+      variants.map(async (v) => {
+        const storageRef = ref(storage, v.path);
+        const contentType = v.blob.type || params.mimeType || 'image/webp';
+        await withTimeout(
+          uploadBytes(storageRef, v.blob, {
+            contentType,
+            cacheControl: 'private, max-age=31536000, immutable',
+            customMetadata: {
+              photoId,
+              workshopId,
+              orderId: sanitizeToken(params.orderId, 'order'),
+              variant: v.variant,
+              checksumSha256: v.checksum,
+              uploadedByUid: user.uid,
+              sourcePlatform: params.sourcePlatform || 'WEB',
+            },
+          }),
+          UPLOAD_STEP_TIMEOUT_MS
+        );
 
-      // Strict cloud verification: confirm metadata exists and byte size matches uploaded blob
-      const meta = await getMetadata(storageRef);
-      if (!meta || Number(meta.size) !== v.blob.size || Number(meta.size) <= 0) {
-        return {
-          ...baseEmpty,
-          uploaded: true,
-          verified: false,
-          errorCode: 'storage/verify-mismatch',
-          errorMessage: `Verifikasi ukuran varian ${v.variant} gagal di Firebase Storage.`,
-        };
-      }
-      const downloadUrl = await getDownloadURL(storageRef);
-      urls[v.variant] = downloadUrl;
-      downloadUrlCache.set(v.path, { url: downloadUrl, expiresAt: Date.now() + URL_CACHE_TTL_MS });
+        // Strict cloud verification: confirm metadata exists and byte size matches uploaded blob
+        const meta = await withTimeout(getMetadata(storageRef), UPLOAD_STEP_TIMEOUT_MS);
+        if (!meta || Number(meta.size) !== v.blob.size || Number(meta.size) <= 0) {
+          throw new Error(`Verifikasi ukuran varian ${v.variant} gagal di Firebase Storage.`);
+        }
+        const downloadUrl = await withTimeout(getDownloadURL(storageRef), UPLOAD_STEP_TIMEOUT_MS);
+        downloadUrlCache.set(v.path, { url: downloadUrl, expiresAt: Date.now() + URL_CACHE_TTL_MS });
+        return { variant: v.variant, downloadUrl };
+      })
+    );
+
+    for (const pair of uploadedPairs) {
+      urls[pair.variant] = pair.downloadUrl;
     }
 
     return {
@@ -265,9 +461,12 @@ export async function uploadThreeTierToFirebaseStorage(params: {
       errorCode: null,
       errorMessage: null,
       skippedReason: null,
+      shouldFailoverToDurableServer: false,
     };
   } catch (err) {
     const classified = classifyStorageError(err);
+    storageLastCheckedAt = Date.now();
+    if (classified.httpStatus) storageLastHttpStatus = classified.httpStatus;
     if (classified.blockTemporarily) {
       storageBlockedReason = classified.message;
       storageBlockedUntil = Date.now() + STORAGE_BLOCK_COOLDOWN_MS;
@@ -276,6 +475,7 @@ export async function uploadThreeTierToFirebaseStorage(params: {
       ...baseEmpty,
       errorCode: classified.code,
       errorMessage: classified.message,
+      shouldFailoverToDurableServer: classified.shouldFailover,
     };
   }
 }

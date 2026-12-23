@@ -4028,18 +4028,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const uploadedPhotos: Array<{
         photoId: string;
         dataUrl: string;
+        firestorePreviewDataUrl?: string;
         sizeBytes: number;
         docType: OrderPhotoDocType;
         caption?: string;
         shoeId?: string | null;
-        storageProvider: 'FIREBASE_STORAGE';
+        storageProvider: 'FIREBASE_STORAGE' | 'SERVER_DURABLE' | 'LEGACY_INLINE';
         storageBucket: string | null;
         thumbnailPath: string;
         mediumPath: string;
         originalPath: string;
-        thumbnailUrl: string;
-        mediumUrl: string;
-        originalUrl: string;
+        thumbnailUrl: string | null;
+        mediumUrl: string | null;
+        originalUrl: string | null;
         checksumSha256: string | null;
         mimeType: string | null;
         imageWidth: number | null;
@@ -4047,6 +4048,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         sourcePlatform: MediaSourcePlatform;
         verifiedAt: number;
       }> = [];
+
+      const { optimizeImageIntoThreeTiers } = await import('../utils/imageOptimizer');
+      const token = authTokenRef.current;
 
       for (const p of photos) {
         const photoId = generateId('oph');
@@ -4057,44 +4061,135 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           orderId,
           sourcePlatform,
         });
+
         if (
-          !uploadRes.uploaded ||
-          !uploadRes.verified ||
-          !uploadRes.downloadUrls.thumbnailUrl ||
-          !uploadRes.downloadUrls.mediumUrl ||
-          !uploadRes.downloadUrls.originalUrl
+          uploadRes.uploaded &&
+          uploadRes.verified &&
+          uploadRes.downloadUrls.thumbnailUrl &&
+          uploadRes.downloadUrls.mediumUrl &&
+          uploadRes.downloadUrls.originalUrl
         ) {
-          showToast(
-            uploadRes.errorMessage ||
-              (uploadRes.skippedReason === 'FIREBASE_AUTH_REQUIRED'
-                ? 'Login Google terverifikasi diperlukan untuk mengunggah foto ke Cloud Storage for Firebase.'
-                : 'Gagal mengunggah foto order ke Cloud Storage for Firebase.'),
-            'error'
-          );
-          return;
+          uploadedPhotos.push({
+            photoId,
+            dataUrl: uploadRes.downloadUrls.mediumUrl,
+            sizeBytes: uploadRes.fileSizeBytes ?? p.sizeBytes,
+            docType: p.docType,
+            caption: p.caption,
+            shoeId: p.shoeId ?? null,
+            storageProvider: 'FIREBASE_STORAGE',
+            storageBucket: uploadRes.storageBucket,
+            thumbnailPath: uploadRes.storagePaths.thumbnailPath,
+            mediumPath: uploadRes.storagePaths.mediumPath,
+            originalPath: uploadRes.storagePaths.originalPath,
+            thumbnailUrl: uploadRes.downloadUrls.thumbnailUrl,
+            mediumUrl: uploadRes.downloadUrls.mediumUrl,
+            originalUrl: uploadRes.downloadUrls.originalUrl,
+            checksumSha256: uploadRes.checksumSha256,
+            mimeType: uploadRes.mimeType,
+            imageWidth: uploadRes.imageWidth,
+            imageHeight: uploadRes.imageHeight,
+            sourcePlatform,
+            verifiedAt: uploadRes.verifiedAt ?? Date.now(),
+          });
+          continue;
         }
-        uploadedPhotos.push({
-          photoId,
-          dataUrl: uploadRes.downloadUrls.mediumUrl,
-          sizeBytes: uploadRes.fileSizeBytes ?? p.sizeBytes,
-          docType: p.docType,
-          caption: p.caption,
-          shoeId: p.shoeId ?? null,
-          storageProvider: 'FIREBASE_STORAGE',
-          storageBucket: uploadRes.storageBucket,
-          thumbnailPath: uploadRes.storagePaths.thumbnailPath,
-          mediumPath: uploadRes.storagePaths.mediumPath,
-          originalPath: uploadRes.storagePaths.originalPath,
-          thumbnailUrl: uploadRes.downloadUrls.thumbnailUrl,
-          mediumUrl: uploadRes.downloadUrls.mediumUrl,
-          originalUrl: uploadRes.downloadUrls.originalUrl,
-          checksumSha256: uploadRes.checksumSha256,
-          mimeType: uploadRes.mimeType,
-          imageWidth: uploadRes.imageWidth,
-          imageHeight: uploadRes.imageHeight,
-          sourcePlatform,
-          verifiedAt: uploadRes.verifiedAt ?? Date.now(),
-        });
+
+        // Failover to Express Server Durable Storage if Firebase Storage bucket is unavailable/404/unauthenticated
+        const blobRes = await fetch(p.dataUrl);
+        const rawBlob = await blobRes.blob();
+        const opt = await optimizeImageIntoThreeTiers(rawBlob);
+        const compactPreview =
+          opt.mediumDataUrl.length <= 450_000 ? opt.mediumDataUrl : opt.thumbnailDataUrl;
+
+        if (token) {
+          const durableRes = await fetch(buildApiUrl('/api/media/upload'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              photoId,
+              workshopId: DEFAULT_WORKSHOP_ID,
+              entityKind: 'ORDER_PHOTO',
+              transactionId: orderId,
+              orderId,
+              shoeId: p.shoeId ?? null,
+              stageType: p.docType,
+              caption: p.caption ?? 'Dokumentasi Order',
+              mimeType: opt.mimeType,
+              imageWidth: opt.imageWidth,
+              imageHeight: opt.imageHeight,
+              originalDataUrl: opt.originalDataUrl,
+              thumbnailDataUrl: opt.thumbnailDataUrl,
+              mediumDataUrl: opt.mediumDataUrl,
+              fileSize: opt.originalSizeBytes,
+              thumbnailSize: opt.thumbnailSizeBytes,
+              mediumSize: opt.mediumSizeBytes,
+              checksumSha256: opt.checksumSha256,
+              checksumThumbSha256: opt.checksumThumbSha256,
+              checksumMediumSha256: opt.checksumMediumSha256,
+              storageProvider: 'SERVER_DURABLE',
+              sourcePlatform,
+              verifiedAt: Date.now(),
+            }),
+          });
+          if (!durableRes.ok) {
+            showToast(uploadRes.errorMessage || 'Gagal mengunggah foto ke Firebase Storage & Server.', 'error');
+            return;
+          }
+          const pidEnc = encodeURIComponent(photoId);
+          const thumbPath = `/api/media/${pidEnc}/thumbnail`;
+          const medPath = `/api/media/${pidEnc}/medium`;
+          const origPath = `/api/media/${pidEnc}/original`;
+          uploadedPhotos.push({
+            photoId,
+            dataUrl: medPath,
+            firestorePreviewDataUrl: compactPreview,
+            sizeBytes: opt.originalSizeBytes,
+            docType: p.docType,
+            caption: p.caption,
+            shoeId: p.shoeId ?? null,
+            storageProvider: 'SERVER_DURABLE',
+            storageBucket: null,
+            thumbnailPath: thumbPath,
+            mediumPath: medPath,
+            originalPath: origPath,
+            thumbnailUrl: thumbPath,
+            mediumUrl: medPath,
+            originalUrl: origPath,
+            checksumSha256: opt.checksumSha256,
+            mimeType: opt.mimeType,
+            imageWidth: opt.imageWidth,
+            imageHeight: opt.imageHeight,
+            sourcePlatform,
+            verifiedAt: Date.now(),
+          });
+        } else {
+          uploadedPhotos.push({
+            photoId,
+            dataUrl: compactPreview,
+            firestorePreviewDataUrl: compactPreview,
+            sizeBytes: opt.originalSizeBytes,
+            docType: p.docType,
+            caption: p.caption,
+            shoeId: p.shoeId ?? null,
+            storageProvider: 'LEGACY_INLINE',
+            storageBucket: null,
+            thumbnailPath: '',
+            mediumPath: '',
+            originalPath: '',
+            thumbnailUrl: null,
+            mediumUrl: null,
+            originalUrl: null,
+            checksumSha256: opt.checksumSha256,
+            mimeType: opt.mimeType,
+            imageWidth: opt.imageWidth,
+            imageHeight: opt.imageHeight,
+            sourcePlatform,
+            verifiedAt: Date.now(),
+          });
+        }
       }
 
       const actorNow = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
@@ -4110,14 +4205,17 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
             orderId,
             shoeId: up.shoeId ?? null,
             docType: up.docType,
-            imageDataUrl: up.mediumUrl,
+            imageDataUrl:
+              up.storageProvider === 'FIREBASE_STORAGE'
+                ? up.mediumUrl || up.dataUrl
+                : up.firestorePreviewDataUrl || up.dataUrl,
             thumbnailUrl: up.thumbnailUrl,
             mediumUrl: up.mediumUrl,
             originalUrl: up.originalUrl,
             thumbnailPath: up.thumbnailPath,
             mediumPath: up.mediumPath,
             originalPath: up.originalPath,
-            storageProvider: 'FIREBASE_STORAGE',
+            storageProvider: up.storageProvider,
             storageBucket: up.storageBucket,
             checksumSha256: up.checksumSha256,
             mimeType: up.mimeType,
@@ -4139,67 +4237,73 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (saved) firestoreOkCount += 1;
       }
 
-      if (firestoreOkCount === 0) {
+      const anyServerDurable = uploadedPhotos.some((u) => u.storageProvider === 'SERVER_DURABLE');
+      if (firestoreOkCount === 0 && !anyServerDurable) {
         showToast(
-          'Foto masuk Cloud Storage for Firebase, tetapi gagal menyimpan URL & metadata ke Firestore.',
+          'Foto gagal disimpan ke Firestore dan Server Durable.',
           'error'
         );
         return;
       }
 
-      // Mirror lightweight URL + metadata to central server ledger (non-blocking if offline)
-      const res = await apiRequest<{ snapshot?: DeltaSnapshotPayload }>(
-        '/api/orders/' + encodeURIComponent(orderId) + '/photos',
-        {
-          method: 'POST',
-          body: { photos: uploadedPhotos },
-        }
-      );
-      if (!res.ok) {
-        // Still reflect immediately in local state from verified Firebase Storage + Firestore metadata
-        setState((prev) => ({
-          ...prev,
-          orderPhotos: mergeById(
-            prev.orderPhotos,
-            uploadedPhotos.map((up, idx) => ({
-              id: up.photoId,
-              photoId: up.photoId,
-              orderId,
-              shoeId: up.shoeId ?? null,
-              docType: up.docType,
-              imageDataUrl: up.mediumUrl,
-              thumbnailUrl: up.thumbnailUrl,
-              mediumUrl: up.mediumUrl,
-              originalUrl: up.originalUrl,
-              thumbnailPath: up.thumbnailPath,
-              mediumPath: up.mediumPath,
-              originalPath: up.originalPath,
-              storageProvider: 'FIREBASE_STORAGE' as const,
-              storageBucket: up.storageBucket,
-              checksumSha256: up.checksumSha256,
-              mimeType: up.mimeType,
-              imageWidth: up.imageWidth,
-              imageHeight: up.imageHeight,
-              sourcePlatform: up.sourcePlatform,
-              verifiedAt: up.verifiedAt,
-              uploadStatus: 'COMPLETED' as const,
-              isPrimary: idx === 0,
-              caption: up.caption ?? 'Dokumentasi Order',
-              uploadedById: actorNow?.id ?? 'system',
-              uploadedByName: actorNow?.displayName ?? 'Admin',
-              fileSizeBytes: up.sizeBytes,
-              version: 1,
-              updatedAt: now,
-              createdAt: now,
-            })),
-            { prepend: true }
-          ),
-        }));
+      const firebasePhotosToAttach = uploadedPhotos.filter((u) => u.storageProvider === 'FIREBASE_STORAGE');
+      if (firebasePhotosToAttach.length > 0) {
+        await apiRequest<{ snapshot?: DeltaSnapshotPayload }>(
+          '/api/orders/' + encodeURIComponent(orderId) + '/photos',
+          {
+            method: 'POST',
+            body: { photos: firebasePhotosToAttach },
+          }
+        );
       }
+
+      setState((prev) => ({
+        ...prev,
+        orderPhotos: mergeById(
+          prev.orderPhotos,
+          uploadedPhotos.map((up, idx) => ({
+            id: up.photoId,
+            photoId: up.photoId,
+            orderId,
+            shoeId: up.shoeId ?? null,
+            docType: up.docType,
+            imageDataUrl: up.mediumUrl || up.dataUrl,
+            thumbnailUrl: up.thumbnailUrl,
+            mediumUrl: up.mediumUrl,
+            originalUrl: up.originalUrl,
+            thumbnailPath: up.thumbnailPath,
+            mediumPath: up.mediumPath,
+            originalPath: up.originalPath,
+            storageProvider: up.storageProvider,
+            storageBucket: up.storageBucket,
+            checksumSha256: up.checksumSha256,
+            mimeType: up.mimeType,
+            imageWidth: up.imageWidth,
+            imageHeight: up.imageHeight,
+            sourcePlatform: up.sourcePlatform,
+            verifiedAt: up.verifiedAt,
+            uploadStatus: 'COMPLETED' as const,
+            isPrimary: idx === 0,
+            caption: up.caption ?? 'Dokumentasi Order',
+            uploadedById: actorNow?.id ?? 'system',
+            uploadedByName: actorNow?.displayName ?? 'Admin',
+            fileSizeBytes: up.sizeBytes,
+            version: 1,
+            updatedAt: now,
+            createdAt: now,
+          })),
+          { prepend: true }
+        ),
+      }));
       firestoreDirtyRef.current = true;
-      showToast(`${uploadedPhotos.length} foto diunggah ke Firebase Storage & metadata disimpan di Firestore.`, 'success');
+      showToast(
+        anyServerDurable
+          ? `${uploadedPhotos.length} foto disimpan via Failover Server Durable (bucket Firebase Storage belum aktif).`
+          : `${uploadedPhotos.length} foto diunggah ke Firebase Storage & metadata disimpan di Firestore.`,
+        anyServerDurable ? 'info' : 'success'
+      );
     },
-    [apiRequest, showToast]
+    [apiRequest, buildApiUrl, showToast]
   );
 
   const deleteOrder = useCallback(
@@ -8403,17 +8507,28 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       storageBucket?: string | null;
       storageProvider?: MediaStorageProvider;
     }): Promise<boolean> => {
-      const { item, firebaseUrls, storagePaths, storageBucket } = payload;
+      const { item, firebaseUrls, storagePaths, storageBucket, mediumDataUrl, thumbnailDataUrl } = payload;
+      const resolvedProvider: MediaStorageProvider = payload.storageProvider ?? item.storageProvider ?? 'FIREBASE_STORAGE';
       const thumbUrl = firebaseUrls?.thumbnailUrl ?? item.thumbnailUrl ?? null;
       const medUrl = firebaseUrls?.mediumUrl ?? item.mediumUrl ?? null;
       const origUrl = firebaseUrls?.originalUrl ?? item.originalUrl ?? null;
+
       if (
-        !isFirebaseStorageDownloadUrl(thumbUrl) ||
-        !isFirebaseStorageDownloadUrl(medUrl) ||
-        !isFirebaseStorageDownloadUrl(origUrl)
+        resolvedProvider === 'FIREBASE_STORAGE' &&
+        (!isFirebaseStorageDownloadUrl(thumbUrl) ||
+          !isFirebaseStorageDownloadUrl(medUrl) ||
+          !isFirebaseStorageDownloadUrl(origUrl))
       ) {
         return false;
       }
+
+      const compactInlinePreview =
+        mediumDataUrl && mediumDataUrl.startsWith('data:image/') && mediumDataUrl.length <= 450_000
+          ? mediumDataUrl
+          : thumbnailDataUrl && thumbnailDataUrl.startsWith('data:image/') && thumbnailDataUrl.length <= 450_000
+            ? thumbnailDataUrl
+            : '';
+
       const actorNow = stateRef.current.members.find((m) => m.id === stateRef.current.activeMemberId && m.active);
       const now = Date.now();
       const verifiedAt = item.verifiedAt ?? now;
@@ -8429,6 +8544,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const assignment = stateRef.current.assignments.find(
           (a) => a.id === (item.assignmentId || existing?.assignmentId)
         );
+        const localOrServerDisplayUrl = medUrl || origUrl || compactInlinePreview;
         const workItem: WorkPhoto = {
           ...(existing ?? {
             id: item.photoId,
@@ -8450,14 +8566,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           shoeId: item.shoeId ?? existing?.shoeId ?? null,
           shoeCode: existing?.shoeCode ?? assignment?.shoeCode ?? null,
           photoType: (item.stageType as PhotoType) || existing?.photoType || 'PROCESS',
-          imageDataUrl: medUrl!,
-          thumbnailUrl: thumbUrl!,
-          mediumUrl: medUrl!,
-          originalUrl: origUrl!,
+          imageDataUrl: localOrServerDisplayUrl,
+          thumbnailUrl: thumbUrl,
+          mediumUrl: medUrl,
+          originalUrl: origUrl,
           thumbnailPath: thumbPath,
           mediumPath: medPath,
           originalPath: origPath,
-          storageProvider: 'FIREBASE_STORAGE',
+          storageProvider: resolvedProvider,
           storageBucket: resolvedBucket,
           checksumSha256: item.checksumSha256,
           mimeType: item.mimeType,
@@ -8469,20 +8585,25 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           fileSizeBytes: item.fileSize,
           updatedAt: now,
         };
-        const ok = await pushPhotoToFirestoreImmediately({ kind: 'WORK', item: workItem });
-        if (ok) {
+        const firestoreDocCandidate: WorkPhoto =
+          resolvedProvider === 'FIREBASE_STORAGE'
+            ? workItem
+            : { ...workItem, imageDataUrl: compactInlinePreview || localOrServerDisplayUrl };
+        const ok = await pushPhotoToFirestoreImmediately({ kind: 'WORK', item: firestoreDocCandidate });
+        if (ok || resolvedProvider === 'SERVER_DURABLE') {
           setState((prev) => ({
             ...prev,
             workPhotos: mergeById(prev.workPhotos, [workItem], { prepend: true }),
           }));
-          firestoreDirtyRef.current = true;
+          if (ok) firestoreDirtyRef.current = true;
         }
-        return ok;
+        return resolvedProvider === 'SERVER_DURABLE' ? true : ok;
       }
 
       const existingOrder = stateRef.current.orderPhotos.find(
         (op) => op.id === item.photoId || op.photoId === item.photoId
       );
+      const localOrServerDisplayUrl = medUrl || origUrl || compactInlinePreview;
       const orderItem: OrderPhoto = {
         ...(existingOrder ?? {
           id: item.photoId,
@@ -8503,14 +8624,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         orderId: item.orderId || existingOrder?.orderId || '',
         shoeId: item.shoeId ?? existingOrder?.shoeId ?? null,
         docType: (item.stageType as OrderPhotoDocType) || existingOrder?.docType || 'INITIAL_CONDITION',
-        imageDataUrl: medUrl!,
-        thumbnailUrl: thumbUrl!,
-        mediumUrl: medUrl!,
-        originalUrl: origUrl!,
+        imageDataUrl: localOrServerDisplayUrl,
+        thumbnailUrl: thumbUrl,
+        mediumUrl: medUrl,
+        originalUrl: origUrl,
         thumbnailPath: thumbPath,
         mediumPath: medPath,
         originalPath: origPath,
-        storageProvider: 'FIREBASE_STORAGE',
+        storageProvider: resolvedProvider,
         storageBucket: resolvedBucket,
         checksumSha256: item.checksumSha256,
         mimeType: item.mimeType,
@@ -8522,15 +8643,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         fileSizeBytes: item.fileSize,
         updatedAt: now,
       };
-      const ok = await pushPhotoToFirestoreImmediately({ kind: 'ORDER', item: orderItem });
-      if (ok) {
+      const firestoreDocCandidate: OrderPhoto =
+        resolvedProvider === 'FIREBASE_STORAGE'
+          ? orderItem
+          : { ...orderItem, imageDataUrl: compactInlinePreview || localOrServerDisplayUrl };
+      const ok = await pushPhotoToFirestoreImmediately({ kind: 'ORDER', item: firestoreDocCandidate });
+      if (ok || resolvedProvider === 'SERVER_DURABLE') {
         setState((prev) => ({
           ...prev,
           orderPhotos: mergeById(prev.orderPhotos, [orderItem], { prepend: true }),
         }));
-        firestoreDirtyRef.current = true;
+        if (ok) firestoreDirtyRef.current = true;
       }
-      return ok;
+      return resolvedProvider === 'SERVER_DURABLE' ? true : ok;
     },
     []
   );

@@ -26,9 +26,9 @@ const STORE_MEDIA_CACHE = 'media_cache';
 
 const MAX_MEDIA_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB bounded local cache
 const MAX_MEDIA_CACHE_ENTRIES = 280;
-const BASE_RETRY_DELAY_MS = 2_000;
-const MAX_RETRY_DELAY_MS = 90_000;
-const DEFAULT_MAX_UPLOAD_RETRIES = 6;
+const BASE_RETRY_DELAY_MS = 1_500;
+const MAX_RETRY_DELAY_MS = 20_000;
+const DEFAULT_MAX_UPLOAD_RETRIES = 4;
 
 export function detectSourcePlatform(): MediaSourcePlatform {
   if (typeof window !== 'undefined' && window.__RESHOES_NATIVE_APK__) {
@@ -464,6 +464,31 @@ export async function processAsyncMediaUploadQueue(params: {
         uploadWorkerRerunRequested = false;
         const now = Date.now();
         const allItems = await idbGetAll<MediaUploadQueueItem>(STORE_MEDIA_QUEUE);
+
+        // Auto-recover items previously stalled on Firebase Storage (storage/unknown / retry loop)
+        // when we now have either a server session for durable failover or active connectivity.
+        for (const q of allItems) {
+          const isStuckStorageUnknown =
+            (q.status === 'RETRYING' || q.status === 'FAILED') &&
+            Boolean(q.originalBlob || q.mediumBlob) &&
+            /storage\/unknown|server response|firebase storage|bucket|belum aktif|cors|unauthenticated/i.test(
+              q.lastError || ''
+            ) &&
+            Boolean(authToken || hasFirebaseUser);
+          if (isStuckStorageUnknown) {
+            const healed: MediaUploadQueueItem = {
+              ...q,
+              status: 'WAITING_UPLOAD',
+              retryCount: 0,
+              nextRetryAt: now,
+              lastError: null,
+              updatedAt: now,
+            };
+            await idbPut(STORE_MEDIA_QUEUE, healed);
+            Object.assign(q, healed);
+          }
+        }
+
         const candidates = allItems
           .filter(
             (i) =>
@@ -478,11 +503,11 @@ export async function processAsyncMediaUploadQueue(params: {
           )
           .sort((a, b) => a.createdAt - b.createdAt);
 
-        for (const item of candidates) {
-          if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        const processSingleItem = async (item: MediaUploadQueueItem): Promise<void> => {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) return;
           const freshToken = params.getAuthToken();
           const fbUserReady = Boolean(firebaseAuth.currentUser?.emailVerified);
-          if (!freshToken && !fbUserReady) break;
+          if (!freshToken && !fbUserReady) return;
           const uploadStartedAt = Date.now();
 
           try {
@@ -500,7 +525,6 @@ export async function processAsyncMediaUploadQueue(params: {
               item.mediumBlob ? blobToDataUrl(item.mediumBlob) : Promise.resolve(item.localPreviewUrl || ''),
             ]);
 
-            // 1. STRICT SINGLE PHOTO DESTINATION: Cloud Storage for Firebase ONLY (no Google Drive, no Base64 in Firestore).
             const existingFbUrls = {
               thumbnailUrl: item.thumbnailUrl && /^https:\/\//i.test(item.thumbnailUrl) ? item.thumbnailUrl : null,
               mediumUrl: item.mediumUrl && /^https:\/\//i.test(item.mediumUrl) ? item.mediumUrl : null,
@@ -520,15 +544,21 @@ export async function processAsyncMediaUploadQueue(params: {
                 existingFbPaths.originalPath
             );
 
-            let firebaseUrls = existingFbUrls;
+            let firebaseUrls: { thumbnailUrl: string | null; mediumUrl: string | null; originalUrl: string | null } =
+              existingFbUrls;
             let storagePaths = existingFbPaths;
             let storageBucket: string | null = item.storageBucket || getConfiguredStorageBucket();
             let verifiedAt = item.verifiedAt || Date.now();
+            let resolvedProvider: MediaStorageProvider = 'FIREBASE_STORAGE';
+            let serverReceived = Boolean(item.serverReceived);
+            let serverSnapshot: unknown = undefined;
+            let firebaseFailureReason: string | null = null;
 
             if (!alreadyUploadedToFirebase) {
               if (!item.thumbnailBlob || !item.mediumBlob || !item.originalBlob) {
                 throw new Error('Blob 3-tier gambar lokal tidak lengkap. Silakan unggah ulang foto.');
               }
+
               const fbRes = await uploadThreeTierToFirebaseStorage({
                 workshopId: item.workshopId || DEFAULT_WORKSHOP_ID,
                 photoId: item.photoId,
@@ -543,44 +573,150 @@ export async function processAsyncMediaUploadQueue(params: {
                 originalBlob: item.originalBlob,
               });
 
-              if (fbRes.skippedReason === 'FIREBASE_AUTH_REQUIRED') {
-                throw new Error(
-                  'Login Google terverifikasi diperlukan untuk mengunggah foto ke Cloud Storage for Firebase.'
-                );
-              }
-              if (fbRes.skippedReason === 'NO_STORAGE_BUCKET') {
-                throw new Error('Bucket Cloud Storage for Firebase belum dikonfigurasi.');
-              }
-              if (fbRes.skippedReason === 'OFFLINE') {
-                throw new Error('Perangkat sedang offline. Menunggu koneksi untuk unggah ke Firebase Storage.');
-              }
-              if (fbRes.skippedReason) {
-                throw new Error(fbRes.skippedReason);
-              }
-              if (
-                !fbRes.uploaded ||
-                !fbRes.verified ||
-                !fbRes.downloadUrls.thumbnailUrl ||
-                !fbRes.downloadUrls.mediumUrl ||
-                !fbRes.downloadUrls.originalUrl
-              ) {
-                throw new Error(
-                  fbRes.errorMessage || 'Unggah atau verifikasi 3-tier ke Cloud Storage for Firebase gagal.'
-                );
-              }
+              const fbSucceeded = Boolean(
+                fbRes.uploaded &&
+                  fbRes.verified &&
+                  fbRes.downloadUrls.thumbnailUrl &&
+                  fbRes.downloadUrls.mediumUrl &&
+                  fbRes.downloadUrls.originalUrl
+              );
 
-              firebaseUrls = {
-                thumbnailUrl: fbRes.downloadUrls.thumbnailUrl,
-                mediumUrl: fbRes.downloadUrls.mediumUrl,
-                originalUrl: fbRes.downloadUrls.originalUrl,
-              };
-              storagePaths = fbRes.storagePaths;
-              storageBucket = fbRes.storageBucket || storageBucket;
-              verifiedAt = fbRes.verifiedAt || Date.now();
+              if (fbSucceeded) {
+                firebaseUrls = {
+                  thumbnailUrl: fbRes.downloadUrls.thumbnailUrl,
+                  mediumUrl: fbRes.downloadUrls.mediumUrl,
+                  originalUrl: fbRes.downloadUrls.originalUrl,
+                };
+                storagePaths = fbRes.storagePaths;
+                storageBucket = fbRes.storageBucket || storageBucket;
+                verifiedAt = fbRes.verifiedAt || Date.now();
+                resolvedProvider = 'FIREBASE_STORAGE';
+              } else {
+                firebaseFailureReason = fbRes.errorMessage || fbRes.skippedReason || 'Firebase Storage tidak tersedia.';
+                const canFailoverToServer = Boolean(
+                  freshToken &&
+                    (fbRes.shouldFailoverToDurableServer ||
+                      fbRes.skippedReason === 'FIREBASE_AUTH_REQUIRED' ||
+                      fbRes.skippedReason === 'NO_STORAGE_BUCKET' ||
+                      fbRes.skippedReason === 'STORAGE_BLOCKED' ||
+                      fbRes.skippedReason === 'STORAGE_BUCKET_UNAVAILABLE' ||
+                      /storage\/unknown|bucket-not-found|precondition|unauthorized|unauthenticated|cors|timeout/i.test(
+                        fbRes.errorCode || fbRes.errorMessage || ''
+                      ))
+                );
+
+                if (canFailoverToServer) {
+                  // Failover: upload verified 3-tier WebP binaries to Express Durable Media Storage
+                  const originalDataUrl = await blobToDataUrl(item.originalBlob);
+                  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                  const timeoutHandle = controller ? setTimeout(() => controller.abort(), 25_000) : null;
+                  try {
+                    const durableRes = await fetch(params.buildApiUrl('/api/media/upload'), {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${freshToken}`,
+                      },
+                      signal: controller?.signal,
+                      body: JSON.stringify({
+                        photoId: item.photoId,
+                        workshopId: item.workshopId || DEFAULT_WORKSHOP_ID,
+                        entityKind: item.entityKind,
+                        transactionId: item.transactionId,
+                        orderId: item.orderId,
+                        shoeId: item.shoeId,
+                        assignmentId: item.assignmentId,
+                        stageType: item.stageType,
+                        caption: item.caption,
+                        fileName: item.fileName,
+                        mimeType: item.mimeType,
+                        imageWidth: item.imageWidth,
+                        imageHeight: item.imageHeight,
+                        originalDataUrl,
+                        thumbnailDataUrl,
+                        mediumDataUrl,
+                        fileSize: item.fileSize,
+                        thumbnailSize: item.thumbnailSize,
+                        mediumSize: item.mediumSize,
+                        checksumSha256: item.checksumSha256,
+                        checksumThumbSha256: item.checksumThumbSha256 ?? null,
+                        checksumMediumSha256: item.checksumMediumSha256 ?? null,
+                        idempotencyKey: item.idempotencyKey,
+                        storageProvider: 'SERVER_DURABLE',
+                        sourcePlatform: item.sourcePlatform || detectSourcePlatform(),
+                        deviceId: params.deviceId ?? item.deviceId ?? null,
+                        uploadDurationMs: Math.max(1, Date.now() - uploadStartedAt),
+                        verifiedAt: Date.now(),
+                      }),
+                    });
+                    if (!durableRes.ok) {
+                      const errBody = (await durableRes.json().catch(() => ({}))) as { error?: string };
+                      throw new Error(
+                        errBody.error ||
+                          `Failover Server Durable HTTP ${durableRes.status} (${firebaseFailureReason})`
+                      );
+                    }
+                    const durableJson = (await durableRes.json()) as {
+                      asset?: {
+                        thumbnailUrl?: string;
+                        mediumUrl?: string;
+                        originalUrl?: string;
+                        verifiedAt?: number;
+                      };
+                      serverVerified?: boolean;
+                      snapshot?: unknown;
+                    };
+                    const pidEncoded = encodeURIComponent(item.photoId);
+                    const thumbPath = durableJson.asset?.thumbnailUrl || `/api/media/${pidEncoded}/thumbnail`;
+                    const medPath = durableJson.asset?.mediumUrl || `/api/media/${pidEncoded}/medium`;
+                    const origPath = durableJson.asset?.originalUrl || `/api/media/${pidEncoded}/original`;
+                    resolvedProvider = 'SERVER_DURABLE';
+                    storageBucket = null;
+                    storagePaths = {
+                      thumbnailPath: thumbPath,
+                      mediumPath: medPath,
+                      originalPath: origPath,
+                    };
+                    firebaseUrls = {
+                      thumbnailUrl: thumbPath,
+                      mediumUrl: medPath,
+                      originalUrl: origPath,
+                    };
+                    verifiedAt = durableJson.asset?.verifiedAt || Date.now();
+                    serverReceived = true;
+                    serverSnapshot = durableJson.snapshot;
+                  } finally {
+                    if (timeoutHandle) clearTimeout(timeoutHandle);
+                  }
+                } else if (
+                  fbUserReady &&
+                  (fbRes.shouldFailoverToDurableServer ||
+                    fbRes.skippedReason === 'STORAGE_BLOCKED' ||
+                    fbRes.skippedReason === 'STORAGE_BUCKET_UNAVAILABLE' ||
+                    fbRes.skippedReason === 'NO_STORAGE_BUCKET') &&
+                  (mediumDataUrl.length <= 450_000 || thumbnailDataUrl.length <= 450_000)
+                ) {
+                  // Cloud-only failover when Firebase Storage bucket isn't active yet & no workshop server token
+                  resolvedProvider = 'LEGACY_INLINE';
+                  storageBucket = null;
+                  storagePaths = { thumbnailPath: '', mediumPath: '', originalPath: '' };
+                  firebaseUrls = { thumbnailUrl: null, mediumUrl: null, originalUrl: null };
+                  verifiedAt = Date.now();
+                } else {
+                  if (fbRes.skippedReason === 'FIREBASE_AUTH_REQUIRED') {
+                    throw new Error(
+                      'Login Google terverifikasi atau sesi server diperlukan untuk mengunggah foto.'
+                    );
+                  }
+                  if (fbRes.skippedReason === 'OFFLINE') {
+                    throw new Error('Perangkat sedang offline. Menunggu koneksi untuk unggah foto.');
+                  }
+                  throw new Error(firebaseFailureReason);
+                }
+              }
             }
 
             const uploadDurationMs = Math.max(1, Date.now() - uploadStartedAt);
-            const resolvedProvider: MediaStorageProvider = 'FIREBASE_STORAGE';
 
             await idbPut(STORE_MEDIA_QUEUE, {
               ...uploadingState,
@@ -605,7 +741,7 @@ export async function processAsyncMediaUploadQueue(params: {
             });
             void notifyEngineSubscribers();
 
-            // 2. Save Firebase Storage download URLs + metadata to Firestore document
+            // 2. Save download URLs + metadata (or compact failover metadata) to Firestore document
             const firestoreSaved = await params.onPhotoReadyForCloud?.({
               item: {
                 ...item,
@@ -631,9 +767,11 @@ export async function processAsyncMediaUploadQueue(params: {
               storageBucket,
               storageProvider: resolvedProvider,
             });
-            if (firestoreSaved === false) {
+            if (firestoreSaved === false && resolvedProvider !== 'SERVER_DURABLE') {
               throw new Error(
-                'Foto berhasil masuk Cloud Storage for Firebase, tetapi penyimpanan URL & metadata ke Firestore gagal.'
+                resolvedProvider === 'FIREBASE_STORAGE'
+                  ? 'Foto berhasil masuk Cloud Storage for Firebase, tetapi penyimpanan URL & metadata ke Firestore gagal.'
+                  : 'Gagal menyimpan foto ke Firestore.'
               );
             }
 
@@ -641,7 +779,7 @@ export async function processAsyncMediaUploadQueue(params: {
               ...uploadingState,
               status: 'METADATA_COMMITTED',
               storageVerified: true,
-              metadataCommitted: true,
+              metadataCommitted: Boolean(firestoreSaved !== false || serverReceived),
               storageProvider: resolvedProvider,
               storageBucket,
               thumbnailPath: storagePaths.thumbnailPath,
@@ -656,10 +794,8 @@ export async function processAsyncMediaUploadQueue(params: {
             });
             void notifyEngineSubscribers();
 
-            // 3. Mirror lightweight URL + metadata (NO Base64 binary!) to central server SQLite ledger for delta sync
-            let serverReceived = Boolean(item.serverReceived);
-            let serverSnapshot: unknown = undefined;
-            if (freshToken) {
+            // 3. If Firebase Storage was used, mirror lightweight URL + metadata (NO Base64 binary!) to server ledger
+            if (resolvedProvider === 'FIREBASE_STORAGE' && !serverReceived && freshToken) {
               try {
                 const res = await fetch(params.buildApiUrl('/api/media/upload'), {
                   method: 'POST',
@@ -712,10 +848,10 @@ export async function processAsyncMediaUploadQueue(params: {
               }
             }
 
-            // 4. Notify UI right away with the verified Firebase Storage metadata snapshot
+            // 4. Notify UI right away with the verified snapshot
             params.onAssetCompleted?.({ photoId: item.photoId, snapshot: serverSnapshot });
 
-            // 5. Mark queue COMPLETED with Firebase Storage URLs & purge heavy raw blobs
+            // 5. Mark queue COMPLETED & purge heavy raw blobs from IndexedDB queue
             const completedItem: MediaUploadQueueItem = {
               ...item,
               status: 'COMPLETED',
@@ -730,7 +866,7 @@ export async function processAsyncMediaUploadQueue(params: {
               originalUrl: firebaseUrls.originalUrl,
               serverReceived,
               storageVerified: true,
-              metadataCommitted: true,
+              metadataCommitted: Boolean(firestoreSaved !== false || serverReceived),
               verifiedAt,
               uploadDurationMs,
               driveUploaded: false,
@@ -760,7 +896,21 @@ export async function processAsyncMediaUploadQueue(params: {
             });
             void notifyEngineSubscribers();
           }
-        }
+        };
+
+        // Run up to 2 uploads concurrently so queued photos don't bottleneck behind one item
+        const concurrency = Math.min(2, Math.max(1, candidates.length));
+        let cursorIdx = 0;
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (cursorIdx < candidates.length) {
+              const nextItem = candidates[cursorIdx];
+              cursorIdx += 1;
+              if (!nextItem) break;
+              await processSingleItem(nextItem);
+            }
+          })
+        );
       } while (uploadWorkerRerunRequested);
     } finally {
       uploadWorkerRerunRequested = false;

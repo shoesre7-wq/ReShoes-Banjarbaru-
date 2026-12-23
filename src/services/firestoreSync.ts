@@ -4690,12 +4690,22 @@ export async function pushPhotoToFirestoreImmediately(
   if (!user || !user.emailVerified || isFirestoreQuotaPaused()) {
     return false;
   }
-  const preferredUrl = [
+  const httpsUrl = [
     photo.item.mediumUrl,
     photo.item.originalUrl,
     photo.item.thumbnailUrl,
     photo.item.imageDataUrl,
   ].find((u) => typeof u === 'string' && /^https:\/\//i.test(u.trim()));
+
+  const inlineCandidate =
+    photo.item.storageProvider !== 'FIREBASE_STORAGE' &&
+    typeof photo.item.imageDataUrl === 'string' &&
+    photo.item.imageDataUrl.startsWith('data:image/') &&
+    photo.item.imageDataUrl.length <= MAX_FIRESTORE_PHOTO_CHARS
+      ? photo.item.imageDataUrl
+      : null;
+
+  const preferredUrl = httpsUrl?.trim() || inlineCandidate;
   if (!preferredUrl) {
     return false;
   }
@@ -4704,7 +4714,7 @@ export async function pushPhotoToFirestoreImmediately(
     kind: photo.kind,
     item: {
       ...photo.item,
-      imageDataUrl: preferredUrl.trim(),
+      imageDataUrl: preferredUrl,
     },
   } as typeof photo;
 

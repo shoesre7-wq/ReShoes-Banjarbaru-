@@ -36,6 +36,11 @@ import {
   openGoogleDriveConnectInBrowser,
 } from '../../services/googleWorkspace';
 import { shareAllReshoesMediaWithAnyone } from '../../services/googleDriveMedia';
+import {
+  getFirebaseStorageDiagnostic,
+  probeFirebaseStorageBucketHealth,
+  type FirebaseStorageDiagnostic,
+} from '../../services/firebaseStorageMedia';
 import type { MediaUploadStatus, SyncDashboardSummary, SyncHealthColor } from '../../types/models';
 import { formatDateTime } from '../../utils/formatters';
 import { MediaControlCenterPanel } from './MediaControlCenterPanel';
@@ -104,6 +109,8 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
   const [mediaAssetsPage, setMediaAssetsPage] = useState(1);
   const [syncLogsPage, setSyncLogsPage] = useState(1);
   const [pageSize, setPageSize] = useState(8);
+  const [storageDiag, setStorageDiag] = useState<FirebaseStorageDiagnostic>(() => getFirebaseStorageDiagnostic());
+  const [probingBucket, setProbingBucket] = useState(false);
 
   const loadDashboard = useCallback(
     async (silent = false) => {
@@ -169,9 +176,30 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
     setRetryingNow(true);
     try {
       await retryMediaUploads();
+      setStorageDiag(getFirebaseStorageDiagnostic());
       await loadDashboard(true);
     } finally {
       setRetryingNow(false);
+    }
+  };
+
+  const handleProbeStorageBucket = async () => {
+    setProbingBucket(true);
+    try {
+      const probe = await probeFirebaseStorageBucketHealth(true);
+      setStorageDiag(getFirebaseStorageDiagnostic());
+      if (probe.available) {
+        showToast('Bucket Firebase Storage merespons aktif. Antrean akan menggunakan Firebase Storage.', 'success');
+        await retryMediaUploads();
+      } else {
+        showToast(
+          probe.reason || 'Bucket Firebase Storage belum aktif (404). Foto otomatis memakai Server Durable Failover.',
+          'warning'
+        );
+      }
+      await loadDashboard(true);
+    } finally {
+      setProbingBucket(false);
     }
   };
 
@@ -618,13 +646,49 @@ export const SyncMonitoringDashboardPanel: React.FC = () => {
         </ReShoesCard>
 
         <ReShoesCard className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
               Antrean Upload Perangkat Ini (IndexedDB)
             </h4>
-            <span className="font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
-              {localQueueItems.length} item · {localOutboxItems.length} mutasi outbox
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={probingBucket}
+                onClick={() => void handleProbeStorageBucket()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-secondary)] px-2 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-primary)] disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3 w-3 ${probingBucket ? 'animate-spin' : ''}`} />
+                {probingBucket ? 'Mengecek Bucket...' : 'Tes Bucket Firebase'}
+              </button>
+              <span className="font-mono-num text-[11px] font-semibold text-[var(--text-secondary)]">
+                {localQueueItems.length} item · {localOutboxItems.length} mutasi outbox
+              </span>
+            </div>
+          </div>
+
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] ${
+              storageDiag.blocked
+                ? 'border-[var(--warning)]/40 bg-[var(--warning-bg)]/40 text-[var(--text-primary)]'
+                : 'border-[var(--border-default)] bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+            }`}
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-semibold">
+                {storageDiag.blocked
+                  ? 'Mode Failover Server Durable Aktif (Firebase Storage Bucket Belum Aktif)'
+                  : `Target Utama: Cloud Storage for Firebase (${storageDiag.bucket || 'belum diset'})`}
+              </div>
+              <div className="text-[10px] text-[var(--text-muted)]">
+                {storageDiag.blocked
+                  ? `${storageDiag.reason || 'Bucket 404.'} Foto tetap diunggah cepat ke Server Durable & disinkronkan ke Firestore tanpa antre error retry 5.`
+                  : 'Jika bucket Firebase Storage mengembalikan HTTP 404 / CORS (storage/unknown), antrean otomatis berpindah ke Server Durable agar upload tidak macet.'}
+              </div>
+            </div>
+            <StatusBadge
+              label={storageDiag.blocked ? `Failover (${storageDiag.lastHttpStatus ?? '404'})` : 'Siap'}
+              tone={storageDiag.blocked ? 'warning' : 'success'}
+            />
           </div>
 
           {localQueueItems.length === 0 ? (
